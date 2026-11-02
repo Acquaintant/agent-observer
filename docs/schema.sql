@@ -2,6 +2,8 @@
 -- 实际建表以 packages/storage-sqlite 中的 Kysely migration 为准；本文件用于评审和对照。
 -- 约定：时间为毫秒 epoch 整数；JSON 存为 TEXT；每个派生实体都带 RawRef：
 --   raw_file_id, raw_line, raw_offset, raw_len
+-- INTEGER 主键 id 只是内部代理键，从不对外暴露；对外 ID 一律是业务键：会话 ID、
+--   实体 ID `<sessionId>#<t|s|b|c|k|x><seq>`、RequestHeader / blob 的 sha256 hex。
 
 -- 只在建库时设置一次
 PRAGMA page_size = 8192;
@@ -96,7 +98,7 @@ CREATE TABLE sessions(
   native_id           TEXT NOT NULL,
   parent_session_id   TEXT REFERENCES sessions(id) ON DELETE SET NULL,
   root_session_id     TEXT NOT NULL,                    -- 顶层会话为自身
-  parent_tool_call_id INTEGER,
+  parent_tool_call_id TEXT,                             -- 父会话中发起它的调用的 native_call_id
   agent_type          TEXT,
   agent_name          TEXT,
   depth               INTEGER NOT NULL DEFAULT 0,
@@ -146,7 +148,7 @@ CREATE TABLE session_links(
   parent_session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   child_session_id  TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   kind              TEXT NOT NULL CHECK (kind IN ('subagent', 'spawn', 'resume', 'fork')),
-  via_tool_call_id  INTEGER,
+  via_tool_call_id  TEXT,                               -- native_call_id
   meta              TEXT,                               -- JSON，比如 .meta.json 的内容
   PRIMARY KEY (parent_session_id, child_session_id, kind)
 ) STRICT, WITHOUT ROWID;
@@ -174,6 +176,7 @@ CREATE TABLE turns(
   trigger         TEXT,                                 -- human | queued | system | subagent
   started_at      INTEGER,
   ended_at        INTEGER,
+  duration_ms     INTEGER,
   status          TEXT    NOT NULL CHECK (status IN ('open', 'completed', 'interrupted', 'error')),
   prompt_block_id INTEGER,
   prompt_preview  TEXT,
@@ -260,6 +263,7 @@ CREATE TABLE tool_calls(
   raw_file_id INTEGER, raw_line INTEGER, raw_offset INTEGER, raw_len INTEGER,
   result_raw_line     INTEGER,
   result_raw_offset   INTEGER,
+  result_raw_len      INTEGER,
   UNIQUE (session_id, native_call_id)
 ) STRICT;
 CREATE INDEX tool_calls_step    ON tool_calls(step_id, seq);
@@ -270,9 +274,10 @@ CREATE INDEX tool_calls_pending ON tool_calls(session_id) WHERE status = 'pendin
 CREATE TABLE hook_runs(
   id             INTEGER PRIMARY KEY,
   session_id     TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  seq            INTEGER NOT NULL,
   turn_id        INTEGER REFERENCES turns(id) ON DELETE CASCADE,
   step_id        INTEGER,
-  tool_call_id   INTEGER,
+  tool_call_id   TEXT,  -- native_call_id
   event          TEXT NOT NULL,         -- PreToolUse|PostToolUse|Stop|SessionStart|UserPromptSubmit|…
   hook_command   TEXT,
   decision       TEXT,
@@ -282,7 +287,8 @@ CREATE TABLE hook_runs(
   stderr_blob_id INTEGER REFERENCES blobs(id),
   preview        TEXT,
   at             INTEGER,
-  raw_file_id INTEGER, raw_line INTEGER, raw_offset INTEGER, raw_len INTEGER
+  raw_file_id INTEGER, raw_line INTEGER, raw_offset INTEGER, raw_len INTEGER,
+  UNIQUE (session_id, seq)
 ) STRICT;
 CREATE INDEX hook_runs_session ON hook_runs(session_id, at);
 CREATE INDEX hook_runs_tool    ON hook_runs(tool_call_id) WHERE tool_call_id IS NOT NULL;
@@ -306,6 +312,9 @@ CREATE TABLE compactions(
   kept_refs            TEXT,               -- JSON：原样保留到新上下文的内容
   call_input_tokens    INTEGER,            -- 压缩调用本身的 usage（能拿到时）
   call_output_tokens   INTEGER,
+  call_cache_read_tokens  INTEGER,
+  call_cache_write_tokens INTEGER,
+  call_reasoning_tokens   INTEGER,
   missing_fields       TEXT,               -- JSON：["prompt","summary","rawOutput",…]
   raw_file_id INTEGER, raw_line INTEGER, raw_offset INTEGER, raw_len INTEGER,
   UNIQUE (session_id, seq)
@@ -316,7 +325,7 @@ CREATE TABLE context_items(  -- 上下文窗口模型：回答"第 N 步看到�
   seq                     INTEGER NOT NULL,
   epoch                   INTEGER NOT NULL,
   block_id                INTEGER REFERENCES content_blocks(id),
-  tool_call_id            INTEGER,
+  tool_call_id            TEXT,  -- native_call_id
   kind                    TEXT    NOT NULL,   -- message|tool_use|tool_result|summary|kept|attachment
   tokens_est              INTEGER,
   added_step_seq          INTEGER NOT NULL,   -- 第一个包含它的请求

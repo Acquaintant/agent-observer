@@ -115,14 +115,14 @@ Turn {                                  // 一轮 = 一次用户（或系统）�
 
 Step {                                  // 一步 = 一次模型请求和它的响应
   seq; seqInTurn; nativeRequestId?; model; effort?;
-  requestHeaderId?;                     // 指向去重后的系统提示词 + 工具定义快照
+  requestHeaderHash?;                   // 指向去重后的系统提示词 + 工具定义快照（RequestHeader.hash）
   contextEpoch;                         // 每次压缩加 1
   usage: Usage; contextTokens;          // 本次请求的上下文 token 数，用于画曲线
   ttftMs?; startedAt; endedAt?; stopReason?; error?;
 }
 
-ContentBlock {                          // 消息内容：text / thinking / reasoning / tool_use / tool_result / image / attachment / summary
-  seq; role; kind; text | preview + blobRef; flags;   // flags：meta、synthetic、encrypted、compact_summary
+ContentBlock {                          // 消息内容：text / thinking / reasoning / tool_use / tool_result / image / attachment / summary / meta
+  seq; role; kind; text | preview + blobRef; flags;   // flags：meta、synthetic、encrypted、compact_summary、sidechain
 }
 
 ToolCall {
@@ -140,22 +140,24 @@ Compaction {
   preTokens?; postTokens?;
   shadowed: { fromItemSeq; toItemSeq }; // 被压掉的上下文范围（原始数据不删，只标记）
   keptRefs;                             // 原样保留到新上下文的内容
-  summaryBlockId?;                      // Claude：摘要原文；Codex：标记为 encrypted
+  summaryBlockSeq?;                     // Claude：摘要原文；Codex：标记为 encrypted
   callUsage?;                           // 压缩调用本身的 token（Codex 可以关联到）
-  missing: ('prompt' | 'summary' | 'rawOutput' | 'callUsage' | ...)[];  // 界面据此标注"未记录"
+  missing: ('prompt' | 'summary' | 'rawOutput' | 'callUsage' | 'tokens' | ...)[];  // 界面据此标注"未记录"
 }
 
 ContextItem {                           // 上下文窗口模型：每条内容在哪一步进入、哪一步被移出
-  seq; epoch; blockId | toolCallId; kind; tokensEst;
-  addedStepSeq; droppedStepSeq?; droppedByCompactionId?;
+  seq; epoch; blockSeq | toolCallId; kind; tokensEst;
+  addedStepSeq; droppedStepSeq?; droppedByCompactionSeq?;
 }
 
 RequestHeader { hash; system: blobRef; tools: blobRef; toolNames; params; model }   // 按 hash 去重
 
-Usage { input; output; cacheRead; cacheWrite; reasoning }
+Usage { input; output; cacheRead; cacheWrite; reasoning }   // input 是未命中缓存的输入 token；OpenAI 风格的 usage 由适配器减去 cached tokens
 
 RawRef { fileId; line; offset; len }    // 每个实体都带，界面可以一键跳到原始 JSON
 ```
+
+实体的对外 ID（`/api/turns/:id`、`/api/compactions/:id` 等使用）是 `<sessionId>#<类型字母><seq>`，类型字母为 `t`（轮）、`s`（步）、`b`（内容块）、`c`（工具调用）、`k`（压缩）、`x`（上下文条目），例如 `claude:<uuid>#t3`；RequestHeader 用 sha256 hex。
 
 ### 3.2 统一事件（ObsEvent）
 
@@ -219,12 +221,14 @@ interface Storage {
 
 interface IngestRepository {
   getFileCheckpoint(path): Promise<FileCheckpoint | null>;
+  ensureFile(file): Promise<FileCheckpoint>;  // 没有记录时创建 files 行，返回 fileId
   listFiles(filter): Promise<FileCheckpoint[]>;
   // 一批数据和检查点在同一个事务里提交；返回本批变化，供 SSE 推送
   commitBatch(batch: IngestBatch): Promise<ChangeSet>;
   // 删除某个文件 resumeOffset 之后的派生数据（重新解析最后一个未结束的轮之前调用）
+  // 同一事务内按剩余的行重算受影响会话的统计（stats），避免重新提交时重复累加
   truncateDerived(fileId, fromOffset): Promise<void>;
-  rebuildSession(sessionId): Promise<void>;
+  rebuildSession(sessionId): Promise<void>;   // 同样重置并重算会话统计
   markFileMissing(fileId): Promise<void>;
   markFileSuperseded(oldFileId, newFileId): Promise<void>;
   putRawChunk(chunk): Promise<void>;          // 只有 Claude 来源会调用
@@ -262,7 +266,7 @@ interface Redactor {                                         // 写入远端前�
 - 建表和迁移用 Kysely migration。只使用两边都有的类型：整数、文本、二进制、JSON 存为文本。
 - 主键使用确定性的业务 ID（会话 ID、`(session_id, seq)`、`native_call_id`），不依赖自增 ID 的值，这样重复导入是幂等的。
 - 时间统一存毫秒级 epoch 整数。
-- `packages/storage` 提供一套契约测试：用 fixture 导入后，断言各个查询的结果。SQLite 实现必须通过；以后的 PostgreSQL 实现跑同一套测试。
+- `packages/storage` 提供一套契约测试：提交一组黄金 IngestBatch 数据（由 ingest 的测试从 fixture 生成，存放在 `contract/data/`）后，断言各个查询的结果。SQLite 实现必须通过；以后的 PostgreSQL 实现跑同一套测试。
 
 ### 5.2 SQLite 实现（v1）
 

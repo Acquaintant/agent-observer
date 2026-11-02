@@ -31,15 +31,15 @@
    │ 文件发现/读取│ │ 原始行→事件  │ │ 接口+契约测试│ │ (只用类型)  │
    └─────┬──────┘ └──────┬──────┘ └─────┬──────┘ └────────────┘
          │               │        ┌─────┴────────┐
-         └───────┬───────┘        ▼              ▼
-                 ▼         ┌──────────────┐ ┌──────────────────┐
-           ┌──────────┐    │storage-sqlite│ │storage-postgres  │
-           │  ingest  │───▶│   (v1)       │ │   (以后)         │
-           └────┬─────┘    └──────┬───────┘ └──────────────────┘
-                │                 │
-                ▼                 ▼
-           ┌────────────────────────┐
-           │        server          │  组装：选存储实现、起 worker、HTTP/SSE
+         ├───────┬───────┘        ▼              ▼
+         │       ▼         ┌──────────────┐ ┌──────────────────┐
+         │ ┌──────────┐    │storage-sqlite│ │storage-postgres  │
+         │ │  ingest  │───▶│   (v1)       │ │   (以后)         │
+         │ └────┬─────┘    └──────┬───────┘ └──────────────────┘
+         │      │                 │
+         │      ▼                 ▼
+         │ ┌────────────────────────┐
+         └▶│        server          │  组装：选存储实现、起 worker、HTTP/SSE
            └───────────┬────────────┘
                        ▼
                  ┌──────────┐
@@ -53,7 +53,7 @@
 - `source` 只依赖 `model`，不知道记录内容的含义。
 - `ingest` 依赖 `model`、`source`、`adapter-*` 和 `storage`（接口），**不依赖任何具体的存储实现**。
 - `storage-sqlite` 只依赖 `model` 和 `storage`。
-- 只有 `server` 知道用的是哪个存储实现。
+- `server` 依赖 `model`、`source`（默认根目录、清理提醒）、`storage`、`storage-sqlite` 和 `ingest`；只有 `server` 知道用的是哪个存储实现。
 - `web` 只从 `model` 引入类型，通过 HTTP 和后端通信。
 
 ## 3. 各包代码结构
@@ -63,7 +63,8 @@
 ```
 src/
   ids.ts            会话 ID 的构造和解析：claude:<uuid>、codex:<uuid>、claude:<uuid>/agent-<id>
-  raw.ts            RawRecord、RawRef
+  raw.ts            RawRecord、RawRef、DiscoveredFile
+  adapter.ts        Adapter、Parser、ParseContext 接口（适配器实现，ingest 消费）
   events.ts         ObsEvent 可辨识联合类型（按 type 区分）
   entities.ts       Session、Turn、Step、ContentBlock、ToolCall、HookRun、Compaction、ContextItem、RequestHeader
   usage.ts          Usage 和 token 的合并、求和工具函数
@@ -87,7 +88,7 @@ src/
 
 ### 3.3 `packages/adapter-claude-code`、`packages/adapter-codex`
 
-两个适配器实现同一个接口：
+两个适配器实现同一个接口（定义在 `packages/model/src/adapter.ts`）：
 
 ```ts
 interface Adapter {
@@ -132,12 +133,15 @@ src/
   batch.ts          IngestBatch：一批要写入的实体，加上文件检查点
   changes.ts        ChangeSet、Change
   retention.ts      RetentionPolicy
-  errors.ts         StorageError、SchemaMismatchError
+  errors.ts         StorageError、SchemaMismatchError、NotFoundError
 contract/
   run-contract.ts   runStorageContract(makeStorage)：任何实现都调用这个函数注册同一套测试
+  context.ts        ContractContext：每个用例拿到的新存储实例和 data/ 目录
+  lifecycle.spec.ts migrate 幂等、schema 不匹配、派生层重建
   ingest.spec.ts    幂等写入、truncateDerived、rebuild、superseded、missing
   query.spec.ts     列表、搜索、会话树、曲线、压缩详情、第 N 步的上下文
   blobs.spec.ts     去重、压缩、清理未引用的 blob
+  data/             黄金 IngestBatch JSON（由 ingest 的测试从 fixtures 生成，见其中 README）
 ```
 
 ### 3.5 `packages/storage-sqlite`
@@ -302,4 +306,4 @@ src/
 | server | 用 Hono 的 `app.request()` 直接测路由，不起真实端口 |
 | web | 关键组件（曲线、压缩详情）做组件测试；M1 之后再加 Playwright 冒烟测试 |
 
-**fixture**：`scripts/collect-fixtures.ts` 从本机会话中挑样本，用脱敏规则把文本内容替换成等长的占位符，保留结构、字段名、数字和 ID 的关联关系，然后放进 `fixtures/claude-code/`、`fixtures/codex/`。每个 fixture 配一份 `README` 说明它覆盖了什么场景（压缩、子 agent、hook、加密推理……）。
+**fixture**：`scripts/collect-fixtures.ts` 从本机会话中挑样本，用脱敏规则处理：文本内容替换为等长占位符；邮箱、主机名、git 远端、用户目录和 Claude 项目目录用编号的规范占位符；agent 定义的结构保留字段名和数字，用户内容（文件内容、自定义工具参数、工具打印的 JSON）连字段名和数字一起打乱；结构和 ID 的关联关系保持不变，然后放进 `fixtures/claude-code/`、`fixtures/codex/`。每个 fixture 配一份 `README` 说明它覆盖了什么场景（压缩、子 agent、hook、加密推理……）。
