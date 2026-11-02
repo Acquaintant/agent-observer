@@ -1,0 +1,305 @@
+# agent-observer 技术架构与代码结构
+
+本文讲"代码怎么组织、运行时怎么跑"。产品决策、数据模型和存储设计见 `design.md`，表结构见 `schema.sql`。
+
+## 1. 技术栈
+
+| 领域 | 选型 | 说明 |
+|---|---|---|
+| 运行时 | Node ≥ 24 | 内置 `node:sqlite`、`zlib.zstd*`、`fs.watch`，后端尽量零原生依赖 |
+| 语言 | TypeScript（strict），ESM | 全仓库统一一套 `tsconfig.base.json` |
+| 包管理 | pnpm workspace | 本机 pnpm 11.7 |
+| 构建 | tsdown（库和 CLI）、Vite（前端） | 与 deepseek-harness 一致 |
+| 数据库访问 | Kysely | SQLite 用自写的 `node:sqlite` dialect；以后 PostgreSQL 用官方 dialect |
+| HTTP | Hono（运行在 `@hono/node-server` 上） | 轻量，内置 SSE 支持 |
+| 运行时校验 | zod | 校验 API 参数和配置文件；不用来解析 transcript（太慢，适配器手写容错解析） |
+| 前端 | React 19、TanStack Query、TanStack Virtual、Tailwind | 记录列表很长，必须虚拟滚动 |
+| 图表 | 轻量 SVG 自绘（上下文曲线只是一条折线加标记点） | 不引入图表库 |
+| 测试 | vitest | 单元测试、契约测试、fixture 快照测试 |
+| 代码规范 | Biome（lint 和 format） | 一个工具管两件事 |
+
+## 2. 包与依赖关系
+
+```
+                         ┌──────────┐
+                         │  model   │  纯类型：实体、ObsEvent、RawRef
+                         └────┬─────┘
+          ┌──────────────┬────┴─────────┬───────────────┐
+          ▼              ▼              ▼               ▼
+   ┌────────────┐ ┌─────────────┐ ┌────────────┐ ┌────────────┐
+   │   source   │ │ adapter-*   │ │  storage   │ │    web     │
+   │ 文件发现/读取│ │ 原始行→事件  │ │ 接口+契约测试│ │ (只用类型)  │
+   └─────┬──────┘ └──────┬──────┘ └─────┬──────┘ └────────────┘
+         │               │        ┌─────┴────────┐
+         └───────┬───────┘        ▼              ▼
+                 ▼         ┌──────────────┐ ┌──────────────────┐
+           ┌──────────┐    │storage-sqlite│ │storage-postgres  │
+           │  ingest  │───▶│   (v1)       │ │   (以后)         │
+           └────┬─────┘    └──────┬───────┘ └──────────────────┘
+                │                 │
+                ▼                 ▼
+           ┌────────────────────────┐
+           │        server          │  组装：选存储实现、起 worker、HTTP/SSE
+           └───────────┬────────────┘
+                       ▼
+                 ┌──────────┐
+                 │   cli    │  解析参数、读配置、启动 server、打开浏览器
+                 └──────────┘
+```
+
+**依赖规则**（用 Biome 的 `noRestrictedImports` 或 dependency-cruiser 检查）：
+- `model` 不依赖任何包。
+- `adapter-*` 只依赖 `model`，不碰文件系统和数据库：输入是一行行的 `RawRecord`，输出是 `ObsEvent`，所以可以纯用 fixture 测试。
+- `source` 只依赖 `model`，不知道记录内容的含义。
+- `ingest` 依赖 `model`、`source`、`adapter-*` 和 `storage`（接口），**不依赖任何具体的存储实现**。
+- `storage-sqlite` 只依赖 `model` 和 `storage`。
+- 只有 `server` 知道用的是哪个存储实现。
+- `web` 只从 `model` 引入类型，通过 HTTP 和后端通信。
+
+## 3. 各包代码结构
+
+### 3.1 `packages/model`
+
+```
+src/
+  ids.ts            会话 ID 的构造和解析：claude:<uuid>、codex:<uuid>、claude:<uuid>/agent-<id>
+  raw.ts            RawRecord、RawRef
+  events.ts         ObsEvent 可辨识联合类型（按 type 区分）
+  entities.ts       Session、Turn、Step、ContentBlock、ToolCall、HookRun、Compaction、ContextItem、RequestHeader
+  usage.ts          Usage 和 token 的合并、求和工具函数
+  api.ts            server 与 web 共用的接口响应类型
+  index.ts
+```
+
+### 3.2 `packages/source`
+
+```
+src/
+  roots.ts          默认根目录：~/.claude/projects、~/.codex/sessions、~/.codex/archived_sessions
+  discover.ts       扫描根目录，识别文件角色（main / subagent / subagent_meta），读取会话 ID
+  watcher.ts        fs.watch 加定时 stat 兜底，发出 FileChanged 事件，带防抖
+  reader.ts         从给定偏移读取，按换行切分，保留半行；返回 RawRecord[] 和新的偏移
+  zstd.ts           .zst 流式解压；解压后的偏移映射
+  fingerprint.ts    head_hash、tail_fp 的计算
+  identity.ts       判断文件是被追加、被改写，还是迁移成了 .zst / 挪进了 archived_sessions
+  liveness.ts       live 判断：Claude 看 ~/.claude/sessions/<pid>.json 和进程是否存在，Codex 看修改时间和 task_complete
+```
+
+### 3.3 `packages/adapter-claude-code`、`packages/adapter-codex`
+
+两个适配器实现同一个接口：
+
+```ts
+interface Adapter {
+  readonly agent: 'claude-code' | 'codex';
+  readonly version: number;                       // ADAPTER_VERSION，解析规则变化时加 1
+  matches(file: DiscoveredFile): boolean;
+  createParser(ctx: ParseContext): Parser;        // 每个文件一个有状态的 parser
+}
+
+interface Parser {
+  push(record: RawRecord): ObsEvent[];            // 读进一行，吐出零个或多个事件
+  flush(): ObsEvent[];                            // 读到文件末尾时调用，用于收尾未结束的 step
+  safePoint(): RawRef;                            // 当前最早一个未结束的轮的起点，也就是 resume_offset
+}
+```
+
+适配器内部结构（以 Claude Code 为例）：
+
+```
+src/
+  index.ts              导出 Adapter
+  parser.ts             Parser 主体：按 type / subtype 分发
+  records/              每种原始记录一个处理函数
+    user.ts  assistant.ts  system.ts  attachment.ts  api-request.ts  ...
+  step-assembler.ts     把同一个 message.id 的多行合并成一个 Step
+  compaction.ts         compact_boundary + isCompactSummary → compaction/* 事件
+  subagent.ts           读取 .meta.json，生成 subagent/link
+  request-chain.ts      api-request 的 base/keep/tail 消息链还原
+test/
+  *.test.ts             用 fixtures/claude-code/* 做快照测试
+```
+
+Codex 适配器结构相同，多一个 `compacted.ts`（`replacement_history`、`compaction_response_id` 关联），以及按 `response_id` 切分 Step 的 `step-boundary.ts`。
+
+### 3.4 `packages/storage`（接口和契约测试）
+
+```
+src/
+  storage.ts        Storage、IngestRepository、QueryRepository 接口（见 design.md 5.1）
+  blob-store.ts     BlobStore 接口、BlobRef
+  redactor.ts       Redactor 接口和直通实现 NoopRedactor
+  batch.ts          IngestBatch：一批要写入的实体，加上文件检查点
+  changes.ts        ChangeSet、Change
+  retention.ts      RetentionPolicy
+  errors.ts         StorageError、SchemaMismatchError
+contract/
+  run-contract.ts   runStorageContract(makeStorage)：任何实现都调用这个函数注册同一套测试
+  ingest.spec.ts    幂等写入、truncateDerived、rebuild、superseded、missing
+  query.spec.ts     列表、搜索、会话树、曲线、压缩详情、第 N 步的上下文
+  blobs.spec.ts     去重、压缩、清理未引用的 blob
+```
+
+### 3.5 `packages/storage-sqlite`
+
+```
+src/
+  index.ts              createSqliteStorage({ path }) → Storage
+  dialect/              node:sqlite 的 Kysely dialect（Driver、Connection，同步 API 包装成 Promise）
+  connection.ts         打开数据库、设置 PRAGMA、检查 application_id、以 0600 权限创建文件
+  migrations/
+    0001_archive.ts     sources、files、blobs、raw_chunks、schema_migrations、app_state
+    0002_derived.ts     会话链路相关的所有表和索引
+    0003_search.ts      FTS5 虚拟表（SQLite 独有，用 sql`` 原样写）
+  schema.ts             Kysely 的数据库类型定义（表 → 列类型）
+  ingest-repo.ts        IngestRepository 实现：commitBatch 在 BEGIN IMMEDIATE 事务里执行
+  query-repo.ts         QueryRepository 实现
+  queries/              需要方言优化的查询各一个文件
+    curve.ts  search.ts  context-at.ts  session-tree.ts
+  blob-store.ts         BlobStore 实现：sha256、zstd、ON CONFLICT DO NOTHING
+  raw.ts                getRaw：先读源文件，失败再从 raw_chunks 读
+test/
+  contract.test.ts      runStorageContract(() => createSqliteStorage({ path: ':memory:' }))
+```
+
+### 3.6 `packages/ingest`
+
+```
+src/
+  coordinator.ts    跑在 worker 里的总控：收到 FileChanged → 读取 → 解析 → 组装 → 写入
+  file-task.ts      处理单个文件：取检查点、判断身份变化、从 resume_offset 读到末尾
+  assembler.ts      ObsEvent → 实体：维护当前的 turn / step，分配 seq，配对 tool_call 和 tool_result
+  context-model.ts  维护 context_items：每一步新增了哪些内容；遇到压缩时标记被移出的内容，epoch 加 1
+  stats.ts          会话统计的增量累加
+  batcher.ts        按行数、字节数或时间切批（2000 行 / 8 MiB / 50 ms）
+  rebuild.ts        adapter_version 落后时逐个会话重建
+  retention.ts      定时执行清理
+  progress.ts       首次导入的进度
+  worker.ts         worker_thread 入口：和主线程之间用带类型的消息通信
+```
+
+### 3.7 `packages/server`
+
+```
+src/
+  app.ts            Hono 应用：注册路由、错误处理、只监听 127.0.0.1
+  config.ts         读取 ~/.agent-observer/config.json（用 zod 校验），合并命令行参数
+  storage.ts        根据配置创建存储实现（v1 只有 sqlite）
+  ingest-host.ts    启动 ingest worker，把它发来的 ChangeSet 转给 SSE hub
+  sse.ts            SSE hub：按频道分发（列表、单个会话、导入进度）；Last-Event-ID 补发
+  routes/
+    sessions.ts  turns.ts  compactions.ts  context.ts  headers.ts  blobs.ts  raw.ts  stream.ts
+  privacy.ts        输出前去掉账号字段（creator_user_id 等）
+  static.ts         生产模式下托管 web 的构建产物
+```
+
+### 3.8 `apps/web`
+
+```
+src/
+  main.tsx  App.tsx  router.tsx
+  api/              fetch 封装 + TanStack Query hooks；useEventStream（SSE 订阅后更新查询缓存）
+  pages/
+    SessionList/    会话列表、过滤、搜索、清理期限提醒横幅
+    Session/        会话视图（三块布局）
+  components/
+    ContextCurve/   上下文曲线：SVG 折线、压缩标记点、刷选范围
+    Ledger/         记录列表：Turn、Step、ToolCall、Compaction、HeaderChange 行（虚拟滚动）
+    Inspector/      详情面板：内容、usage、请求快照、原始 JSON
+    Compaction/     压缩详情的四个标签页
+    HeaderDiff/     系统提示词和工具定义的对比
+    common/         代码块、JSON 树、token 徽章、耗时、"未记录"标记
+  state/            选中项、实时跟随开关（Zustand）
+```
+
+### 3.9 `apps/cli`
+
+```
+src/
+  main.ts           agent-observer [serve] [--port 3090] [--db <path>] [--no-open]
+                    agent-observer ingest --once     只导入不起服务（调试用）
+                    agent-observer rebuild [<session>]
+                    agent-observer doctor            检查根目录、数据库、Node 版本、清理期限
+```
+
+## 4. 运行时模型
+
+```
+┌──────────────────────── Node 进程 ────────────────────────┐
+│                                                           │
+│  主线程                                                    │
+│  ├─ Hono HTTP server ──── QueryRepository（只读连接）       │
+│  ├─ SSE hub  ◀──────────────────────┐                      │
+│  └─ ingest-host ── postMessage ──┐  │ ChangeSet            │
+│                                  ▼  │                      │
+│  ingest worker_thread                                      │
+│  ├─ watcher（fs.watch + stat 轮询）                         │
+│  ├─ coordinator → file-task → reader → parser → assembler   │
+│  └─ IngestRepository（唯一的写连接）                         │
+│                                                           │
+└───────────────────────────────────────────────────────────┘
+          │ 读                                │ 读写
+          ▼                                   ▼
+   ~/.claude、~/.codex                 ~/.agent-observer/observer.db
+```
+
+- **单写者**：只有 worker 写数据库，不会出现锁竞争；WAL 让主线程的读不被写阻塞。
+- **worker 崩溃**：ingest-host 自动重启它；因为检查点和数据在同一个事务里，重启后从上一个检查点继续。
+- **主线程和 worker 之间的消息**（带类型）：
+  - 主线程 → worker：`start`、`rebuild(sessionId)`、`prune`、`stop`
+  - worker → 主线程：`changes(ChangeSet)`、`progress`、`error`、`ready`
+
+## 5. 关键流程
+
+**启动**
+1. CLI 读取配置，打开数据库并执行迁移。
+2. server 起 HTTP 服务，打开浏览器。
+3. worker 启动：
+   1. 扫描根目录。
+   2. 对比 `files` 表，把新增、变化、消失的文件排进队列。
+   3. 把 `adapter_version` 落后的会话排进重建队列。
+   4. 按最近修改时间倒序处理，让最近的会话最先能看。
+4. 首次导入时，界面显示进度条，已经导入完的会话可以先看。
+
+**实时跟随**：文件追加 → watcher 发事件（防抖 100 ms）→ file-task 从 `resume_offset` 读到末尾 → 解析、组装 → `commitBatch` → ChangeSet → SSE → 前端更新查询缓存并追加新行。
+
+**打开一个会话**：先请求 `tree`、`turns` 和 `curve`（都只是行数据，不碰 blob）→ 记录列表虚拟滚动，滚到哪一轮才请求那一轮的 `turns/:id` → 点开某一项时，详情面板按需请求 `blobs/:ref` 和 `raw`。
+
+## 6. 配置
+
+`~/.agent-observer/config.json`，所有字段都可选：
+
+```json
+{
+  "port": 3090,
+  "storage": { "kind": "sqlite", "path": "~/.agent-observer/observer.db" },
+  "sources": {
+    "claude-code": { "enabled": true, "roots": ["~/.claude/projects"] },
+    "codex": { "enabled": true, "roots": ["~/.codex/sessions", "~/.codex/archived_sessions"] }
+  },
+  "retention": { "pruneAfterDays": 180, "maxDbBytes": 2147483648 },
+  "ingest": { "pollIntervalMs": 3000 }
+}
+```
+
+以后加远端时，配置写成 `"storage": { "kind": "postgres", "url": "postgres://…", "redact": true }`。
+
+## 7. 错误处理原则
+
+- **单行解析失败**：跳过这一行，记到 `files.last_error`，继续往下读。适配器绝不因为一行坏数据而中断整个文件。
+- **不认识的记录类型**：输出 `unknown` 事件，原样保留，界面上显示为灰色的"未识别记录"。
+- **单个文件处理失败**：这个文件标为 `error`，其他文件照常处理；下次文件变化时重试。
+- **数据库不是 agent-observer 建的，或者 schema 版本比程序新**：拒绝打开并给出明确提示，不做任何修改。
+
+## 8. 测试策略
+
+| 层 | 测试方式 |
+|---|---|
+| adapter | 用 fixture 做快照测试：输入一个脱敏后的会话，断言输出的 ObsEvent 序列。另有针对每种记录类型的小用例 |
+| source | 在临时目录里模拟追加、半行写入、改写、迁移成 `.zst`、文件删除 |
+| ingest | 用内存 SQLite 跑端到端：导入 fixture → 断言实体树；分多次追加后的结果必须和一次性导入完全一致（幂等性） |
+| storage | 契约测试，任何实现都跑同一套 |
+| server | 用 Hono 的 `app.request()` 直接测路由，不起真实端口 |
+| web | 关键组件（曲线、压缩详情）做组件测试；M1 之后再加 Playwright 冒烟测试 |
+
+**fixture**：`scripts/collect-fixtures.ts` 从本机会话中挑样本，用脱敏规则把文本内容替换成等长的占位符，保留结构、字段名、数字和 ID 的关联关系，然后放进 `fixtures/claude-code/`、`fixtures/codex/`。每个 fixture 配一份 `README` 说明它覆盖了什么场景（压缩、子 agent、hook、加密推理……）。

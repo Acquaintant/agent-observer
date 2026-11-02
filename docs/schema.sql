@@ -1,0 +1,343 @@
+-- agent-observer 存储结构（SQLite 参考版本）
+-- 实际建表以 packages/storage-sqlite 中的 Kysely migration 为准；本文件用于评审和对照。
+-- 约定：时间为毫秒 epoch 整数；JSON 存为 TEXT；每个派生实体都带 RawRef：
+--   raw_file_id, raw_line, raw_offset, raw_len
+
+-- 只在建库时设置一次
+PRAGMA page_size = 8192;
+PRAGMA auto_vacuum = INCREMENTAL;
+PRAGMA application_id = 0x414F4253;  -- 'AOBS'
+-- 每次打开时设置
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 5000;
+PRAGMA temp_store = MEMORY;
+
+-- ============================================================
+-- 元数据
+-- ============================================================
+CREATE TABLE schema_migrations(
+  version    INTEGER PRIMARY KEY,
+  name       TEXT    NOT NULL,
+  applied_at INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE app_state(  -- store_id, derived_schema_version, last_change_seq
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+) STRICT;
+
+-- ============================================================
+-- 存档层：重建派生层时不动，只通过编号迁移修改
+-- ============================================================
+CREATE TABLE sources(
+  id             INTEGER PRIMARY KEY,
+  kind           TEXT NOT NULL CHECK (kind IN ('claude-code', 'codex')),
+  root_path      TEXT NOT NULL UNIQUE,
+  archive_policy TEXT NOT NULL CHECK (archive_policy IN ('raw', 'blobs'))  -- claude-code=raw, codex=blobs
+) STRICT;
+
+CREATE TABLE files(
+  id                INTEGER PRIMARY KEY,
+  source_id         INTEGER NOT NULL REFERENCES sources(id),
+  path              TEXT    NOT NULL UNIQUE,
+  role              TEXT    NOT NULL CHECK (role IN ('main', 'subagent', 'subagent_meta')),
+  native_session_id TEXT,                               -- 用于识别改写/迁移后的同一会话
+  codec             TEXT    NOT NULL DEFAULT 'none' CHECK (codec IN ('none', 'zstd')),
+  dev               INTEGER,
+  ino               INTEGER,
+  size              INTEGER NOT NULL DEFAULT 0,
+  mtime_ms          INTEGER,
+  head_hash         BLOB,                               -- 解压后前 4 KiB 的 sha256
+  committed_offset  INTEGER NOT NULL DEFAULT 0,         -- 最后一个完整换行之后的位置
+  committed_line    INTEGER NOT NULL DEFAULT 0,
+  resume_offset     INTEGER NOT NULL DEFAULT 0,         -- 最早一个未结束的轮的起点
+  resume_line       INTEGER NOT NULL DEFAULT 0,
+  tail_fp           BLOB,                               -- committed_offset 之前 4 KiB 的 sha256
+  adapter_version   INTEGER NOT NULL DEFAULT 0,
+  status            TEXT    NOT NULL DEFAULT 'active'
+                    CHECK (status IN ('active', 'idle', 'missing', 'superseded', 'error')),
+  superseded_by     INTEGER REFERENCES files(id),       -- .jsonl → .jsonl.zst；sessions → archived_sessions
+  missing_since     INTEGER,
+  last_error        TEXT,
+  last_ingest_at    INTEGER
+) STRICT;
+CREATE INDEX files_native ON files(native_session_id);
+CREATE INDEX files_status ON files(status);
+
+CREATE TABLE blobs(  -- 按内容去重；有意用 rowid 表（大行在 WITHOUT ROWID 下性能差）
+  id         INTEGER PRIMARY KEY,
+  hash       BLOB    NOT NULL UNIQUE,                   -- 原始字节的 sha256
+  codec      INTEGER NOT NULL,                          -- 0=none, 1=zstd
+  raw_len    INTEGER NOT NULL,
+  media_type TEXT    NOT NULL DEFAULT 'text/plain',
+  data       BLOB    NOT NULL,
+  created_at INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE raw_chunks(  -- 原始行，只有 archive_policy='raw' 的来源写入
+  file_id      INTEGER NOT NULL REFERENCES files(id),
+  start_offset INTEGER NOT NULL,
+  end_offset   INTEGER NOT NULL,
+  start_line   INTEGER NOT NULL,
+  line_count   INTEGER NOT NULL,
+  codec        INTEGER NOT NULL,
+  data         BLOB    NOT NULL,                        -- [start, end) 的 zstd，约 512 KiB 原文
+  PRIMARY KEY (file_id, start_offset)
+) STRICT;
+
+-- ============================================================
+-- 派生层：可从源文件或 raw_chunks 重建
+-- ============================================================
+CREATE TABLE sessions(
+  id                  TEXT PRIMARY KEY,                 -- 'claude:<uuid>' | 'codex:<uuid>' | 'claude:<uuid>/agent-<id>'
+  agent               TEXT NOT NULL CHECK (agent IN ('claude-code', 'codex')),
+  native_id           TEXT NOT NULL,
+  parent_session_id   TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+  root_session_id     TEXT NOT NULL,                    -- 顶层会话为自身
+  parent_tool_call_id INTEGER,
+  agent_type          TEXT,
+  agent_name          TEXT,
+  depth               INTEGER NOT NULL DEFAULT 0,
+  cwd                 TEXT,
+  git_branch          TEXT,
+  title               TEXT,
+  first_prompt        TEXT,
+  model               TEXT,
+  cli_version         TEXT,
+  started_at          INTEGER,
+  last_event_at       INTEGER,
+  ended_at            INTEGER,
+  status              TEXT NOT NULL DEFAULT 'live'
+                      CHECK (status IN ('live', 'idle', 'ended', 'source_missing', 'pruned')),
+  -- 统计：导入时增量累加
+  turn_count          INTEGER NOT NULL DEFAULT 0,
+  step_count          INTEGER NOT NULL DEFAULT 0,
+  tool_call_count     INTEGER NOT NULL DEFAULT 0,
+  tool_error_count    INTEGER NOT NULL DEFAULT 0,
+  compaction_count    INTEGER NOT NULL DEFAULT 0,
+  subagent_count      INTEGER NOT NULL DEFAULT 0,
+  input_tokens        INTEGER NOT NULL DEFAULT 0,
+  cache_read_tokens   INTEGER NOT NULL DEFAULT 0,
+  cache_write_tokens  INTEGER NOT NULL DEFAULT 0,
+  output_tokens       INTEGER NOT NULL DEFAULT 0,
+  reasoning_tokens    INTEGER NOT NULL DEFAULT 0,
+  peak_context_tokens INTEGER,
+  last_context_tokens INTEGER,
+  context_window      INTEGER,
+  revision            INTEGER NOT NULL DEFAULT 0,       -- 每次写入事务加 1，驱动 SSE
+  adapter_version     INTEGER NOT NULL,
+  raw_file_id INTEGER, raw_line INTEGER, raw_offset INTEGER, raw_len INTEGER
+) STRICT;
+CREATE INDEX sessions_recent ON sessions(last_event_at DESC) WHERE parent_session_id IS NULL;
+CREATE INDEX sessions_root   ON sessions(root_session_id, started_at);
+CREATE INDEX sessions_parent ON sessions(parent_session_id);
+CREATE INDEX sessions_cwd    ON sessions(cwd, last_event_at DESC);
+
+CREATE TABLE session_files(
+  session_id TEXT    NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  file_id    INTEGER NOT NULL REFERENCES files(id),
+  ord        INTEGER NOT NULL,
+  PRIMARY KEY (session_id, file_id)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE session_links(
+  parent_session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  child_session_id  TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  kind              TEXT NOT NULL CHECK (kind IN ('subagent', 'spawn', 'resume', 'fork')),
+  via_tool_call_id  INTEGER,
+  meta              TEXT,                               -- JSON，比如 .meta.json 的内容
+  PRIMARY KEY (parent_session_id, child_session_id, kind)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX session_links_child ON session_links(child_session_id);
+
+CREATE TABLE request_headers(
+  id               INTEGER PRIMARY KEY,
+  hash             BLOB    NOT NULL UNIQUE,             -- sha256(规范化的 system || tools || params)
+  system_blob_id   INTEGER REFERENCES blobs(id),
+  tools_blob_id    INTEGER REFERENCES blobs(id),
+  tool_count       INTEGER,
+  tool_names       TEXT,                                -- JSON 数组，用于 diff
+  model            TEXT,
+  params           TEXT,                                -- JSON
+  system_tokens_est INTEGER,
+  tools_tokens_est  INTEGER,
+  first_seen_at    INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE turns(
+  id              INTEGER PRIMARY KEY,
+  session_id      TEXT    NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  seq             INTEGER NOT NULL,
+  native_id       TEXT,
+  trigger         TEXT,                                 -- human | queued | system | subagent
+  started_at      INTEGER,
+  ended_at        INTEGER,
+  status          TEXT    NOT NULL CHECK (status IN ('open', 'completed', 'interrupted', 'error')),
+  prompt_block_id INTEGER,
+  prompt_preview  TEXT,
+  step_count      INTEGER NOT NULL DEFAULT 0,
+  tool_call_count INTEGER NOT NULL DEFAULT 0,
+  input_tokens    INTEGER NOT NULL DEFAULT 0,
+  output_tokens   INTEGER NOT NULL DEFAULT 0,
+  raw_file_id INTEGER, raw_line INTEGER, raw_offset INTEGER, raw_len INTEGER,
+  UNIQUE (session_id, seq)
+) STRICT;
+
+CREATE TABLE steps(  -- 一次模型请求
+  id                 INTEGER PRIMARY KEY,
+  session_id         TEXT    NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  turn_id            INTEGER NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+  seq                INTEGER NOT NULL,
+  seq_in_turn        INTEGER NOT NULL,
+  native_request_id  TEXT,                              -- Claude message.id；Codex response_id
+  model              TEXT,
+  effort             TEXT,
+  request_header_id  INTEGER REFERENCES request_headers(id),
+  context_epoch      INTEGER NOT NULL DEFAULT 0,        -- 每次压缩加 1
+  started_at         INTEGER,
+  ended_at           INTEGER,
+  ttft_ms            INTEGER,
+  stop_reason        TEXT,
+  error              TEXT,
+  input_tokens       INTEGER,
+  cache_read_tokens  INTEGER,
+  cache_write_tokens INTEGER,
+  output_tokens      INTEGER,
+  reasoning_tokens   INTEGER,
+  context_tokens     INTEGER,                           -- input + cache_read + cache_write，由 ingest 计算
+  usage_source       TEXT,                              -- reported | estimated | missing
+  raw_file_id INTEGER, raw_line INTEGER, raw_offset INTEGER, raw_len INTEGER,
+  UNIQUE (session_id, seq)
+) STRICT;
+CREATE INDEX steps_curve  ON steps(session_id, seq, context_tokens, output_tokens, context_epoch);  -- 覆盖索引
+CREATE INDEX steps_turn   ON steps(turn_id, seq_in_turn);
+CREATE INDEX steps_header ON steps(request_header_id);
+CREATE UNIQUE INDEX steps_native ON steps(session_id, native_request_id) WHERE native_request_id IS NOT NULL;
+
+CREATE TABLE content_blocks(
+  id          INTEGER PRIMARY KEY,
+  session_id  TEXT    NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  turn_id     INTEGER REFERENCES turns(id) ON DELETE CASCADE,
+  step_id     INTEGER REFERENCES steps(id) ON DELETE CASCADE,   -- 用户输入、工具结果为 NULL
+  seq         INTEGER NOT NULL,                                 -- 会话内全局顺序
+  role        TEXT    NOT NULL CHECK (role IN ('system', 'user', 'assistant', 'tool', 'developer')),
+  kind        TEXT    NOT NULL,   -- text|thinking|reasoning|tool_use|tool_result|image|attachment|meta|summary
+  text        TEXT,               -- ≤ 2 KiB 时为全文，否则为 512 字符预览
+  blob_id     INTEGER REFERENCES blobs(id),
+  byte_len    INTEGER NOT NULL DEFAULT 0,
+  tokens_est  INTEGER,
+  flags       INTEGER NOT NULL DEFAULT 0,  -- 位：meta、sidechain、synthetic、encrypted、compact_summary
+  raw_file_id INTEGER, raw_line INTEGER, raw_offset INTEGER, raw_len INTEGER,
+  UNIQUE (session_id, seq)
+) STRICT;
+CREATE INDEX blocks_step ON content_blocks(step_id);
+CREATE INDEX blocks_blob ON content_blocks(blob_id) WHERE blob_id IS NOT NULL;
+
+CREATE TABLE tool_calls(
+  id                  INTEGER PRIMARY KEY,
+  session_id          TEXT    NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  turn_id             INTEGER NOT NULL REFERENCES turns(id) ON DELETE CASCADE,
+  step_id             INTEGER NOT NULL REFERENCES steps(id) ON DELETE CASCADE,
+  seq                 INTEGER NOT NULL,
+  native_call_id      TEXT    NOT NULL,
+  name                TEXT    NOT NULL,
+  kind                TEXT,               -- builtin|mcp|custom|shell|subagent
+  input_json          TEXT,
+  input_blob_id       INTEGER REFERENCES blobs(id),
+  input_summary       TEXT,
+  output_preview      TEXT,
+  output_blob_id      INTEGER REFERENCES blobs(id),
+  output_bytes        INTEGER,
+  output_block_id     INTEGER REFERENCES content_blocks(id),
+  status              TEXT    NOT NULL CHECK (status IN ('pending', 'ok', 'error', 'denied', 'interrupted')),
+  exit_code           INTEGER,
+  started_at          INTEGER,
+  ended_at            INTEGER,
+  duration_ms         INTEGER,
+  subagent_session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+  raw_file_id INTEGER, raw_line INTEGER, raw_offset INTEGER, raw_len INTEGER,
+  result_raw_line     INTEGER,
+  result_raw_offset   INTEGER,
+  UNIQUE (session_id, native_call_id)
+) STRICT;
+CREATE INDEX tool_calls_step    ON tool_calls(step_id, seq);
+CREATE INDEX tool_calls_name    ON tool_calls(name, status);
+CREATE INDEX tool_calls_sub     ON tool_calls(subagent_session_id) WHERE subagent_session_id IS NOT NULL;
+CREATE INDEX tool_calls_pending ON tool_calls(session_id) WHERE status = 'pending';
+
+CREATE TABLE hook_runs(
+  id             INTEGER PRIMARY KEY,
+  session_id     TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  turn_id        INTEGER REFERENCES turns(id) ON DELETE CASCADE,
+  step_id        INTEGER,
+  tool_call_id   INTEGER,
+  event          TEXT NOT NULL,         -- PreToolUse|PostToolUse|Stop|SessionStart|UserPromptSubmit|…
+  hook_command   TEXT,
+  decision       TEXT,
+  exit_code      INTEGER,
+  duration_ms    INTEGER,
+  stdout_blob_id INTEGER REFERENCES blobs(id),
+  stderr_blob_id INTEGER REFERENCES blobs(id),
+  preview        TEXT,
+  at             INTEGER,
+  raw_file_id INTEGER, raw_line INTEGER, raw_offset INTEGER, raw_len INTEGER
+) STRICT;
+CREATE INDEX hook_runs_session ON hook_runs(session_id, at);
+CREATE INDEX hook_runs_tool    ON hook_runs(tool_call_id) WHERE tool_call_id IS NOT NULL;
+
+CREATE TABLE compactions(
+  id                   INTEGER PRIMARY KEY,
+  session_id           TEXT    NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  seq                  INTEGER NOT NULL,
+  trigger              TEXT,               -- auto|manual|overflow|unknown
+  at                   INTEGER,
+  duration_ms          INTEGER,
+  after_step_seq       INTEGER,
+  before_step_seq      INTEGER,
+  epoch_before         INTEGER NOT NULL,
+  epoch_after          INTEGER NOT NULL,
+  pre_tokens           INTEGER,
+  post_tokens          INTEGER,
+  shadow_from_item_seq INTEGER,            -- 被移出上下文的 context_items 范围
+  shadow_to_item_seq   INTEGER,
+  summary_block_id     INTEGER REFERENCES content_blocks(id),
+  kept_refs            TEXT,               -- JSON：原样保留到新上下文的内容
+  call_input_tokens    INTEGER,            -- 压缩调用本身的 usage（能拿到时）
+  call_output_tokens   INTEGER,
+  missing_fields       TEXT,               -- JSON：["prompt","summary","rawOutput",…]
+  raw_file_id INTEGER, raw_line INTEGER, raw_offset INTEGER, raw_len INTEGER,
+  UNIQUE (session_id, seq)
+) STRICT;
+
+CREATE TABLE context_items(  -- 上下文窗口模型：回答"第 N 步看到了什么"
+  session_id              TEXT    NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  seq                     INTEGER NOT NULL,
+  epoch                   INTEGER NOT NULL,
+  block_id                INTEGER REFERENCES content_blocks(id),
+  tool_call_id            INTEGER,
+  kind                    TEXT    NOT NULL,   -- message|tool_use|tool_result|summary|kept|attachment
+  tokens_est              INTEGER,
+  added_step_seq          INTEGER NOT NULL,   -- 第一个包含它的请求
+  dropped_step_seq        INTEGER,            -- 第一个不再包含它的请求
+  dropped_by_compaction_id INTEGER REFERENCES compactions(id),
+  PRIMARY KEY (session_id, seq)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX ctx_epoch ON context_items(session_id, epoch, seq);
+
+-- 全文检索：contentless FTS5，trigram 分词支持中文和代码片段
+-- rowid = content_blocks.id，或 tool_calls.id + 2^40
+CREATE VIRTUAL TABLE search_docs USING fts5(
+  body, session_id UNINDEXED, kind UNINDEXED, ref_id UNINDEXED, at UNINDEXED,
+  content = '', contentless_delete = 1, tokenize = 'trigram'
+);
+
+CREATE TABLE change_log(  -- SSE 补发用，只保留最近约 1 万条
+  seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id TEXT    NOT NULL,
+  revision   INTEGER NOT NULL,
+  kind       TEXT    NOT NULL,   -- session_upsert|turn|step|tool_call|compaction|rebuild
+  payload    TEXT    NOT NULL,
+  at         INTEGER NOT NULL
+) STRICT;
