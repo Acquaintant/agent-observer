@@ -1,0 +1,46 @@
+# Fixtures
+
+Redacted samples of real Claude Code and Codex sessions, used by the adapter, ingest and storage
+contract tests (design.md Q11, architecture.md §8). Regenerate with:
+
+    FIXTURE_SALT="$(cat /path/to/private/fixture-salt)" node scripts/collect-fixtures.ts
+
+Layout mirrors the agents' own directories so the source layer can be pointed at a fixture:
+
+- `claude-code/<fixture>/<project-dir>/<session>.jsonl` (+ `<session>/subagents/agent-*.jsonl`
+  and `.meta.json`)
+- `codex/<fixture>/sessions/YYYY/MM/DD/rollout-*.jsonl`
+
+Each fixture has a `README.md` (what it covers) and a `fixture.json` (the same, machine-readable).
+
+## Redaction
+
+`scripts/lib/redact.ts` replaces every string with a placeholder of the same length (same UTF-16
+length and UTF-8 byte length; letters, digits and CJK replaced, whitespace and punctuation kept)
+unless the string is structural:
+
+- kept: record/type tags and enums, ids (UUIDs, `toolu_`/`msg_`/`call_`/`resp_`… ids, hex hashes),
+  timestamps, model names, versions, built-in tool names, field names and numbers outside
+  content, booleans;
+- always redacted: prompts, assistant text, thinking, tool inputs and outputs, file contents,
+  system prompts and tool descriptions, paths (segment by segment, so shared prefixes stay shared),
+  git branches, account identifiers (`creator_user_id`, `organizationUuid`, …), signatures,
+  encrypted content, anything secret-shaped; MCP server/tool names are scrambled after the
+  `mcp__` prefix;
+- inside content (tool inputs/outputs, embedded JSON, file contents) numbers are scrambled
+  (same digit count) and field names are scrambled unless they are built-in tool parameters;
+- canonical placeholders that do not keep the original length: e-mails → `userN@example.com`,
+  hosts → `host-N.example`, git remotes → `owner-N/repo-N`, home directories → `userN`,
+  Claude project directories → `project-N`.
+
+Placeholders are deterministic for a given salt (HMAC), so equal strings stay equal and linkage
+between records survives. The salt comes only from the `FIXTURE_SALT` environment variable. Keep it
+private: in a file readable only by you (mode 600) outside the repository, never committed or
+passed on a command line. Without it a random salt is used. **Regenerating without the same salt rewrites
+every placeholder in every file**, so the whole fixture diff changes.
+
+The script refuses to write anything if a record's shape changed; if a value survived unchanged
+that is not an id, a short token under an allow-listed key, or a fixed harness phrase; if
+prose-like text survived; if either secret scanner fires; or if a sensitive value from the input
+(home path, user name, host name, git e-mail, GitHub login/id, cwd, project directory, account
+ids, e-mails, secret-shaped strings) appears in the output.

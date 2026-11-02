@@ -1,0 +1,17 @@
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+.DS_Store
+*.log
+.vite/
+# local databases created during development
+*.db
+*.db-wal
+*.db-shm
+# raw (unredacted) fixture staging; never commit
+.fixtures-raw/
+# secrets and local SQLite stores
+.env*
+*.sqlite
+*.sqlite3

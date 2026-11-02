@@ -1,0 +1,31 @@
+{
+  "name": "@agent-observer/ingest",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Event -> entity tree assembly, stats, checkpoints; depends only on storage interfaces.",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": {
+      "source": "./src/index.ts",
+      "types": "./dist/index.d.mts",
+      "default": "./dist/index.mjs"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsdown"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "@agent-observer/model": "workspace:*",
+    "@agent-observer/source": "workspace:*",
+    "@agent-observer/adapter-claude-code": "workspace:*",
+    "@agent-observer/adapter-codex": "workspace:*",
+    "@agent-observer/storage": "workspace:*"
+  }
+}

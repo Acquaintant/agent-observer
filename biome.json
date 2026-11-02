@@ -1,0 +1,1087 @@
+{
+  "$schema": "./node_modules/@biomejs/biome/configuration_schema.json",
+  "vcs": {
+    "enabled": true,
+    "clientKind": "git",
+    "useIgnoreFile": true
+  },
+  "files": {
+    "includes": [
+      "**",
+      "!**/dist",
+      "!**/node_modules",
+      "!fixtures",
+      "!docs",
+      "!**/*.md",
+      "!pnpm-lock.yaml"
+    ]
+  },
+  "formatter": {
+    "enabled": true,
+    "indentStyle": "space",
+    "indentWidth": 2,
+    "lineWidth": 100
+  },
+  "javascript": {
+    "formatter": {
+      "quoteStyle": "single",
+      "trailingCommas": "all",
+      "semicolons": "always"
+    }
+  },
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "style": {
+        "useNodejsImportProtocol": "error",
+        "useImportType": "error",
+        "useExportType": "error"
+      }
+    }
+  },
+  "assist": {
+    "enabled": true,
+    "actions": {
+      "source": {
+        "organizeImports": "on"
+      }
+    }
+  },
+  "overrides": [
+    {
+      "includes": ["packages/model/src/**", "packages/model/contract/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "@agent-observer/source",
+                      "@agent-observer/source/**",
+                      "@agent-observer/adapter-claude-code",
+                      "@agent-observer/adapter-claude-code/**",
+                      "@agent-observer/adapter-codex",
+                      "@agent-observer/adapter-codex/**",
+                      "@agent-observer/storage",
+                      "@agent-observer/storage/**",
+                      "@agent-observer/storage-sqlite",
+                      "@agent-observer/storage-sqlite/**",
+                      "@agent-observer/ingest",
+                      "@agent-observer/ingest/**",
+                      "@agent-observer/server",
+                      "@agent-observer/server/**",
+                      "@agent-observer/web",
+                      "@agent-observer/web/**",
+                      "agent-observer",
+                      "agent-observer/**"
+                    ],
+                    "message": "@agent-observer/model may only import workspace packages: (none) (architecture.md §2)."
+                  },
+                  {
+                    "group": ["../../**"],
+                    "message": "Do not reach into another package through a relative path; import it by package name."
+                  },
+                  {
+                    "group": ["*", "*/**", "@*/**", "!./**", "!../**"],
+                    "message": "model is pure types and functions: no packages, no Node built-ins (architecture.md §2). Allowed bare imports: (none)."
+                  }
+                ]
+              }
+            },
+            "noRestrictedGlobals": {
+              "level": "error",
+              "options": {
+                "deniedGlobals": {
+                  "process": "pure packages must not read process state (architecture.md §2)",
+                  "Buffer": "use Uint8Array; Buffer is Node-specific",
+                  "require": "ESM only",
+                  "__dirname": "no filesystem access",
+                  "__filename": "no filesystem access",
+                  "fetch": "no network access",
+                  "XMLHttpRequest": "no network access",
+                  "WebSocket": "no network access"
+                }
+              }
+            }
+          },
+          "correctness": {
+            "noProcessGlobal": "error"
+          }
+        }
+      }
+    },
+    {
+      "includes": ["packages/model/test/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "@agent-observer/source",
+                      "@agent-observer/source/**",
+                      "@agent-observer/adapter-claude-code",
+                      "@agent-observer/adapter-claude-code/**",
+                      "@agent-observer/adapter-codex",
+                      "@agent-observer/adapter-codex/**",
+                      "@agent-observer/storage",
+                      "@agent-observer/storage/**",
+                      "@agent-observer/storage-sqlite",
+                      "@agent-observer/storage-sqlite/**",
+                      "@agent-observer/ingest",
+                      "@agent-observer/ingest/**",
+                      "@agent-observer/server",
+                      "@agent-observer/server/**",
+                      "@agent-observer/web",
+                      "@agent-observer/web/**",
+                      "agent-observer",
+                      "agent-observer/**"
+                    ],
+                    "message": "@agent-observer/model may only import workspace packages: (none) (architecture.md §2)."
+                  },
+                  {
+                    "group": ["../../**"],
+                    "message": "Do not reach into another package through a relative path; import it by package name."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["packages/source/src/**", "packages/source/contract/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "@agent-observer/adapter-claude-code",
+                      "@agent-observer/adapter-claude-code/**",
+                      "@agent-observer/adapter-codex",
+                      "@agent-observer/adapter-codex/**",
+                      "@agent-observer/storage",
+                      "@agent-observer/storage/**",
+                      "@agent-observer/storage-sqlite",
+                      "@agent-observer/storage-sqlite/**",
+                      "@agent-observer/ingest",
+                      "@agent-observer/ingest/**",
+                      "@agent-observer/server",
+                      "@agent-observer/server/**",
+                      "@agent-observer/web",
+                      "@agent-observer/web/**",
+                      "agent-observer",
+                      "agent-observer/**"
+                    ],
+                    "message": "@agent-observer/source may only import workspace packages: @agent-observer/model (architecture.md §2)."
+                  },
+                  {
+                    "group": ["../../**"],
+                    "message": "Do not reach into another package through a relative path; import it by package name."
+                  },
+                  {
+                    "group": [
+                      "*",
+                      "*/**",
+                      "@*/**",
+                      "!./**",
+                      "!../**",
+                      "!@agent-observer/model",
+                      "!@agent-observer/model/**",
+                      "!node:*",
+                      "!node:*/**"
+                    ],
+                    "message": "source reads files with Node built-ins and knows nothing about record contents (architecture.md §2). Allowed bare imports: @agent-observer/model, node:*."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["packages/source/test/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "@agent-observer/adapter-claude-code",
+                      "@agent-observer/adapter-claude-code/**",
+                      "@agent-observer/adapter-codex",
+                      "@agent-observer/adapter-codex/**",
+                      "@agent-observer/storage",
+                      "@agent-observer/storage/**",
+                      "@agent-observer/storage-sqlite",
+                      "@agent-observer/storage-sqlite/**",
+                      "@agent-observer/ingest",
+                      "@agent-observer/ingest/**",
+                      "@agent-observer/server",
+                      "@agent-observer/server/**",
+                      "@agent-observer/web",
+                      "@agent-observer/web/**",
+                      "agent-observer",
+                      "agent-observer/**"
+                    ],
+                    "message": "@agent-observer/source may only import workspace packages: @agent-observer/model (architecture.md §2)."
+                  },
+                  {
+                    "group": ["../../**"],
+                    "message": "Do not reach into another package through a relative path; import it by package name."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "packages/adapter-claude-code/src/**",
+        "packages/adapter-claude-code/contract/**"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "@agent-observer/source",
+                      "@agent-observer/source/**",
+                      "@agent-observer/adapter-codex",
+                      "@agent-observer/adapter-codex/**",
+                      "@agent-observer/storage",
+                      "@agent-observer/storage/**",
+                      "@agent-observer/storage-sqlite",
+                      "@agent-observer/storage-sqlite/**",
+                      "@agent-observer/ingest",
+                      "@agent-observer/ingest/**",
+                      "@agent-observer/server",
+                      "@agent-observer/server/**",
+                      "@agent-observer/web",
+                      "@agent-observer/web/**",
+                      "agent-observer",
+                      "agent-observer/**"
+                    ],
+                    "message": "@agent-observer/adapter-claude-code may only import workspace packages: @agent-observer/model (architecture.md §2)."
+                  },
+                  {
+                    "group": ["../../**"],
+                    "message": "Do not reach into another package through a relative path; import it by package name."
+                  },
+                  {
+                    "group": [
+                      "*",
+                      "*/**",
+                      "@*/**",
+                      "!./**",
+                      "!../**",
+                      "!@agent-observer/model",
+                      "!@agent-observer/model/**",
+                      "!node:crypto",
+                      "!node:crypto/**"
+                    ],
+                    "message": "adapters must not touch the filesystem, database or network: RawRecord in, ObsEvent out (architecture.md §2). Allowed bare imports: @agent-observer/model, node:crypto."
+                  }
+                ]
+              }
+            },
+            "noRestrictedGlobals": {
+              "level": "error",
+              "options": {
+                "deniedGlobals": {
+                  "process": "pure packages must not read process state (architecture.md §2)",
+                  "Buffer": "use Uint8Array; Buffer is Node-specific",
+                  "require": "ESM only",
+                  "__dirname": "no filesystem access",
+                  "__filename": "no filesystem access",
+                  "fetch": "no network access",
+                  "XMLHttpRequest": "no network access",
+                  "WebSocket": "no network access"
+                }
+              }
+            }
+          },
+          "correctness": {
+            "noProcessGlobal": "error"
+          }
+        }
+      }
+    },
+    {
+      "includes": ["packages/adapter-claude-code/test/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "@agent-observer/source",
+                      "@agent-observer/source/**",
+                      "@agent-observer/adapter-codex",
+                      "@agent-observer/adapter-codex/**",
+                      "@agent-observer/storage",
+                      "@agent-observer/storage/**",
+                      "@agent-observer/storage-sqlite",
+                      "@agent-observer/storage-sqlite/**",
+                      "@agent-observer/ingest",
+                      "@agent-observer/ingest/**",
+                      "@agent-observer/server",
+                      "@agent-observer/server/**",
+                      "@agent-observer/web",
+                      "@agent-observer/web/**",
+                      "agent-observer",
+                      "agent-observer/**"
+                    ],
+                    "message": "@agent-observer/adapter-claude-code may only import workspace packages: @agent-observer/model (architecture.md §2)."
+                  },
+                  {
+                    "group": ["../../**"],
+                    "message": "Do not reach into another package through a relative path; import it by package name."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["packages/adapter-codex/src/**", "packages/adapter-codex/contract/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "@agent-observer/source",
+                      "@agent-observer/source/**",
+                      "@agent-observer/adapter-claude-code",
+                      "@agent-observer/adapter-claude-code/**",
+                      "@agent-observer/storage",
+                      "@agent-observer/storage/**",
+                      "@agent-observer/storage-sqlite",
+                      "@agent-observer/storage-sqlite/**",
+                      "@agent-observer/ingest",
+                      "@agent-observer/ingest/**",
+                      "@agent-observer/server",
+                      "@agent-observer/server/**",
+                      "@agent-observer/web",
+                      "@agent-observer/web/**",
+                      "agent-observer",
+                      "agent-observer/**"
+                    ],
+                    "message": "@agent-observer/adapter-codex may only import workspace packages: @agent-observer/model (architecture.md §2)."
+                  },
+                  {
+                    "group": ["../../**"],
+                    "message": "Do not reach into another package through a relative path; import it by package name."
+                  },
+                  {
+                    "group": [
+                      "*",
+                      "*/**",
+                      "@*/**",
+                      "!./**",
+                      "!../**",
+                      "!@agent-observer/model",
+                      "!@agent-observer/model/**",
+                      "!node:crypto",
+                      "!node:crypto/**"
+                    ],
+                    "message": "adapters must not touch the filesystem, database or network: RawRecord in, ObsEvent out (architecture.md §2). Allowed bare imports: @agent-observer/model, node:crypto."
+                  }
+                ]
+              }
+            },
+            "noRestrictedGlobals": {
+              "level": "error",
+              "options": {
+                "deniedGlobals": {
+                  "process": "pure packages must not read process state (architecture.md §2)",
+                  "Buffer": "use Uint8Array; Buffer is Node-specific",
+                  "require": "ESM only",
+                  "__dirname": "no filesystem access",
+                  "__filename": "no filesystem access",
+                  "fetch": "no network access",
+                  "XMLHttpRequest": "no network access",
+                  "WebSocket": "no network access"
+                }
+              }
+            }
+          },
+          "correctness": {
+            "noProcessGlobal": "error"
+          }
+        }
+      }
+    },
+    {
+      "includes": ["packages/adapter-codex/test/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "@agent-observer/source",
+                      "@agent-observer/source/**",
+                      "@agent-observer/adapter-claude-code",
+                      "@agent-observer/adapter-claude-code/**",
+                      "@agent-observer/storage",
+                      "@agent-observer/storage/**",
+                      "@agent-observer/storage-sqlite",
+                      "@agent-observer/storage-sqlite/**",
+                      "@agent-observer/ingest",
+                      "@agent-observer/ingest/**",
+                      "@agent-observer/server",
+                      "@agent-observer/server/**",
+                      "@agent-observer/web",
+                      "@agent-observer/web/**",
+                      "agent-observer",
+                      "agent-observer/**"
+                    ],
+                    "message": "@agent-observer/adapter-codex may only import workspace packages: @agent-observer/model (architecture.md §2)."
+                  },
+                  {
+                    "group": ["../../**"],
+                    "message": "Do not reach into another package through a relative path; import it by package name."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["packages/storage/src/**", "packages/storage/contract/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "@agent-observer/source",
+                      "@agent-observer/source/**",
+                      "@agent-observer/adapter-claude-code",
+                      "@agent-observer/adapter-claude-code/**",
+                      "@agent-observer/adapter-codex",
+                      "@agent-observer/adapter-codex/**",
+                      "@agent-observer/storage-sqlite",
+                      "@agent-observer/storage-sqlite/**",
+                      "@agent-observer/ingest",
+                      "@agent-observer/ingest/**",
+                      "@agent-observer/server",
+                      "@agent-observer/server/**",
+                      "@agent-observer/web",
+                      "@agent-observer/web/**",
+                      "agent-observer",
+                      "agent-observer/**"
+                    ],
+                    "message": "@agent-observer/storage may only import workspace packages: @agent-observer/model (architecture.md §2)."
+                  },
+                  {
+                    "group": ["../../**"],
+                    "message": "Do not reach into another package through a relative path; import it by package name."
+                  },
+                  {
+                    "group": [
+                      "kysely",
+                      "kysely/**",
+                      "pg",
+                      "pg/**",
+                      "postgres",
+                      "postgres/**",
+                      "better-sqlite3",
+                      "better-sqlite3/**",
+                      "sqlite3",
+                      "sqlite3/**",
+                      "sqlite",
+                      "sqlite/**",
+                      "node:sqlite",
+                      "node:sqlite/**",
+                      "graceful-fs",
+                      "graceful-fs/**",
+                      "fs-extra",
+                      "fs-extra/**",
+                      "chokidar",
+                      "chokidar/**",
+                      "glob",
+                      "glob/**",
+                      "fast-glob",
+                      "fast-glob/**",
+                      "tinyglobby",
+                      "tinyglobby/**"
+                    ],
+                    "message": "storage holds interfaces and the contract suite only; dialect code belongs in implementations (architecture.md §2)."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["packages/storage/test/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "@agent-observer/source",
+                      "@agent-observer/source/**",
+                      "@agent-observer/adapter-claude-code",
+                      "@agent-observer/adapter-claude-code/**",
+                      "@agent-observer/adapter-codex",
+                      "@agent-observer/adapter-codex/**",
+                      "@agent-observer/storage-sqlite",
+                      "@agent-observer/storage-sqlite/**",
+                      "@agent-observer/ingest",
+                      "@agent-observer/ingest/**",
+                      "@agent-observer/server",
+                      "@agent-observer/server/**",
+                      "@agent-observer/web",
+                      "@agent-observer/web/**",
+                      "agent-observer",
+                      "agent-observer/**"
+                    ],
+                    "message": "@agent-observer/storage may only import workspace packages: @agent-observer/model (architecture.md §2)."
+                  },
+                  {
+                    "group": ["../../**"],
+                    "message": "Do not reach into another package through a relative path; import it by package name."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["packages/storage-sqlite/src/**", "packages/storage-sqlite/contract/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "@agent-observer/source",
+                      "@agent-observer/source/**",
+                      "@agent-observer/adapter-claude-code",
+                      "@agent-observer/adapter-claude-code/**",
+                      "@agent-observer/adapter-codex",
+                      "@agent-observer/adapter-codex/**",
+                      "@agent-observer/ingest",
+                      "@agent-observer/ingest/**",
+                      "@agent-observer/server",
+                      "@agent-observer/server/**",
+                      "@agent-observer/web",
+                      "@agent-observer/web/**",
+                      "agent-observer",
+                      "agent-observer/**"
+                    ],
+                    "message": "@agent-observer/storage-sqlite may only import workspace packages: @agent-observer/model, @agent-observer/storage (architecture.md §2)."
+                  },
+                  {
+                    "group": ["../../**"],
+                    "message": "Do not reach into another package through a relative path; import it by package name."
+                  },
+                  {
+                    "group": ["pg", "pg/**", "postgres", "postgres/**"],
+                    "message": "storage-sqlite implements the storage interfaces with node:sqlite + Kysely (architecture.md §2)."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["packages/storage-sqlite/test/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "@agent-observer/source",
+                      "@agent-observer/source/**",
+                      "@agent-observer/adapter-claude-code",
+                      "@agent-observer/adapter-claude-code/**",
+                      "@agent-observer/adapter-codex",
+                      "@agent-observer/adapter-codex/**",
+                      "@agent-observer/ingest",
+                      "@agent-observer/ingest/**",
+                      "@agent-observer/server",
+                      "@agent-observer/server/**",
+                      "@agent-observer/web",
+                      "@agent-observer/web/**",
+                      "agent-observer",
+                      "agent-observer/**"
+                    ],
+                    "message": "@agent-observer/storage-sqlite may only import workspace packages: @agent-observer/model, @agent-observer/storage (architecture.md §2)."
+                  },
+                  {
+                    "group": ["../../**"],
+                    "message": "Do not reach into another package through a relative path; import it by package name."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["packages/ingest/src/**", "packages/ingest/contract/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "@agent-observer/storage-sqlite",
+                      "@agent-observer/storage-sqlite/**",
+                      "@agent-observer/server",
+                      "@agent-observer/server/**",
+                      "@agent-observer/web",
+                      "@agent-observer/web/**",
+                      "agent-observer",
+                      "agent-observer/**"
+                    ],
+                    "message": "@agent-observer/ingest may only import workspace packages: @agent-observer/model, @agent-observer/source, @agent-observer/adapter-claude-code, @agent-observer/adapter-codex, @agent-observer/storage (architecture.md §2)."
+                  },
+                  {
+                    "group": ["../../**"],
+                    "message": "Do not reach into another package through a relative path; import it by package name."
+                  },
+                  {
+                    "group": [
+                      "kysely",
+                      "kysely/**",
+                      "pg",
+                      "pg/**",
+                      "postgres",
+                      "postgres/**",
+                      "better-sqlite3",
+                      "better-sqlite3/**",
+                      "sqlite3",
+                      "sqlite3/**",
+                      "sqlite",
+                      "sqlite/**",
+                      "node:sqlite",
+                      "node:sqlite/**",
+                      "graceful-fs",
+                      "graceful-fs/**",
+                      "fs-extra",
+                      "fs-extra/**",
+                      "chokidar",
+                      "chokidar/**",
+                      "glob",
+                      "glob/**",
+                      "fast-glob",
+                      "fast-glob/**",
+                      "tinyglobby",
+                      "tinyglobby/**"
+                    ],
+                    "message": "ingest depends only on storage interfaces, never on a concrete implementation (architecture.md §2)."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["packages/ingest/test/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "@agent-observer/storage-sqlite",
+                      "@agent-observer/storage-sqlite/**",
+                      "@agent-observer/server",
+                      "@agent-observer/server/**",
+                      "@agent-observer/web",
+                      "@agent-observer/web/**",
+                      "agent-observer",
+                      "agent-observer/**"
+                    ],
+                    "message": "@agent-observer/ingest may only import workspace packages: @agent-observer/model, @agent-observer/source, @agent-observer/adapter-claude-code, @agent-observer/adapter-codex, @agent-observer/storage (architecture.md §2)."
+                  },
+                  {
+                    "group": ["../../**"],
+                    "message": "Do not reach into another package through a relative path; import it by package name."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["packages/server/src/**", "packages/server/contract/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "@agent-observer/adapter-claude-code",
+                      "@agent-observer/adapter-claude-code/**",
+                      "@agent-observer/adapter-codex",
+                      "@agent-observer/adapter-codex/**",
+                      "@agent-observer/web",
+                      "@agent-observer/web/**",
+                      "agent-observer",
+                      "agent-observer/**"
+                    ],
+                    "message": "@agent-observer/server may only import workspace packages: @agent-observer/model, @agent-observer/source, @agent-observer/storage, @agent-observer/storage-sqlite, @agent-observer/ingest (architecture.md §2)."
+                  },
+                  {
+                    "group": ["../../**"],
+                    "message": "Do not reach into another package through a relative path; import it by package name."
+                  },
+                  {
+                    "group": [
+                      "pg",
+                      "pg/**",
+                      "postgres",
+                      "postgres/**",
+                      "better-sqlite3",
+                      "better-sqlite3/**",
+                      "sqlite3",
+                      "sqlite3/**",
+                      "node:sqlite",
+                      "node:sqlite/**"
+                    ],
+                    "message": "server wires the storage implementation and the ingest worker; it does not run SQL itself (architecture.md §2)."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["packages/server/test/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "@agent-observer/adapter-claude-code",
+                      "@agent-observer/adapter-claude-code/**",
+                      "@agent-observer/adapter-codex",
+                      "@agent-observer/adapter-codex/**",
+                      "@agent-observer/web",
+                      "@agent-observer/web/**",
+                      "agent-observer",
+                      "agent-observer/**"
+                    ],
+                    "message": "@agent-observer/server may only import workspace packages: @agent-observer/model, @agent-observer/source, @agent-observer/storage, @agent-observer/storage-sqlite, @agent-observer/ingest (architecture.md §2)."
+                  },
+                  {
+                    "group": ["../../**"],
+                    "message": "Do not reach into another package through a relative path; import it by package name."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["apps/web/src/**", "apps/web/contract/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "@agent-observer/source",
+                      "@agent-observer/source/**",
+                      "@agent-observer/adapter-claude-code",
+                      "@agent-observer/adapter-claude-code/**",
+                      "@agent-observer/adapter-codex",
+                      "@agent-observer/adapter-codex/**",
+                      "@agent-observer/storage",
+                      "@agent-observer/storage/**",
+                      "@agent-observer/storage-sqlite",
+                      "@agent-observer/storage-sqlite/**",
+                      "@agent-observer/ingest",
+                      "@agent-observer/ingest/**",
+                      "@agent-observer/server",
+                      "@agent-observer/server/**",
+                      "agent-observer",
+                      "agent-observer/**"
+                    ],
+                    "message": "@agent-observer/web may only import workspace packages: @agent-observer/model (architecture.md §2)."
+                  },
+                  {
+                    "group": ["../../**"],
+                    "message": "Do not reach into another package through a relative path; import it by package name."
+                  },
+                  {
+                    "group": [
+                      "node:*",
+                      "node:*/**",
+                      "kysely",
+                      "kysely/**",
+                      "pg",
+                      "pg/**",
+                      "postgres",
+                      "postgres/**",
+                      "better-sqlite3",
+                      "better-sqlite3/**",
+                      "sqlite3",
+                      "sqlite3/**",
+                      "sqlite",
+                      "sqlite/**",
+                      "node:sqlite",
+                      "node:sqlite/**",
+                      "graceful-fs",
+                      "graceful-fs/**",
+                      "fs-extra",
+                      "fs-extra/**",
+                      "chokidar",
+                      "chokidar/**",
+                      "glob",
+                      "glob/**",
+                      "fast-glob",
+                      "fast-glob/**",
+                      "tinyglobby",
+                      "tinyglobby/**"
+                    ],
+                    "message": "web imports only types from model and talks to the backend over HTTP (architecture.md §2)."
+                  }
+                ]
+              }
+            },
+            "noRestrictedGlobals": {
+              "level": "error",
+              "options": {
+                "deniedGlobals": {
+                  "process": "web runs in the browser: use import.meta.env, not process",
+                  "Buffer": "web runs in the browser: use Uint8Array / TextEncoder",
+                  "require": "web is ESM in the browser: use import",
+                  "__dirname": "web runs in the browser: there is no filesystem path",
+                  "__filename": "web runs in the browser: there is no filesystem path"
+                }
+              }
+            }
+          },
+          "correctness": {
+            "noProcessGlobal": "error"
+          }
+        }
+      }
+    },
+    {
+      "includes": ["apps/web/test/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "@agent-observer/source",
+                      "@agent-observer/source/**",
+                      "@agent-observer/adapter-claude-code",
+                      "@agent-observer/adapter-claude-code/**",
+                      "@agent-observer/adapter-codex",
+                      "@agent-observer/adapter-codex/**",
+                      "@agent-observer/storage",
+                      "@agent-observer/storage/**",
+                      "@agent-observer/storage-sqlite",
+                      "@agent-observer/storage-sqlite/**",
+                      "@agent-observer/ingest",
+                      "@agent-observer/ingest/**",
+                      "@agent-observer/server",
+                      "@agent-observer/server/**",
+                      "agent-observer",
+                      "agent-observer/**"
+                    ],
+                    "message": "@agent-observer/web may only import workspace packages: @agent-observer/model (architecture.md §2)."
+                  },
+                  {
+                    "group": ["../../**"],
+                    "message": "Do not reach into another package through a relative path; import it by package name."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["apps/cli/src/**", "apps/cli/contract/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "@agent-observer/source",
+                      "@agent-observer/source/**",
+                      "@agent-observer/adapter-claude-code",
+                      "@agent-observer/adapter-claude-code/**",
+                      "@agent-observer/adapter-codex",
+                      "@agent-observer/adapter-codex/**",
+                      "@agent-observer/storage",
+                      "@agent-observer/storage/**",
+                      "@agent-observer/storage-sqlite",
+                      "@agent-observer/storage-sqlite/**",
+                      "@agent-observer/ingest",
+                      "@agent-observer/ingest/**",
+                      "@agent-observer/web",
+                      "@agent-observer/web/**"
+                    ],
+                    "message": "agent-observer may only import workspace packages: @agent-observer/model, @agent-observer/server (architecture.md §2)."
+                  },
+                  {
+                    "group": ["../../**"],
+                    "message": "Do not reach into another package through a relative path; import it by package name."
+                  },
+                  {
+                    "group": [
+                      "kysely",
+                      "kysely/**",
+                      "pg",
+                      "pg/**",
+                      "postgres",
+                      "postgres/**",
+                      "better-sqlite3",
+                      "better-sqlite3/**",
+                      "sqlite3",
+                      "sqlite3/**",
+                      "sqlite",
+                      "sqlite/**",
+                      "node:sqlite",
+                      "node:sqlite/**"
+                    ],
+                    "message": "cli parses arguments and starts the server (architecture.md §2)."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["apps/cli/test/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "@agent-observer/source",
+                      "@agent-observer/source/**",
+                      "@agent-observer/adapter-claude-code",
+                      "@agent-observer/adapter-claude-code/**",
+                      "@agent-observer/adapter-codex",
+                      "@agent-observer/adapter-codex/**",
+                      "@agent-observer/storage",
+                      "@agent-observer/storage/**",
+                      "@agent-observer/storage-sqlite",
+                      "@agent-observer/storage-sqlite/**",
+                      "@agent-observer/ingest",
+                      "@agent-observer/ingest/**",
+                      "@agent-observer/web",
+                      "@agent-observer/web/**"
+                    ],
+                    "message": "agent-observer may only import workspace packages: @agent-observer/model, @agent-observer/server (architecture.md §2)."
+                  },
+                  {
+                    "group": ["../../**"],
+                    "message": "Do not reach into another package through a relative path; import it by package name."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

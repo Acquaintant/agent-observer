@@ -1,0 +1,169 @@
+{
+  "name": "subagent-compaction",
+  "agent": "codex",
+  "title": "Codex sub-agent thread with a `compacted` record, plus the parent turn that spawned it",
+  "sessions": [
+    "01a157ee-e427-78f2-bcd2-496f9f45080c",
+    "01a15767-13f8-7172-b2bb-faba581deb17"
+  ],
+  "files": [
+    {
+      "file": "sessions/2026/10/20/rollout-2026-10-20T14-10-36-01a157ee-e427-78f2-bcd2-496f9f45080c.jsonl",
+      "kind": "codex",
+      "lines": 171,
+      "bytes": 807108,
+      "cliVersions": [
+        "0.163.0-alpha.10.2"
+      ],
+      "sessionMeta": [
+        {
+          "id": "01a157ee-e427-78f2-bcd2-496f9f45080c",
+          "threadSource": "subagent",
+          "hasParentThreadId": true,
+          "hasForkedFromId": true,
+          "hasBaseInstructions": true
+        },
+        {
+          "id": "01a15767-13f8-7172-b2bb-faba581deb17",
+          "threadSource": "user",
+          "hasParentThreadId": false,
+          "hasForkedFromId": false,
+          "hasBaseInstructions": true
+        }
+      ],
+      "recordTypes": {
+        "compacted": 1,
+        "event_msg:item_completed": 39,
+        "event_msg:task_complete": 3,
+        "event_msg:task_started": 3,
+        "event_msg:thread_settings_applied": 1,
+        "event_msg:token_count": 22,
+        "inter_agent_communication_metadata": 8,
+        "response_item:agent_message": 8,
+        "response_item:custom_tool_call": 14,
+        "response_item:custom_tool_call_output": 14,
+        "response_item:function_call": 4,
+        "response_item:function_call_output": 4,
+        "response_item:message": 8,
+        "response_item:reasoning": 13,
+        "session_meta": 2,
+        "token_usage_record": 20,
+        "turn_context": 4,
+        "world_state": 3
+      },
+      "functionCalls": {
+        "send_message": 4
+      },
+      "customToolCalls": {
+        "exec": 14
+      },
+      "itemCompletedTypes": {
+        "AgentMessage": 2,
+        "CommandExecution": 13,
+        "FileChange": 7,
+        "Reasoning": 13,
+        "SubAgentActivity": 4
+      },
+      "compacted": [
+        {
+          "replacementHistoryItems": 32,
+          "hasCompactionResponseId": true,
+          "compactionUsageInWindow": false
+        }
+      ]
+    },
+    {
+      "file": "sessions/2026/10/20/rollout-2026-10-20T11-42-16-01a15767-13f8-7172-b2bb-faba581deb17.jsonl",
+      "kind": "codex",
+      "lines": 374,
+      "bytes": 1158015,
+      "cliVersions": [
+        "0.163.0-alpha.10.2"
+      ],
+      "sessionMeta": [
+        {
+          "id": "01a15767-13f8-7172-b2bb-faba581deb17",
+          "threadSource": "user",
+          "hasParentThreadId": false,
+          "hasForkedFromId": false,
+          "hasBaseInstructions": true
+        }
+      ],
+      "recordTypes": {
+        "compacted": 1,
+        "event_msg:item_completed": 115,
+        "event_msg:task_complete": 2,
+        "event_msg:task_started": 1,
+        "event_msg:thread_settings_applied": 1,
+        "event_msg:token_count": 49,
+        "inter_agent_communication_metadata": 8,
+        "response_item:agent_message": 8,
+        "response_item:custom_tool_call": 26,
+        "response_item:custom_tool_call_output": 26,
+        "response_item:function_call": 16,
+        "response_item:function_call_output": 16,
+        "response_item:message": 13,
+        "response_item:reasoning": 40,
+        "session_meta": 1,
+        "token_usage_record": 46,
+        "turn_context": 2,
+        "world_state": 3
+      },
+      "functionCalls": {
+        "followup_task": 1,
+        "list_agents": 1,
+        "send_message": 7,
+        "spawn_agent": 1,
+        "wait_agent": 6
+      },
+      "customToolCalls": {
+        "exec": 26
+      },
+      "itemCompletedTypes": {
+        "AgentMessage": 8,
+        "CollabAgentToolCall": 6,
+        "CommandExecution": 42,
+        "ContextCompaction": 1,
+        "FileChange": 5,
+        "Reasoning": 40,
+        "SubAgentActivity": 11,
+        "UserMessage": 2
+      },
+      "compacted": [
+        {
+          "replacementHistoryItems": 34,
+          "hasCompactionResponseId": true,
+          "compactionUsageInWindow": true
+        }
+      ]
+    }
+  ],
+  "windows": [
+    {
+      "file": "sessions/2026/10/20/rollout-2026-10-20T14-10-36-01a157ee-e427-78f2-bcd2-496f9f45080c.jsonl",
+      "ranges": [
+        [
+          0,
+          170
+        ]
+      ],
+      "originalLines": 171,
+      "note": "complete rollout"
+    },
+    {
+      "file": "sessions/2026/10/20/rollout-2026-10-20T11-42-16-01a15767-13f8-7172-b2bb-faba581deb17.jsonl",
+      "ranges": [
+        [
+          0,
+          0
+        ],
+        [
+          3112,
+          3484
+        ]
+      ],
+      "originalLines": 3613,
+      "note": "parent header + from the preceding compaction (its token_usage_record and `compacted` record) through the end of the spawning turn"
+    }
+  ]
+}

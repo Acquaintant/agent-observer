@@ -1,0 +1,27 @@
+{
+  "name": "@agent-observer/source",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Session file discovery, incremental reading, .zst decompression, rewrite/migration detection.",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": {
+      "source": "./src/index.ts",
+      "types": "./dist/index.d.mts",
+      "default": "./dist/index.mjs"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsdown"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "@agent-observer/model": "workspace:*"
+  }
+}

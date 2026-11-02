@@ -1,0 +1,27 @@
+{
+  "name": "@agent-observer/adapter-claude-code",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Claude Code transcript adapter: RawRecord -> ObsEvent.",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": {
+      "source": "./src/index.ts",
+      "types": "./dist/index.d.mts",
+      "default": "./dist/index.mjs"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsdown"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "@agent-observer/model": "workspace:*"
+  }
+}

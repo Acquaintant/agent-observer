@@ -1,0 +1,181 @@
+import type {
+  AgentKind,
+  Compaction,
+  ContentBlock,
+  ContextItem,
+  EpochMs,
+  FileCodec,
+  FileRole,
+  HookRun,
+  RequestHeader,
+  Session,
+  SessionId,
+  SessionLink,
+  SessionStats,
+  Step,
+  ToolCall,
+  Turn,
+} from '@agent-observer/model';
+
+// ---------------------------------------------------------------------------
+// Files and checkpoints (archive layer: `sources`, `files`)
+// ---------------------------------------------------------------------------
+
+export type FileStatus = 'active' | 'idle' | 'missing' | 'superseded' | 'error';
+
+/** Import progress of one source file (one row of `files`). */
+export interface FileCheckpoint {
+  fileId: number;
+  agent: AgentKind;
+  rootPath: string;
+  path: string;
+  role: FileRole;
+  nativeSessionId: string | null;
+  codec: FileCodec;
+  dev: number | null;
+  ino: number | null;
+  size: number;
+  mtimeMs: EpochMs | null;
+  /** sha256 of the first 4 KiB (decompressed), hex. */
+  headHash: string | null;
+  /** Position right after the last complete line that was read. */
+  committedOffset: number;
+  committedLine: number;
+  /** Start of the earliest turn that has not ended; parsing resumes here. */
+  resumeOffset: number;
+  resumeLine: number;
+  /** sha256 of the 4 KiB before `committedOffset`, hex. */
+  tailFp: string | null;
+  adapterVersion: number;
+  status: FileStatus;
+  supersededBy: number | null;
+  missingSince: EpochMs | null;
+  lastError: string | null;
+  lastIngestAt: EpochMs | null;
+}
+
+/** Identity of a newly discovered file; `ensureFile` assigns its `fileId`. */
+export interface FileRegistration {
+  agent: AgentKind;
+  rootPath: string;
+  path: string;
+  role: FileRole;
+  codec: FileCodec;
+  nativeSessionId?: string;
+}
+
+export interface FileFilter {
+  agent?: AgentKind;
+  status?: FileStatus[];
+  nativeSessionId?: string;
+  /** Files whose `adapterVersion` is lower than this. */
+  adapterVersionBelow?: number;
+}
+
+/** New checkpoint values written in the same transaction as the batch. */
+export type FileCheckpointUpdate = Pick<FileCheckpoint, 'fileId'> &
+  Partial<
+    Pick<
+      FileCheckpoint,
+      | 'nativeSessionId'
+      | 'dev'
+      | 'ino'
+      | 'size'
+      | 'mtimeMs'
+      | 'headHash'
+      | 'committedOffset'
+      | 'committedLine'
+      | 'resumeOffset'
+      | 'resumeLine'
+      | 'tailFp'
+      | 'adapterVersion'
+      | 'status'
+      | 'lastError'
+      | 'lastIngestAt'
+    >
+  >;
+
+/**
+ * Compressed slice of raw source lines (`raw_chunks`, ~512 KiB of original text). Only sources
+ * with archive policy `raw` (Claude Code) write these (design.md §5.3).
+ */
+export interface RawChunk {
+  fileId: number;
+  startOffset: number;
+  endOffset: number;
+  startLine: number;
+  lineCount: number;
+  /** Original bytes of [startOffset, endOffset); the implementation compresses them. */
+  data: Uint8Array;
+}
+
+// ---------------------------------------------------------------------------
+// Batch
+// ---------------------------------------------------------------------------
+
+/**
+ * Session row fields written by ingest; stats are accumulated through `statsDelta`.
+ *
+ * `statsDelta` holds only the contribution of the rows in *this* batch and is added to the
+ * stored stats. It is never cumulative. Because `truncateDerived` / `rebuildSession` recompute
+ * aggregates from the remaining rows, re-parsing from `resume_offset` and re-committing yields
+ * the same stats as a single-pass ingest.
+ */
+export type SessionUpsert = Omit<Session, 'stats' | 'revision'> & {
+  /** Counter increments contributed by this batch (added to the stored stats). */
+  statsDelta?: Partial<
+    Omit<SessionStats, 'peakContextTokens' | 'lastContextTokens' | 'contextWindow'>
+  >;
+  /** Absolute values; the stored peak is max(stored, given). */
+  peakContextTokens?: number;
+  lastContextTokens?: number;
+  contextWindow?: number;
+};
+
+/** A blob that rows in this batch reference by hash; written first in the transaction. */
+export interface PendingBlob {
+  hash: string;
+  mediaType: string;
+  bytes: Uint8Array;
+}
+
+/**
+ * One unit of ingest work, committed atomically together with the file checkpoint
+ * (design.md §5.4 step 4): blobs → raw chunks → derived rows → session stats → revision →
+ * change_log → checkpoint.
+ */
+export interface IngestBatch {
+  file: FileCheckpointUpdate;
+  blobs: PendingBlob[];
+  rawChunks: RawChunk[];
+  sessions: SessionUpsert[];
+  sessionFiles: { sessionId: SessionId; fileId: number; ord: number }[];
+  sessionLinks: SessionLink[];
+  requestHeaders: RequestHeader[];
+  turns: Turn[];
+  steps: Step[];
+  contentBlocks: ContentBlock[];
+  toolCalls: ToolCall[];
+  hookRuns: HookRun[];
+  compactions: Compaction[];
+  contextItems: ContextItem[];
+}
+
+export function emptyBatch(file: FileCheckpointUpdate): IngestBatch {
+  return {
+    file,
+    blobs: [],
+    rawChunks: [],
+    sessions: [],
+    sessionFiles: [],
+    sessionLinks: [],
+    requestHeaders: [],
+    turns: [],
+    steps: [],
+    contentBlocks: [],
+    toolCalls: [],
+    hookRuns: [],
+    compactions: [],
+    contextItems: [],
+  };
+}

@@ -1,0 +1,189 @@
+{
+  "name": "subagent",
+  "agent": "claude-code",
+  "title": "Claude Code session that launches a subagent",
+  "sessions": [
+    "3edfb073-612d-47e8-bb06-e4dd942889a3",
+    "agent-af0903e419966eaf4"
+  ],
+  "files": [
+    {
+      "file": "project-2/3edfb073-612d-47e8-bb06-e4dd942889a3.jsonl",
+      "kind": "claude-main",
+      "lines": 159,
+      "bytes": 685094,
+      "versions": [
+        "2.1.312"
+      ],
+      "models": [
+        "claude-opus-5-5"
+      ],
+      "recordTypes": {
+        "api-request": 11,
+        "api-request-blob": 11,
+        "api-request-shape": 2,
+        "assistant": 18,
+        "atis-latch": 8,
+        "attachment": 37,
+        "file-history-snapshot": 2,
+        "last-prompt": 8,
+        "mode": 8,
+        "permission-mode": 8,
+        "queue-operation": 12,
+        "system/stop_hook_summary": 4,
+        "system/turn_duration": 4,
+        "tools-used": 9,
+        "user": 17
+      },
+      "attachmentTypes": {
+        "agent_listing_delta": 1,
+        "auto_mode": 1,
+        "command_permissions": 1,
+        "credential_org": 1,
+        "date": 1,
+        "deferred_tools_delta": 1,
+        "deferred_tools_record": 1,
+        "environment": 1,
+        "hook_success": 19,
+        "mcp_instructions_delta": 1,
+        "model": 1,
+        "prompt_snapshot": 2,
+        "queued_command": 3,
+        "remote_session_change": 1,
+        "session_context": 1,
+        "skill_listing": 1
+      },
+      "turnStarts": {
+        "system": 3
+      },
+      "turnEnds": 4,
+      "steps": 11,
+      "contentBlockTypes": {
+        "text": 21,
+        "thinking": 7,
+        "tool_addition": 3,
+        "tool_result": 9,
+        "tool_use": 9
+      },
+      "toolUses": {
+        "Agent": 1,
+        "AskUserQuestion": 2,
+        "Bash": 1,
+        "SendMessage": 4,
+        "ToolSearch": 1
+      },
+      "hookEvents": {
+        "PostToolUse": 7,
+        "PreToolUse": 7,
+        "SessionStart": 1,
+        "Stop": 4
+      },
+      "compaction": null
+    },
+    {
+      "file": "project-2/3edfb073-612d-47e8-bb06-e4dd942889a3/subagents/agent-af0903e419966eaf4.jsonl",
+      "kind": "claude-subagent",
+      "lines": 115,
+      "bytes": 597964,
+      "versions": [
+        "2.1.312"
+      ],
+      "models": [
+        "claude-sonnet-5-5"
+      ],
+      "recordTypes": {
+        "api-request": 10,
+        "api-request-blob": 15,
+        "api-request-shape": 1,
+        "assistant": 23,
+        "attachment": 47,
+        "user": 19
+      },
+      "attachmentTypes": {
+        "credential_org": 1,
+        "date": 1,
+        "deferred_tools_record": 3,
+        "environment": 1,
+        "hook_success": 34,
+        "mcp_instructions_delta": 1,
+        "model": 1,
+        "prompt_snapshot": 2,
+        "queued_command": 1,
+        "read_truncation_notice": 1,
+        "session_context": 1
+      },
+      "turnStarts": {},
+      "turnEnds": 0,
+      "steps": 10,
+      "contentBlockTypes": {
+        "text": 6,
+        "thinking": 15,
+        "tool_result": 22,
+        "tool_use": 29
+      },
+      "toolUses": {
+        "Edit": 6,
+        "Read": 18,
+        "SubagentHandback": 5
+      },
+      "hookEvents": {
+        "PostToolUse": 13,
+        "PostToolUseFailure": 1,
+        "PreToolUse": 14,
+        "SubagentStart": 3,
+        "SubagentStop": 3
+      },
+      "compaction": null
+    },
+    {
+      "file": "project-2/3edfb073-612d-47e8-bb06-e4dd942889a3/subagents/agent-af0903e419966eaf4.meta.json",
+      "kind": "claude-meta",
+      "meta": {
+        "agentType": "statusline-setup",
+        "isBuiltIn": true,
+        "launchedWithDefaults": true,
+        "description": "Bcnaqowub rgdlfcwiud vfsu SE9",
+        "toolUseId": "toolu_01X6LttBtZw9VUuG1tFCgiWc",
+        "spawnDepth": 1,
+        "requestShape": "background",
+        "requestNonInteractive": true,
+        "finished": true
+      }
+    }
+  ],
+  "windows": [
+    {
+      "file": "project-2/3edfb073-612d-47e8-bb06-e4dd942889a3.jsonl",
+      "ranges": [
+        [
+          0,
+          158
+        ]
+      ],
+      "originalLines": 648,
+      "note": "session start through the end of the last turn that references the subagent(s)"
+    },
+    {
+      "file": "project-2/3edfb073-612d-47e8-bb06-e4dd942889a3/subagents/agent-af0903e419966eaf4.jsonl",
+      "ranges": [
+        [
+          0,
+          114
+        ]
+      ],
+      "originalLines": 115,
+      "note": "complete subagent transcript"
+    },
+    {
+      "file": "project-2/3edfb073-612d-47e8-bb06-e4dd942889a3/subagents/agent-af0903e419966eaf4.meta.json",
+      "ranges": [
+        [
+          0,
+          0
+        ]
+      ],
+      "originalLines": 1,
+      "note": "subagent metadata"
+    }
+  ]
+}

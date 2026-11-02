@@ -1,0 +1,31 @@
+{
+  "name": "@agent-observer/server",
+  "version": "0.0.0",
+  "private": true,
+  "description": "HTTP API + SSE; wires the storage implementation and the ingest worker.",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": {
+      "source": "./src/index.ts",
+      "types": "./dist/index.d.mts",
+      "default": "./dist/index.mjs"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsdown"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "@agent-observer/model": "workspace:*",
+    "@agent-observer/source": "workspace:*",
+    "@agent-observer/storage": "workspace:*",
+    "@agent-observer/storage-sqlite": "workspace:*",
+    "@agent-observer/ingest": "workspace:*"
+  }
+}

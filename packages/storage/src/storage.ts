@@ -1,0 +1,94 @@
+import type {
+  CompactionDetail,
+  CompactionId,
+  ContextSnapshot,
+  CurvePoint,
+  HeaderDiff,
+  PageRequest,
+  RawRef,
+  RequestHeader,
+  SearchHit,
+  SessionFilter,
+  SessionId,
+  SessionNode,
+  SessionSummary,
+  Turn,
+  TurnDetail,
+  TurnId,
+} from '@agent-observer/model';
+import type { FileCheckpoint, FileFilter, FileRegistration, IngestBatch, RawChunk } from './batch';
+import type { BlobStore } from './blob-store';
+import type { Change, ChangeSet, Resync } from './changes';
+import type { PruneReport, RetentionPolicy } from './retention';
+
+/**
+ * Storage abstraction (design.md §5.1). Business code (ingest, server) depends only on these
+ * interfaces; no SQL dialect leaks through them. Implementations: storage-sqlite (v1),
+ * storage-postgres (later). Both must pass `runStorageContract`.
+ */
+export interface Storage {
+  readonly ingest: IngestRepository;
+  readonly query: QueryRepository;
+  readonly blobs: BlobStore;
+  /** Creates or upgrades the schema. Idempotent. Throws `SchemaMismatchError` (see errors). */
+  migrate(): Promise<void>;
+  close(): Promise<void>;
+}
+
+/** Write side; used only by the single ingest writer. */
+export interface IngestRepository {
+  getFileCheckpoint(path: string): Promise<FileCheckpoint | null>;
+  listFiles(filter?: FileFilter): Promise<FileCheckpoint[]>;
+  /**
+   * Returns the checkpoint for `file.path`, creating the file row (and its source row) when it
+   * does not exist yet. Needed so parsers can stamp RawRefs with a `fileId` before the first
+   * batch is committed.
+   */
+  ensureFile(file: FileRegistration): Promise<FileCheckpoint>;
+  /** Commits a batch and its checkpoint in one transaction; returns what changed (for SSE). */
+  commitBatch(batch: IngestBatch): Promise<ChangeSet>;
+  /**
+   * Deletes derived data that came from `fileId` at or after `fromOffset` (called before
+   * re-parsing from `resume_offset`).
+   *
+   * Must also recompute the aggregates of every affected session (and turn) — counters, token
+   * sums, peak/last context tokens — from the rows that remain, in the same transaction.
+   * Otherwise re-committing the re-parsed tail would add its `statsDelta` a second time.
+   */
+  truncateDerived(fileId: number, fromOffset: number): Promise<void>;
+  /**
+   * Drops the session's derived data and resets its files so they are re-imported. Session
+   * aggregates are reset to zero (they are rebuilt by the following batches).
+   */
+  rebuildSession(sessionId: SessionId): Promise<void>;
+  markFileMissing(fileId: number): Promise<void>;
+  /** `.jsonl` → `.jsonl.zst`, or moved into archived_sessions: move the checkpoint over. */
+  markFileSuperseded(oldFileId: number, newFileId: number): Promise<void>;
+  /** Archives raw lines; only Claude Code sources call this. */
+  putRawChunk(chunk: RawChunk): Promise<void>;
+  prune(policy: RetentionPolicy): Promise<PruneReport>;
+}
+
+/** Read side; used by the HTTP server over a read-only connection. */
+export interface QueryRepository {
+  listSessions(filter: SessionFilter, page: PageRequest): Promise<SessionSummary[]>;
+  searchSessions(text: string, filter: SessionFilter, page: PageRequest): Promise<SearchHit[]>;
+  /** The root session and all of its subagents. */
+  getSessionTree(rootSessionId: SessionId): Promise<SessionNode[]>;
+  getTurns(sessionId: SessionId): Promise<Turn[]>;
+  /** Steps, content block previews, tool calls and hooks of one turn. */
+  getTurnDetail(turnId: TurnId): Promise<TurnDetail>;
+  /** Context tokens per step plus compaction markers. */
+  getContextCurve(sessionId: SessionId): Promise<CurvePoint[]>;
+  getCompaction(compactionId: CompactionId): Promise<CompactionDetail>;
+  getContextAt(sessionId: SessionId, stepSeq: number): Promise<ContextSnapshot>;
+  getRequestHeader(hash: string): Promise<RequestHeader>;
+  diffRequestHeaders(a: string, b: string): Promise<HeaderDiff>;
+  /** Raw JSON line from the source file or raw_chunks; `null` when neither has it. */
+  getRaw(ref: RawRef): Promise<string | null>;
+  /** Change log entries after `changeSeq`, or `'resync'` when they were already trimmed. */
+  changesSince(changeSeq: number): Promise<Change[] | Resync>;
+}
+
+/** Factory signature implementations export and the contract tests consume. */
+export type StorageFactory = () => Promise<Storage> | Storage;

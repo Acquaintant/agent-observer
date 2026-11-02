@@ -1,0 +1,24 @@
+{
+  "name": "agent-observer",
+  "version": "0.0.0",
+  "private": true,
+  "description": "agent-observer command: starts the server and opens the browser.",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "agent-observer": "./dist/main.mjs"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsdown"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "@agent-observer/model": "workspace:*",
+    "@agent-observer/server": "workspace:*"
+  }
+}
