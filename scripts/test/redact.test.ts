@@ -100,6 +100,23 @@ describe('canonical placeholders', () => {
     expect(out.origin.remote).toBe('owner-2/repo-2');
     expect(out.email).toBe('user1@example.com');
   });
+
+  it('gives an address one placeholder whether it is bare, in a sentence field or in text', () => {
+    const red = r();
+    const out = red.redactRecord({
+      attachment: {
+        context: { userEmail: "The user's email address is Alice@Corp.com. Use it only to …" },
+      },
+      rendered: [{ content: 'Contact alice@corp.com for access' }],
+      remote: { email: 'alice@corp.com' },
+      other: { email: 'bob@corp.com' },
+    });
+    expect(out.attachment.context.userEmail).toContain('user1@example.com');
+    expect(out.attachment.context.userEmail).not.toMatch(/alice|corp/i);
+    expect(out.rendered[0]?.content).toContain('user1@example.com');
+    expect(out.remote.email).toBe('user1@example.com');
+    expect(out.other.email).toBe('user2@example.com');
+  });
 });
 
 describe('numbers', () => {
@@ -466,6 +483,30 @@ describe('round 3: zones and envelopes', () => {
     const out = red.redactText('author 12345678+OctoCat@users.noreply.github.com and OctoCat');
     expect(out).toMatch(/^\S+ user1@example\.com \S+ User 1$/);
     expect(out).not.toContain('12345678');
+  });
+
+  it('maps every configured name, e.g. a git user.name printed by a command', () => {
+    const red = r();
+    red.addNames(['ada.lv', 'Ada Lovelace']);
+    const out = red.redactText('ada.lv\nuser@corp.io\nAda Lovelace');
+    expect(out).toMatch(/^User \d\nuser\d+@example\.com\nUser \d$/);
+  });
+
+  it('replaces non-web URL schemes in free text and paths with canonical placeholders', () => {
+    const red = r();
+    const text = red.redactText("link 'vless://corp.example:443?x=y' and https://corp.example/a");
+    expect(text).not.toContain('vless');
+    expect(text).toMatch(/scheme-1:\/\/host-1\.example:/);
+    expect(text).toContain('https://host-1.example/');
+    expect(red.redactPath('vless://corp.example/a')).toMatch(/^scheme-1:\/\/host-1\.example\//);
+    expect(red.redactPath('https://corp.example/a')).toMatch(/^https:\/\/host-1\.example\//);
+  });
+
+  it('keeps Codex chunk_id tokens', () => {
+    const out = r().redactRecord({
+      text: '{"chunk_id":"6r37s4","wall_time_seconds":0.5,"exit_code":0,"output":"secret"}',
+    }) as { text: string };
+    expect(JSON.parse(out.text).chunk_id).toBe('6r37s4');
   });
 });
 

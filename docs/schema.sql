@@ -51,6 +51,7 @@ CREATE TABLE files(
   ino               INTEGER,
   size              INTEGER NOT NULL DEFAULT 0,
   mtime_ms          INTEGER,
+  ctime_ms          INTEGER,                -- 0004: chmod-only changes retry errored files
   head_hash         BLOB,                               -- 解压后前 4 KiB 的 sha256
   committed_offset  INTEGER NOT NULL DEFAULT 0,         -- 最后一个完整换行之后的位置
   committed_line    INTEGER NOT NULL DEFAULT 0,
@@ -237,6 +238,7 @@ CREATE TABLE content_blocks(
 ) STRICT;
 CREATE INDEX blocks_step ON content_blocks(step_id);
 CREATE INDEX blocks_blob ON content_blocks(blob_id) WHERE blob_id IS NOT NULL;
+CREATE INDEX blocks_turn ON content_blocks(turn_id, seq);
 
 CREATE TABLE tool_calls(
   id                  INTEGER PRIMARY KEY,
@@ -270,6 +272,8 @@ CREATE INDEX tool_calls_step    ON tool_calls(step_id, seq);
 CREATE INDEX tool_calls_name    ON tool_calls(name, status);
 CREATE INDEX tool_calls_sub     ON tool_calls(subagent_session_id) WHERE subagent_session_id IS NOT NULL;
 CREATE INDEX tool_calls_pending ON tool_calls(session_id) WHERE status = 'pending';
+CREATE INDEX tool_calls_turn    ON tool_calls(turn_id, seq);
+CREATE UNIQUE INDEX tool_calls_session_seq ON tool_calls(session_id, seq);
 
 CREATE TABLE hook_runs(
   id             INTEGER PRIMARY KEY,
@@ -292,6 +296,7 @@ CREATE TABLE hook_runs(
 ) STRICT;
 CREATE INDEX hook_runs_session ON hook_runs(session_id, at);
 CREATE INDEX hook_runs_tool    ON hook_runs(tool_call_id) WHERE tool_call_id IS NOT NULL;
+CREATE INDEX hook_runs_turn    ON hook_runs(turn_id, seq);
 
 CREATE TABLE compactions(
   id                   INTEGER PRIMARY KEY,

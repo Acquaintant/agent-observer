@@ -1,0 +1,123 @@
+/**
+ * Loads golden ingest data (contract/data/*.json.gz) and replays it into a store. File paths in
+ * the data are relative to the repository root and resolved against it, so `getRaw` can read
+ * the fixture source files.
+ */
+import { readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { gunzipSync } from 'node:zlib';
+import {
+  type SessionId,
+  type SessionSummary,
+  type TurnDetail,
+  turnId,
+} from '@agent-observer/model';
+import type { IngestBatch } from '../src/batch';
+import type { ChangeSet } from '../src/changes';
+import { decodeGolden, type GoldenData, remapFileIds } from '../src/golden';
+import type { Storage } from '../src/storage';
+
+export const GOLDEN_FIXTURES = ['claude-code-subagent', 'claude-code-compaction'] as const;
+export type GoldenName = (typeof GOLDEN_FIXTURES)[number];
+
+const cache = new Map<string, GoldenData>();
+
+export function loadGolden(dataDir: string, name: GoldenName): GoldenData {
+  const key = join(dataDir, name);
+  let d = cache.get(key);
+  if (!d) {
+    d = decodeGolden(gunzipSync(readFileSync(join(dataDir, `${name}.json.gz`))).toString('utf8'));
+    cache.set(key, d);
+  }
+  return d;
+}
+
+/** `contract/data/` lives at `packages/storage/contract/data/`. */
+export function repoRoot(dataDir: string): string {
+  return resolve(dataDir, '../../../..');
+}
+
+export interface Replayed {
+  data: GoldenData;
+  /** Golden file id (index + 1) → store file id. */
+  fileIds: Map<number, number>;
+  changeSets: ChangeSet[];
+  /** The batches as committed (file ids remapped). */
+  batches: IngestBatch[];
+}
+
+/** Registers the golden files (absolute paths) and returns the id mapping. */
+export async function registerFiles(
+  storage: Storage,
+  data: GoldenData,
+  dataDir: string,
+): Promise<Map<number, number>> {
+  const root = repoRoot(dataDir);
+  const ids = new Map<number, number>();
+  for (const [i, f] of data.files.entries()) {
+    const cp = await storage.ingest.ensureFile({
+      ...f,
+      path: resolve(root, f.path),
+      rootPath: resolve(root, f.rootPath),
+    });
+    ids.set(i + 1, cp.fileId);
+  }
+  return ids;
+}
+
+export async function replay(
+  storage: Storage,
+  dataDir: string,
+  name: GoldenName,
+  mode: 'single' | 'chunked' = 'single',
+): Promise<Replayed> {
+  const data = loadGolden(dataDir, name);
+  const fileIds = await registerFiles(storage, data, dataDir);
+  const batches = data[mode].map((b) => remapFileIds(b, fileIds));
+  const changeSets: ChangeSet[] = [];
+  for (const b of batches) changeSets.push(await storage.ingest.commitBatch(b));
+  return { data, fileIds, changeSets, batches };
+}
+
+export function sessionsOf(batches: IngestBatch[]): SessionId[] {
+  return [...new Set(batches.flatMap((b) => b.sessions.map((s) => s.id)))];
+}
+
+function strip(value: unknown, keys: ReadonlySet<string>): unknown {
+  if (Array.isArray(value)) return value.map((v) => strip(v, keys));
+  if (value === null || typeof value !== 'object') return value;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (!keys.has(k)) out[k] = strip(v, keys);
+  }
+  return out;
+}
+
+export interface Dump {
+  sessions: SessionSummary[];
+  turns: Record<string, unknown>;
+  details: TurnDetail[];
+  curves: Record<string, unknown>;
+}
+
+/** Everything the query side returns for the given sessions, minus `omit` keys. */
+export async function dump(
+  storage: Storage,
+  ids: SessionId[],
+  omit: readonly string[] = ['revision'],
+): Promise<unknown> {
+  const q = storage.query;
+  const sessions = (await q.listSessions({ rootsOnly: false }, { limit: 500 }))
+    .filter((s) => ids.includes(s.id))
+    .sort((a, b) => (a.id < b.id ? -1 : 1));
+  const turns: Record<string, unknown> = {};
+  const curves: Record<string, unknown> = {};
+  const details: TurnDetail[] = [];
+  for (const id of [...ids].sort()) {
+    const ts = await q.getTurns(id);
+    turns[id] = ts;
+    curves[id] = await q.getContextCurve(id);
+    for (const t of ts) details.push(await q.getTurnDetail(turnId(id, t.seq)));
+  }
+  return strip({ sessions, turns, details, curves } satisfies Dump, new Set(omit));
+}

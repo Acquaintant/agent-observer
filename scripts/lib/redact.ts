@@ -76,6 +76,8 @@ export const KEEP_TOKEN_KEYS: ReadonlySet<string> = new Set([
   'syntax',
   'namespace',
   'collaboration_mode_kind',
+  // Codex exec-result chunk ids (short random tokens)
+  'chunk_id',
   'turn_trigger',
   'approval_policy',
   'approvals_reviewer',
@@ -493,10 +495,32 @@ const CANONICAL_KEYS: Readonly<Record<string, CanonicalKind>> = {
   hostname: 'host',
 };
 
-export type CanonicalKind = 'email' | 'host' | 'remote' | 'repourl' | 'user' | 'project' | 'name';
+export type CanonicalKind =
+  | 'email'
+  | 'host'
+  | 'remote'
+  | 'repourl'
+  | 'user'
+  | 'project'
+  | 'name'
+  | 'scheme';
 
 /** Enum-like keys that are kept (as short tokens) even inside content zones. */
-const CONTENT_ZONE_TOKEN_KEYS: ReadonlySet<string> = new Set(['type', 'status']);
+export const CONTENT_ZONE_TOKEN_KEYS: ReadonlySet<string> = new Set(['type', 'status', 'chunk_id']);
+
+/** URL schemes kept verbatim; any other scheme (`vless://`, …) gets a `scheme-N` placeholder. */
+const KEEP_URL_SCHEMES: ReadonlySet<string> = new Set([
+  'http',
+  'https',
+  'file',
+  'ws',
+  'wss',
+  'ssh',
+  'git',
+  'ftp',
+  'data',
+  'mailto',
+]);
 
 /** Path segments that identify nothing about the user and help keep paths recognisable. */
 const KEEP_PATH_SEGMENTS: ReadonlySet<string> = new Set([
@@ -587,6 +611,7 @@ const SECRET_RE =
 const SPECIAL_RE =
   /<\/?([a-z][a-z0-9_-]{0,40})(?=[\s>/])|git@([A-Za-z0-9.-]+):|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|\b([a-z][a-z0-9+.-]{1,15}:\/\/)([^/\s:?#'"`<>()[\]{}]+)/g;
 const MCP_NAME_RE = /mcp__[A-Za-z0-9_-]+/g;
+const BARE_EMAIL_RE = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
 
 export function isHexId(value: string): boolean {
   const m = HEX_RE.exec(value);
@@ -793,7 +818,9 @@ export class FixtureRedactor {
       map = new Map();
       this.#canon.set(kind, map);
     }
-    let out = map.get(value);
+    // E-mail addresses and host names are case-insensitive: one placeholder per address.
+    const k = kind === 'email' || kind === 'host' ? value.toLowerCase() : value;
+    let out = map.get(k);
     if (out === undefined) {
       const n = map.size + 1;
       switch (kind) {
@@ -820,8 +847,11 @@ export class FixtureRedactor {
         case 'name':
           out = `User ${n}`;
           break;
+        case 'scheme':
+          out = `scheme-${n}`;
+          break;
       }
-      map.set(value, out);
+      map.set(k, out);
     }
     this.stats.canonical++;
     if (out.length !== value.length) this.lengthChanged.add(out);
@@ -865,7 +895,7 @@ export class FixtureRedactor {
       } else if (m[2] !== undefined) {
         replacement = `git@${this.canonical('host', m[2])}:`;
       } else if (m[3] !== undefined) {
-        replacement = `${m[3]}${this.canonical('host', m[4] as string)}`;
+        replacement = `${this.#redactScheme(m[3].slice(0, -3))}://${this.canonical('host', m[4] as string)}`;
       } else {
         replacement = this.canonical('email', m[0]);
       }
@@ -876,6 +906,11 @@ export class FixtureRedactor {
     out += this.#scrambleText(text.slice(last));
     if (out.length !== text.length) this.lengthChanged.add(out);
     return out;
+  }
+
+  /** Keeps well-known URL schemes; others are private-ish (`vless`, custom apps) → `scheme-N`. */
+  #redactScheme(scheme: string): string {
+    return KEEP_URL_SCHEMES.has(scheme.toLowerCase()) ? scheme : this.canonical('scheme', scheme);
   }
 
   /**
@@ -891,6 +926,11 @@ export class FixtureRedactor {
     const out = parts
       .map((seg, i) => {
         const prev = parts[i - 1];
+        if (isUrl && i === 0) {
+          const scheme = this.#redactScheme(seg.slice(0, -1));
+          if (`${scheme}:` !== seg) changed = true;
+          return `${scheme}:`;
+        }
         if (isUrl && i === 2 && seg !== '') {
           changed = true;
           return this.canonical('host', seg);
@@ -969,6 +1009,10 @@ export class FixtureRedactor {
     const canonicalKind = key !== undefined ? CANONICAL_KEYS[key] : undefined;
     if (canonicalKind) {
       this.stats.stringsRedacted++;
+      // An e-mail field may hold a whole sentence around the address (Claude's
+      // session_context.userEmail); canonicalise the address inside it, so the same address
+      // gets the same placeholder whether it appears bare or in text.
+      if (canonicalKind === 'email' && !BARE_EMAIL_RE.test(value)) return this.redactText(value);
       return this.canonical(canonicalKind, value);
     }
     const alwaysRedact = key !== undefined && ALWAYS_REDACT_KEYS.has(key);

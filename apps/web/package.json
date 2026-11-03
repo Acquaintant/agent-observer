@@ -5,20 +5,27 @@
   "description": "Web UI (React + Vite). Imports only types from @agent-observer/model.",
   "license": "MIT",
   "type": "module",
-  "exports": {
-    ".": {
-      "source": "./src/index.ts",
-      "types": "./src/index.ts",
-      "default": "./src/index.ts"
-    }
-  },
   "scripts": {
-    "build": "tsc -p tsconfig.json --noEmit"
+    "build": "vite build",
+    "dev": "vite"
   },
   "engines": {
     "node": ">=24"
   },
   "dependencies": {
-    "@agent-observer/model": "workspace:*"
+    "@agent-observer/model": "workspace:*",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "@tanstack/react-query": "5.105.0",
+    "@tanstack/react-virtual": "3.14.25",
+    "zustand": "5.0.16"
+  },
+  "devDependencies": {
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.1.0",
+    "tailwindcss": "4.3.3",
+    "@tailwindcss/vite": "4.3.3",
+    "vite": "8.3.5"
   }
 }

@@ -1,23 +1,21 @@
 /**
- * @agent-observer/adapter-claude-code — translates claude-code records (RawRecord) into ObsEvent
- * (design.md §4, architecture.md §3.3). Pure: no filesystem, database or network access.
- *
- * M0: package skeleton only; the parser is implemented in M1.
+ * @agent-observer/adapter-claude-code — translates Claude Code records (RawRecord) into ObsEvent
+ * (design.md §4.1, architecture.md §3.3). Pure: no filesystem, database or network access.
  */
 import type { Adapter } from '@agent-observer/model';
+import { ClaudeCodeParser } from './parser';
 
 export type { Adapter, ParseContext, Parser } from '@agent-observer/model';
+export { ClaudeCodeParser } from './parser';
+export { claudeToolKind } from './rules';
 
 /** Incremented whenever parsing rules change; stale sessions are rebuilt (design.md §4.3). */
-export const ADAPTER_VERSION = 0;
-
-function notImplemented(): never {
-  throw new Error('@agent-observer/adapter-claude-code is not implemented yet (M1)');
-}
+export const ADAPTER_VERSION = 1;
 
 export const claudeCodeAdapter: Adapter = {
   agent: 'claude-code',
   version: ADAPTER_VERSION,
-  matches: notImplemented,
-  createParser: notImplemented,
+  matches: (file) =>
+    file.agent === 'claude-code' && (file.role === 'main' || file.role === 'subagent'),
+  createParser: (ctx) => new ClaudeCodeParser(ctx),
 };

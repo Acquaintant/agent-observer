@@ -13,7 +13,7 @@ Native ids: `01a157ee-e427-78f2-bcd2-496f9f45080c`, `01a15767-13f8-7172-b2bb-fab
 
 ### `sessions/2026/10/20/rollout-2026-10-20T14-10-36-01a157ee-e427-78f2-bcd2-496f9f45080c.jsonl`
 
-- 171 lines, 807108 bytes
+- 171 lines, 807137 bytes
 - CLI versions: 0.163.0-alpha.10.2
 - session_meta: `[{"id":"01a157ee-e427-78f2-bcd2-496f9f45080c","threadSource":"subagent","hasParentThreadId":true,"hasForkedFromId":true,"hasBaseInstructions":true},{"id":"01a15767-13f8-7172-b2bb-faba581deb17","threadSource":"user","hasParentThreadId":false,"hasForkedFromId":false,"hasBaseInstructions":true}]`
 - Record types: `compacted` ×1, `event_msg:item_completed` ×39, `event_msg:task_complete` ×3, `event_msg:task_started` ×3, `event_msg:thread_settings_applied` ×1, `event_msg:token_count` ×22, `inter_agent_communication_metadata` ×8, `response_item:agent_message` ×8, `response_item:custom_tool_call` ×14, `response_item:custom_tool_call_output` ×14, `response_item:function_call` ×4, `response_item:function_call_output` ×4, `response_item:message` ×8, `response_item:reasoning` ×13, `session_meta` ×2, `token_usage_record` ×20, `turn_context` ×4, `world_state` ×3
@@ -23,7 +23,7 @@ Native ids: `01a157ee-e427-78f2-bcd2-496f9f45080c`, `01a15767-13f8-7172-b2bb-fab
 
 ### `sessions/2026/10/20/rollout-2026-10-20T11-42-16-01a15767-13f8-7172-b2bb-faba581deb17.jsonl`
 
-- 374 lines, 1158015 bytes
+- 374 lines, 1158048 bytes
 - CLI versions: 0.163.0-alpha.10.2
 - session_meta: `[{"id":"01a15767-13f8-7172-b2bb-faba581deb17","threadSource":"user","hasParentThreadId":false,"hasForkedFromId":false,"hasBaseInstructions":true}]`
 - Record types: `compacted` ×1, `event_msg:item_completed` ×115, `event_msg:task_complete` ×2, `event_msg:task_started` ×1, `event_msg:thread_settings_applied` ×1, `event_msg:token_count` ×49, `inter_agent_communication_metadata` ×8, `response_item:agent_message` ×8, `response_item:custom_tool_call` ×26, `response_item:custom_tool_call_output` ×26, `response_item:function_call` ×16, `response_item:function_call_output` ×16, `response_item:message` ×13, `response_item:reasoning` ×40, `session_meta` ×1, `token_usage_record` ×46, `turn_context` ×2, `world_state` ×3

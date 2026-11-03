@@ -464,22 +464,30 @@ function selectCodex(rollouts: Map<string, CodexRollout>, want?: string): Fixtur
 // Redaction, verification, output
 // ---------------------------------------------------------------------------
 
-/** The git user name, when configured (used only in memory). */
-function gitUserName(): string | undefined {
-  try {
-    const name = execFileSync('git', ['config', '--get', 'user.name'], { encoding: 'utf8' }).trim();
-    return name || undefined;
-  } catch {
-    return undefined;
+/**
+ * Every git `user.name` that may appear in session output (used only in memory): the effective
+ * one for this directory plus the global and system ones, since conditional includes
+ * (`includeIf`) make sessions in other directories print a different name.
+ */
+function gitUserNames(): string[] {
+  const names = new Set<string>();
+  for (const scope of [[], ['--global'], ['--system']]) {
+    try {
+      const out = execFileSync('git', ['config', ...scope, '--get-all', 'user.name'], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      for (const n of out.split('\n').map((x) => x.trim())) if (n) names.add(n);
+    } catch {}
   }
+  return [...names];
 }
 
 const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
 
 function sensitiveNeedles(fixtures: Fixture[]): Set<string> {
   const needles = new Set<string>([HOME, userInfo().username, hostname().split('.')[0] ?? '']);
-  const name = gitUserName();
-  if (name && name.length >= 3) needles.add(name);
+  for (const name of gitUserNames()) if (name.length >= 3) needles.add(name);
   try {
     const email = execFileSync('git', ['config', '--get', 'user.email'], {
       encoding: 'utf8',
@@ -841,7 +849,8 @@ unless the string is structural:
   (same digit count) and field names are scrambled unless they are built-in tool parameters;
 - canonical placeholders that do not keep the original length: e-mails → \`userN@example.com\`,
   hosts → \`host-N.example\`, git remotes → \`owner-N/repo-N\`, home directories → \`userN\`,
-  Claude project directories → \`project-N\`.
+  Claude project directories → \`project-N\`, personal names (every git \`user.name\`) →
+  \`User N\`, URL schemes other than http(s)/file/ws/ssh/git/… → \`scheme-N\`.
 
 Placeholders are deterministic for a given salt (HMAC), so equal strings stay equal and linkage
 between records survives. The salt comes only from the \`FIXTURE_SALT\` environment variable. Keep it
@@ -872,8 +881,7 @@ function main(): number {
   if (fixtures.length < 3) log('warning: not every fixture kind could be selected');
 
   const redactor = SALT !== undefined ? new FixtureRedactor(SALT) : new FixtureRedactor();
-  const name = gitUserName();
-  if (name) redactor.addNames([name]);
+  redactor.addNames(gitUserNames());
   if (SALT === undefined)
     log('FIXTURE_SALT not set: using a random salt (all placeholders change)');
   const problems: string[] = [];

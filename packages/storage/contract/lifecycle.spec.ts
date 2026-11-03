@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import type { ContractContext } from './context';
 
-export function lifecycleSpecs(ctx: ContractContext): void {
+export function lifecycleSpecs(ctx: ContractContext, _fixtures = true): void {
   it('migrate() is idempotent', async () => {
     await ctx.storage().migrate();
     await ctx.storage().migrate();

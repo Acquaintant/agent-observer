@@ -26,6 +26,9 @@
     "@agent-observer/source": "workspace:*",
     "@agent-observer/storage": "workspace:*",
     "@agent-observer/storage-sqlite": "workspace:*",
-    "@agent-observer/ingest": "workspace:*"
+    "@agent-observer/ingest": "workspace:*",
+    "hono": "4.13.16",
+    "@hono/node-server": "2.1.5",
+    "zod": "4.6.7"
   }
 }

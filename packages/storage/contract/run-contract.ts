@@ -23,6 +23,11 @@ export type { ContractContext } from './context';
 export interface StorageContractOptions {
   /** Override the golden-batch directory (defaults to this package's `contract/data/`). */
   dataDir?: string;
+  /**
+   * Run the specs that replay golden fixture data (default true). Only test doubles that cannot
+   * store anything (the harness self-test) turn this off; real implementations must not.
+   */
+  fixtures?: boolean;
 }
 
 /**
@@ -60,9 +65,11 @@ export function runStorageContract(
       dataDir: options.dataDir ?? DEFAULT_CONTRACT_DATA_DIR,
     };
 
-    describe('lifecycle', () => lifecycleSpecs(ctx));
-    describe('ingest', () => ingestSpecs(ctx));
-    describe('query', () => querySpecs(ctx));
-    describe('blobs', () => blobSpecs(ctx));
+    const fixtures = options.fixtures ?? true;
+    describe('lifecycle', () => lifecycleSpecs(ctx, fixtures));
+    describe('ingest', () => ingestSpecs(ctx, fixtures));
+    describe('query', () => querySpecs(ctx, fixtures));
+    describe('blobs', () => blobSpecs(ctx, fixtures));
   });
 }
+export { dump, sessionsOf } from './golden-data';

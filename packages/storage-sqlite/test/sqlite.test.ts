@@ -1,0 +1,104 @@
+import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { SchemaMismatchError } from '@agent-observer/storage';
+import { runStorageContract } from '@agent-observer/storage/contract';
+import {
+  APPLICATION_ID,
+  createSqliteStorage,
+  SCHEMA_VERSION,
+} from '@agent-observer/storage-sqlite';
+import { afterEach, describe, expect, it } from 'vitest';
+
+const dirs: string[] = [];
+function tmp(): string {
+  const d = mkdtempSync(join(tmpdir(), 'ao-sqlite-'));
+  dirs.push(d);
+  return d;
+}
+afterEach(() => {
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+
+function pragma(path: string, name: string): unknown {
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    const row = db.prepare(`PRAGMA ${name}`).get() as Record<string, unknown>;
+    return Object.values(row)[0];
+  } finally {
+    db.close();
+  }
+}
+
+// The contract against an on-disk database too (WAL, real file).
+runStorageContract('sqlite (file)', async () =>
+  createSqliteStorage({ path: join(tmp(), 'observer.db') }),
+);
+
+describe('sqlite storage', () => {
+  it('creates the database with mode 0600, application_id, WAL and incremental vacuum', async () => {
+    const path = join(tmp(), 'sub', 'observer.db');
+    const s = await createSqliteStorage({ path });
+    await s.migrate();
+    await s.close();
+    expect(statSync(path).mode & 0o777).toBe(0o600);
+    expect(Number(pragma(path, 'application_id'))).toBe(APPLICATION_ID);
+    expect(pragma(path, 'journal_mode')).toBe('wal');
+    expect(Number(pragma(path, 'auto_vacuum'))).toBe(2);
+    expect(Number(pragma(path, 'page_size'))).toBe(8192);
+    const db = new DatabaseSync(path, { readOnly: true });
+    const v = db.prepare('SELECT max(version) AS v FROM schema_migrations').get() as { v: number };
+    const fts = db.prepare("SELECT name FROM sqlite_schema WHERE name = 'search_docs'").get();
+    db.close();
+    expect(v.v).toBe(SCHEMA_VERSION);
+    expect(fts).toBeDefined();
+  });
+
+  it('refuses a database created by another application without modifying it', async () => {
+    const path = join(tmp(), 'foreign.db');
+    const db = new DatabaseSync(path);
+    db.exec('CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT)');
+    db.close();
+    const before = readFileSync(path);
+    await expect(createSqliteStorage({ path })).rejects.toBeInstanceOf(SchemaMismatchError);
+    expect(readFileSync(path).equals(before)).toBe(true);
+    expect(Number(pragma(path, 'application_id'))).toBe(0);
+  });
+
+  it('refuses a database whose schema is newer than supported, without modifying it', async () => {
+    const path = join(tmp(), 'newer.db');
+    const s = await createSqliteStorage({ path });
+    await s.migrate();
+    await s.close();
+    const db = new DatabaseSync(path);
+    db.exec(
+      `INSERT INTO schema_migrations(version, name, applied_at) VALUES (${SCHEMA_VERSION + 1}, 'future', 0)`,
+    );
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    db.close();
+    const before = readFileSync(path);
+    const err = await createSqliteStorage({ path }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(SchemaMismatchError);
+    expect((err as SchemaMismatchError).found).toBe(SCHEMA_VERSION + 1);
+    expect(readFileSync(path).equals(before)).toBe(true);
+  });
+
+  it('opens a read-only connection next to the writer and sees committed data', async () => {
+    const path = join(tmp(), 'observer.db');
+    const w = await createSqliteStorage({ path });
+    await w.migrate();
+    const r = await createSqliteStorage({ path, readOnly: true });
+    await r.migrate();
+    const ref = await w.blobs.put(new TextEncoder().encode('x'.repeat(5000)), 'text/plain');
+    expect(new TextDecoder().decode(await r.blobs.get(ref))).toBe('x'.repeat(5000));
+    await expect(r.blobs.put(new Uint8Array([1]), 'x')).rejects.toThrow();
+    await r.close();
+    await w.close();
+  });
+
+  it('read-only open of a missing database fails instead of creating it', async () => {
+    const path = join(tmp(), 'missing.db');
+    await expect(createSqliteStorage({ path, readOnly: true })).rejects.toThrow();
+  });
+});

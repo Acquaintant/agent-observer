@@ -47,9 +47,39 @@ export type SessionSummary = Pick<
   | 'status'
   | 'rootSessionId'
   | 'depth'
+  | 'parent'
+  | 'agentType'
+  | 'agentName'
+  | 'gitBranch'
+  | 'cliVersion'
   | 'stats'
   | 'revision'
 >;
+
+/** `GET /api/sessions` response. */
+export interface SessionListResponse {
+  sessions: SessionSummary[];
+  /** Pass as `cursor` to get the next page; `null` on the last page. */
+  nextCursor: string | null;
+  /** With `q`: the matches; `sessions` then holds the sessions they belong to. */
+  hits?: SearchHit[];
+}
+
+/**
+ * Keyset cursor for the session list (ordered by last event, newest first, then id). Opaque to
+ * clients; storage implementations decode it with `parseSessionCursor`.
+ */
+export function sessionCursor(s: Pick<SessionSummary, 'lastEventAt' | 'id'>): string {
+  return `${s.lastEventAt ?? 0}|${s.id}`;
+}
+
+export function parseSessionCursor(cursor: string): { lastEventAt: number; id: string } | null {
+  const bar = cursor.indexOf('|');
+  if (bar < 0) return null;
+  const lastEventAt = Number(cursor.slice(0, bar));
+  if (!Number.isSafeInteger(lastEventAt)) return null;
+  return { lastEventAt, id: cursor.slice(bar + 1) };
+}
 
 export interface SearchHit {
   sessionId: SessionId;

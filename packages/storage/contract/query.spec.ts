@@ -1,11 +1,18 @@
-import { compactionId, type SessionId, turnId } from '@agent-observer/model';
+import {
+  compactionId,
+  PREVIEW_CHARS,
+  type SessionId,
+  sessionCursor,
+  turnId,
+} from '@agent-observer/model';
 import { expect, it } from 'vitest';
 import { NotFoundError } from '../src/errors';
 import type { ContractContext } from './context';
+import { replay, sessionsOf } from './golden-data';
 
 const MISSING_SESSION = 'claude:00000000-0000-4000-8000-000000000000' as SessionId;
 
-export function querySpecs(ctx: ContractContext): void {
+export function querySpecs(ctx: ContractContext, fixtures = true): void {
   it('lists no sessions in an empty store', async () => {
     expect(await ctx.storage().query.listSessions({}, { limit: 50 })).toEqual([]);
   });
@@ -37,17 +44,188 @@ export function querySpecs(ctx: ContractContext): void {
     expect(await ctx.storage().query.changesSince(0)).toEqual([]);
   });
 
-  // populated from fixtures (M1+)
-  it.todo('listSessions returns fixture sessions ordered by last event, roots only by default');
-  it.todo('listSessions filters by agent, cwd and status and paginates with a cursor');
-  it.todo('searchSessions finds text in content blocks and tool calls (trigram, CJK)');
-  it.todo('getSessionTree returns the root session and every subagent with links');
-  it.todo('getTurns returns turns in seq order with prompt previews and counts');
-  it.todo('getTurnDetail returns steps, block previews (no blob bodies), tool calls and hooks');
-  it.todo('getContextCurve returns one point per step with compaction markers');
-  it.todo('getCompaction returns trigger, tokens, shadowed range, kept refs and missing fields');
-  it.todo('getContextAt returns the items the model saw at a given step');
-  it.todo('getRequestHeader / diffRequestHeaders report added and removed tools');
-  it.todo('getRaw reads from the source file, falling back to raw_chunks');
-  it.todo('changesSince returns entries after a seq and "resync" once they were trimmed');
+  if (!fixtures) return;
+
+  // populated from the golden fixture data (M1)
+  const replayBoth = async () => {
+    const a = await replay(ctx.storage(), ctx.dataDir, 'claude-code-subagent');
+    const b = await replay(ctx.storage(), ctx.dataDir, 'claude-code-compaction');
+    return { sub: a, comp: b, ids: [...sessionsOf(a.batches), ...sessionsOf(b.batches)] };
+  };
+
+  it('listSessions returns fixture sessions ordered by last event, roots only by default', async () => {
+    const { ids } = await replayBoth();
+    const roots = await ctx.storage().query.listSessions({}, { limit: 50 });
+    expect(roots.length).toBe(2);
+    for (const s of roots) {
+      expect(s.depth).toBe(0);
+      expect(s.parent).toBeUndefined();
+      expect(ids).toContain(s.id);
+    }
+    const times = roots.map((s) => s.lastEventAt ?? 0);
+    expect([...times].sort((x, y) => y - x)).toEqual(times);
+    const all = await ctx.storage().query.listSessions({ rootsOnly: false }, { limit: 50 });
+    expect(all.length).toBe(3);
+    const child = all.find((s) => s.depth > 0);
+    expect(child?.parent?.sessionId).toBe(child?.rootSessionId);
+  });
+
+  it('listSessions filters by agent, cwd and status and paginates with a cursor', async () => {
+    await replayBoth();
+    const q = ctx.storage().query;
+    const roots = await q.listSessions({}, { limit: 50 });
+    expect(await q.listSessions({ agent: 'claude-code' }, { limit: 50 })).toEqual(roots);
+    expect(await q.listSessions({ agent: 'codex' }, { limit: 50 })).toEqual([]);
+    const first = roots[0];
+    if (!first) throw new Error('no sessions');
+    if (first.cwd !== null) {
+      const byCwd = await q.listSessions({ cwd: first.cwd }, { limit: 50 });
+      expect(byCwd.map((s) => s.id)).toContain(first.id);
+      for (const s of byCwd) expect(s.cwd).toBe(first.cwd);
+    }
+    expect(await q.listSessions({ status: ['pruned'] }, { limit: 50 })).toEqual([]);
+    expect(await q.listSessions({ status: [first.status] }, { limit: 50 })).toContainEqual(first);
+    const p1 = await q.listSessions({}, { limit: 1 });
+    expect(p1).toEqual([first]);
+    const p2 = await q.listSessions({}, { limit: 1, cursor: sessionCursor(first) });
+    expect(p2).toEqual([roots[1]]);
+    const p3 = await q.listSessions({}, { limit: 1, cursor: sessionCursor(roots[1] ?? first) });
+    expect(p3).toEqual([]);
+  });
+
+  it.todo('searchSessions finds text in content blocks and tool calls (trigram, CJK) (M4)');
+
+  it('getSessionTree returns the root session and every subagent with links', async () => {
+    const { sub } = await replayBoth();
+    const ids = sessionsOf(sub.batches);
+    const root = ids.find((id) => !id.includes('/')) as SessionId;
+    const tree = await ctx.storage().query.getSessionTree(root);
+    expect(tree.map((n) => n.session.id).sort()).toEqual([...ids].sort());
+    expect(tree[0]?.session.id).toBe(root);
+    const child = tree.find((n) => n.session.id !== root);
+    expect(child?.link).toMatchObject({ parentSessionId: root, kind: 'subagent' });
+    expect(child?.link?.viaToolCallId).toBeTruthy();
+    // The parent's tool call that started the subagent points at it.
+    for (const t of await ctx.storage().query.getTurns(root)) {
+      const d = await ctx.storage().query.getTurnDetail(turnId(root, t.seq));
+      const tc = d.toolCalls.find((c) => c.nativeCallId === child?.link?.viaToolCallId);
+      if (tc) expect(tc.subagentSessionId).toBe(child?.session.id);
+    }
+  });
+
+  it('getTurns returns turns in seq order with prompt previews and counts', async () => {
+    const { ids } = await replayBoth();
+    const all = await ctx.storage().query.listSessions({ rootsOnly: false }, { limit: 50 });
+    for (const id of ids) {
+      const turns = await ctx.storage().query.getTurns(id);
+      expect(turns.map((t) => t.seq)).toEqual(turns.map((_, i) => i));
+      const s = all.find((x) => x.id === id);
+      expect(turns.reduce((n, t) => n + t.stepCount, 0)).toBe(s?.stats.stepCount);
+      expect(turns.reduce((n, t) => n + t.toolCallCount, 0)).toBe(s?.stats.toolCallCount);
+      expect(turns.some((t) => (t.promptPreview ?? '').length > 0)).toBe(true);
+      for (const t of turns) expect(t.sessionId).toBe(id);
+    }
+  });
+
+  it('getTurnDetail returns steps, block previews (no blob bodies), tool calls and hooks', async () => {
+    const { ids } = await replayBoth();
+    let hooks = 0;
+    let blobs = 0;
+    for (const id of ids) {
+      for (const t of await ctx.storage().query.getTurns(id)) {
+        const d = await ctx.storage().query.getTurnDetail(turnId(id, t.seq));
+        expect(d.turn).toEqual(t);
+        expect(d.steps).toHaveLength(t.stepCount);
+        expect(d.toolCalls).toHaveLength(t.toolCallCount);
+        for (const s of d.steps) expect(s.turnSeq).toBe(t.seq);
+        for (const b of d.blocks) {
+          if (b.content.blob) {
+            blobs++;
+            expect((b.content.text ?? '').length).toBeLessThanOrEqual(PREVIEW_CHARS);
+            expect(b.content.byteLen).toBe(b.content.blob.size);
+          }
+        }
+        hooks += d.hooks.length;
+      }
+    }
+    expect(hooks).toBeGreaterThan(0);
+    expect(blobs).toBeGreaterThan(0);
+  });
+
+  it('getContextCurve returns one point per step with compaction markers', async () => {
+    const { ids, sub, comp } = await replayBoth();
+    // Latest snapshot of each compaction: a marker exists once a step followed it.
+    const latest = new Map<string, number | undefined>();
+    for (const b of [...sub.batches, ...comp.batches]) {
+      for (const c of b.compactions) latest.set(`${c.sessionId}#${c.seq}`, c.beforeStepSeq);
+    }
+    const expectedMarkers = [...latest.values()].filter((v) => v !== undefined).length;
+    const all = await ctx.storage().query.listSessions({ rootsOnly: false }, { limit: 50 });
+    let markers = 0;
+    for (const id of ids) {
+      const curve = await ctx.storage().query.getContextCurve(id);
+      expect(curve).toHaveLength(all.find((s) => s.id === id)?.stats.stepCount ?? -1);
+      expect(curve.map((p) => p.stepSeq)).toEqual(curve.map((_, i) => i));
+      markers += curve.filter((p) => p.compactionSeq !== undefined).length;
+    }
+    const compactions = all.reduce((n, s) => n + s.stats.compactionCount, 0);
+    expect(compactions).toBe(latest.size);
+    expect(compactions).toBeGreaterThan(0);
+    expect(markers).toBe(expectedMarkers);
+  });
+
+  it.todo(
+    'getCompaction returns trigger, tokens, shadowed range, kept refs and missing fields (M2)',
+  );
+  it.todo('getContextAt returns the items the model saw at a given step (M2)');
+
+  it('getRequestHeader / diffRequestHeaders report added and removed tools', async () => {
+    const { sub } = await replayBoth();
+    const hashes = [...new Set(sub.batches.flatMap((b) => b.requestHeaders.map((h) => h.hash)))];
+    expect(hashes.length).toBeGreaterThan(0);
+    const q = ctx.storage().query;
+    const headers = await Promise.all(hashes.map((h) => q.getRequestHeader(h)));
+    for (const h of headers) {
+      const golden = sub.batches.flatMap((b) => b.requestHeaders).find((x) => x.hash === h.hash);
+      expect(h).toEqual(golden);
+    }
+    const a = headers[0];
+    const b = headers.at(-1);
+    if (!a || !b) throw new Error('no headers');
+    const diff = await q.diffRequestHeaders(a.hash, b.hash);
+    expect(diff.toolsAdded).toEqual(b.toolNames.filter((n) => !a.toolNames.includes(n)));
+    expect(diff.toolsRemoved).toEqual(a.toolNames.filter((n) => !b.toolNames.includes(n)));
+    expect(diff.systemChanged).toBe(a.system?.hash !== b.system?.hash);
+    const self = await q.diffRequestHeaders(a.hash, a.hash);
+    expect(self).toMatchObject({
+      toolsAdded: [],
+      toolsRemoved: [],
+      systemChanged: false,
+      paramsChanged: [],
+    });
+  });
+
+  it('getRaw reads from the source file, falling back to raw_chunks', async () => {
+    const { sub } = await replayBoth();
+    expect(sub.data.rawSamples.length).toBeGreaterThan(0);
+    for (const s of sub.data.rawSamples) {
+      const ref = { ...s.ref, fileId: sub.fileIds.get(s.ref.fileId) ?? s.ref.fileId };
+      expect(await ctx.storage().query.getRaw(ref)).toBe(s.text);
+    }
+  });
+
+  it('changesSince returns entries after a seq', async () => {
+    const { sub } = await replayBoth();
+    const all = await ctx.storage().query.changesSince(0);
+    if (all === 'resync') throw new Error('unexpected resync');
+    expect(all.length).toBeGreaterThan(0);
+    const mid = all[Math.floor(all.length / 2)];
+    const rest = await ctx.storage().query.changesSince(mid?.seq ?? 0);
+    expect(rest).toEqual(all.filter((c) => c.seq > (mid?.seq ?? 0)));
+    expect(await ctx.storage().query.changesSince(all.at(-1)?.seq ?? 0)).toEqual([]);
+    expect(all.some((c) => c.kind === 'session_upsert')).toBe(true);
+    expect(sub.changeSets.length).toBeGreaterThan(0);
+  });
+
+  it.todo('changesSince returns "resync" once entries were trimmed (M4)');
 }

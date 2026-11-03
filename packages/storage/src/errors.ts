@@ -33,6 +33,28 @@ export class NotFoundError extends StorageError {
   }
 }
 
+/**
+ * A session cannot be rebuilt because some of its source files are missing: dropping its rows
+ * would lose data that cannot be re-imported (rebuilding from raw_chunks comes later; §5.4.6).
+ */
+export class SourceMissingError extends StorageError {
+  override readonly name: string = 'SourceMissingError';
+  readonly sessionId: string;
+  readonly paths: string[];
+  constructor(sessionId: string, paths: string[]) {
+    super(
+      `session ${sessionId} was not rebuilt: ${paths.length} source file(s) are missing (${paths.join(', ')})`,
+    );
+    this.sessionId = sessionId;
+    this.paths = paths;
+  }
+}
+
+/** The request is malformed (e.g. an invalid list cursor); the API maps it to 400. */
+export class InvalidArgumentError extends StorageError {
+  override readonly name: string = 'InvalidArgumentError';
+}
+
 export function isStorageError(err: unknown): err is StorageError {
   return err instanceof StorageError;
 }

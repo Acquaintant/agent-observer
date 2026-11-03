@@ -18,6 +18,11 @@ export interface RawRef {
 export interface RawRecord extends RawRef {
   /** Parsed JSON value, or `undefined` when the line is not valid JSON. */
   json: unknown;
+  /**
+   * Offset of the next line (after this line's `\n` or `\r\n`). `len` excludes the terminator,
+   * so `offset + len + 1` is wrong for CRLF files; absent → `offset + len + 1`.
+   */
+  nextOffset?: number;
   /** Set when the line could not be parsed; adapters skip such lines (architecture.md §7). */
   parseError?: string;
 }

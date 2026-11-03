@@ -54,7 +54,7 @@
 - `ingest` 依赖 `model`、`source`、`adapter-*` 和 `storage`（接口），**不依赖任何具体的存储实现**。
 - `storage-sqlite` 只依赖 `model` 和 `storage`。
 - `server` 依赖 `model`、`source`（默认根目录、清理提醒）、`storage`、`storage-sqlite` 和 `ingest`；只有 `server` 知道用的是哪个存储实现。
-- `web` 只从 `model` 引入类型，通过 HTTP 和后端通信。
+- `web` 只从 `model` 引入类型和纯函数（例如 `decodeContentFlags`），通过 HTTP 和后端通信。
 
 ## 3. 各包代码结构
 
@@ -105,18 +105,20 @@ interface Parser {
 }
 ```
 
-适配器内部结构（以 Claude Code 为例）：
+适配器内部结构（以 Claude Code 为例，M1 的实际布局）：
 
 ```
 src/
-  index.ts              导出 Adapter
-  parser.ts             Parser 主体：按 type / subtype 分发
-  records/              每种原始记录一个处理函数
-    user.ts  assistant.ts  system.ts  attachment.ts  api-request.ts  ...
-  step-assembler.ts     把同一个 message.id 的多行合并成一个 Step
-  compaction.ts         compact_boundary + isCompactSummary → compaction/* 事件
-  subagent.ts           读取 .meta.json，生成 subagent/link
-  request-chain.ts      api-request 的 base/keep/tail 消息链还原
+  index.ts              导出 Adapter（ADAPTER_VERSION）
+  parser.ts             Parser 主体：按 type / subtype 分发，维护 safePoint
+  state.ts              ParserState（跨行状态）、RecordCtx
+  user.ts               user 记录：提示词、tool_result、压缩摘要
+  assistant.ts          assistant 记录：按 message.id 合并成 Step，tool_use → tool/call
+  system.ts             attachment、system（turn_duration、compact_boundary…）、api-request*
+  session.ts            会话元数据、标题记录
+  content.ts            内容块转换
+  rules.ts              忽略的记录类型、工具分类等规则表
+  json.ts               JSON 取值小工具、canonicalJson
 test/
   *.test.ts             用 fixtures/claude-code/* 做快照测试
 ```
@@ -133,7 +135,7 @@ src/
   batch.ts          IngestBatch：一批要写入的实体，加上文件检查点
   changes.ts        ChangeSet、Change
   retention.ts      RetentionPolicy
-  errors.ts         StorageError、SchemaMismatchError、NotFoundError
+  errors.ts         StorageError、SchemaMismatchError、NotFoundError、SourceMissingError、InvalidArgumentError
 contract/
   run-contract.ts   runStorageContract(makeStorage)：任何实现都调用这个函数注册同一套测试
   context.ts        ContractContext：每个用例拿到的新存储实例和 data/ 目录
@@ -148,22 +150,25 @@ contract/
 
 ```
 src/
-  index.ts              createSqliteStorage({ path }) → Storage
-  dialect/              node:sqlite 的 Kysely dialect（Driver、Connection，同步 API 包装成 Promise）
+  index.ts              createSqliteStorage({ path, readOnly?, now? }) → Storage
+  dialect.ts            node:sqlite 的 Kysely dialect（Driver、Connection，同步 API 包装成 Promise，语句缓存）
   connection.ts         打开数据库、设置 PRAGMA、检查 application_id、以 0600 权限创建文件
   migrations/
+    index.ts            迁移 runner：版本检查 + 待办迁移 + schema_migrations 在一个 BEGIN IMMEDIATE 里
     0001_archive.ts     sources、files、blobs、raw_chunks、schema_migrations、app_state
     0002_derived.ts     会话链路相关的所有表和索引
     0003_search.ts      FTS5 虚拟表（SQLite 独有，用 sql`` 原样写）
+    0004_ctime.ts       files.ctime_ms
   schema.ts             Kysely 的数据库类型定义（表 → 列类型）
-  ingest-repo.ts        IngestRepository 实现：commitBatch 在 BEGIN IMMEDIATE 事务里执行
-  query-repo.ts         QueryRepository 实现
-  queries/              需要方言优化的查询各一个文件
-    curve.ts  search.ts  context-at.ts  session-tree.ts
+  ingest-repo.ts        IngestRepository 实现：commitBatch 在 BEGIN IMMEDIATE 事务里执行；raw_chunks 写入
+  derived-sql.ts        truncateDerived / rebuild 用的删除和统计重算
+  query-repo.ts         QueryRepository 实现（含曲线、搜索、会话树、getRaw）
+  rows.ts               行 ↔ 实体映射
   blob-store.ts         BlobStore 实现：sha256、zstd、ON CONFLICT DO NOTHING
-  raw.ts                getRaw：先读源文件，失败再从 raw_chunks 读
+  codec.ts              hex / sha256 / zstd 编解码
 test/
   contract.test.ts      runStorageContract(() => createSqliteStorage({ path: ':memory:' }))
+  sqlite.test.ts        文件数据库上的契约测试、权限、PRAGMA、拒绝外来或更新的数据库
 ```
 
 ### 3.6 `packages/ingest`
@@ -186,16 +191,21 @@ src/
 
 ```
 src/
-  app.ts            Hono 应用：注册路由、错误处理、只监听 127.0.0.1
+  app.ts            Hono 应用：所有路由、错误映射、Host 头检查（防 DNS rebinding）
+  serve.ts          startServer：迁移、只读连接、写锁、起 ingest-host、只监听 127.0.0.1
   config.ts         读取 ~/.agent-observer/config.json（用 zod 校验），合并命令行参数
   storage.ts        根据配置创建存储实现（v1 只有 sqlite）
-  ingest-host.ts    启动 ingest worker，把它发来的 ChangeSet 转给 SSE hub
-  sse.ts            SSE hub：按频道分发（列表、单个会话、导入进度）；Last-Event-ID 补发
-  routes/
-    sessions.ts  turns.ts  compactions.ts  context.ts  headers.ts  blobs.ts  raw.ts  stream.ts
-  privacy.ts        输出前去掉账号字段（creator_user_id 等）
+  ingest-host.ts    启动 ingest worker（或在主线程内运行），崩溃后带退避重启，转发 ChangeSet
+  ingest-worker.ts  worker_thread 入口（构建为 dist/ingest-worker.mjs）
+  writer-lock.ts    单写者锁文件（见 §4）
+  once.ts           ingest --once、rebuild
+  doctor.ts         doctor 检查
+  privacy.ts        输出前去掉账号字段（规则在 model 的 privacy.ts）
   static.ts         生产模式下托管 web 的构建产物
+  routes/           （预留；M1 的路由都在 app.ts）
 ```
+
+SSE hub（`sse.ts`）在 M4 加入。
 
 ### 3.8 `apps/web`
 
@@ -247,11 +257,12 @@ src/
    ~/.claude、~/.codex                 ~/.agent-observer/observer.db
 ```
 
-- **单写者**：只有 worker 写数据库，不会出现锁竞争；WAL 让主线程的读不被写阻塞。
-- **worker 崩溃**：ingest-host 自动重启它；因为检查点和数据在同一个事务里，重启后从上一个检查点继续。
-- **主线程和 worker 之间的消息**（带类型）：
-  - 主线程 → worker：`start`、`rebuild(sessionId)`、`prune`、`stop`
-  - worker → 主线程：`changes(ChangeSet)`、`progress`、`error`、`ready`
+- **单写者**：只有 worker 写数据库，不会出现锁竞争；WAL 让主线程的读不被写阻塞。进程之间也只允许一个写者：`serve`（开着导入时）、`ingest --once`、`rebuild` 启动时在数据库旁边创建 `<db>.writer.lock`（内容是 pid，权限 0600），退出时删除。创建方式是先把 pid 写进一个唯一的临时文件，再 `link` 到锁文件名（已存在则失败），所以锁文件从不为空。锁已存在且对应进程还活着时，第二个写者拒绝启动并提示"another agent-observer process (pid N) is writing to <db>"。进程已不存在的旧锁只能由持有第二把短暂的互斥锁 `<db>.writer.lock.takeover`（同样用 link 创建）的进程删除，它在持有期间重新读取一次锁的内容，所以期间别人新建的活锁不会被误删；删掉后所有竞争者重新 link，只有一个成功。为空或读不懂的锁在 5 秒内视为被持有；内容是本进程 pid、但不是本进程拿到的锁（崩溃后 pid 被复用，例如容器里的 PID 1）视为旧锁；拒绝时的提示里带锁文件路径；崩溃留下的 takeover 文件超过 5 秒后被清掉。`serve --no-ingest` 只读，不拿锁。
+- **worker 崩溃**：ingest-host 自动重启它，退避从 1 秒起每次翻倍、最多 30 秒；worker 正常运行满 60 秒后退避清零。因为检查点和数据在同一个事务里，重启后从上一个检查点继续。
+- **线程内回退**：找不到构建好的 worker 入口（`dist/ingest-worker.mjs`，例如直接从 TypeScript 源码运行测试）时，coordinator 在主线程里运行，行为相同。
+- **主线程和 worker 之间的消息**（带类型，定义在 `packages/ingest/src/worker.ts`）：
+  - 主线程 → worker：`start`、`scan`、`rebuild(sessionId)`、`stop`（`prune` 在 M4 加入）
+  - worker → 主线程：`ready`、`changes(ChangeSet)`、`progress`、`error`、`stopped`
 
 ## 5. 关键流程
 

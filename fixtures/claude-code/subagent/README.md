@@ -14,7 +14,7 @@ Native ids: `3edfb073-612d-47e8-bb06-e4dd942889a3`, `agent-af0903e419966eaf4`
 
 ### `project-2/3edfb073-612d-47e8-bb06-e4dd942889a3.jsonl`
 
-- 159 lines, 685094 bytes
+- 159 lines, 685341 bytes
 - CLI versions: 2.1.312; models: claude-opus-5-5
 - Record types: `api-request` ×11, `api-request-blob` ×11, `api-request-shape` ×2, `assistant` ×18, `atis-latch` ×8, `attachment` ×37, `file-history-snapshot` ×2, `last-prompt` ×8, `mode` ×8, `permission-mode` ×8, `queue-operation` ×12, `system/stop_hook_summary` ×4, `system/turn_duration` ×4, `tools-used` ×9, `user` ×17
 - Attachment types: `agent_listing_delta` ×1, `auto_mode` ×1, `command_permissions` ×1, `credential_org` ×1, `date` ×1, `deferred_tools_delta` ×1, `deferred_tools_record` ×1, `environment` ×1, `hook_success` ×19, `mcp_instructions_delta` ×1, `model` ×1, `prompt_snapshot` ×2, `queued_command` ×3, `remote_session_change` ×1, `session_context` ×1, `skill_listing` ×1
@@ -26,7 +26,7 @@ Native ids: `3edfb073-612d-47e8-bb06-e4dd942889a3`, `agent-af0903e419966eaf4`
 
 ### `project-2/3edfb073-612d-47e8-bb06-e4dd942889a3/subagents/agent-af0903e419966eaf4.jsonl`
 
-- 115 lines, 597964 bytes
+- 115 lines, 598211 bytes
 - CLI versions: 2.1.312; models: claude-sonnet-5-5
 - Record types: `api-request` ×10, `api-request-blob` ×15, `api-request-shape` ×1, `assistant` ×23, `attachment` ×47, `user` ×19
 - Attachment types: `credential_org` ×1, `date` ×1, `deferred_tools_record` ×3, `environment` ×1, `hook_success` ×34, `mcp_instructions_delta` ×1, `model` ×1, `prompt_snapshot` ×2, `queued_command` ×1, `read_truncation_notice` ×1, `session_context` ×1

@@ -11,6 +11,7 @@ import type {
   SessionFilter,
   SessionId,
   SessionNode,
+  SessionStatus,
   SessionSummary,
   Turn,
   TurnDetail,
@@ -58,13 +59,26 @@ export interface IngestRepository {
   truncateDerived(fileId: number, fromOffset: number): Promise<void>;
   /**
    * Drops the session's derived data and resets its files so they are re-imported. Session
-   * aggregates are reset to zero (they are rebuilt by the following batches).
+   * aggregates are reset to zero (they are rebuilt by the following batches). Throws
+   * `SourceMissingError` (and changes nothing) while any of the session's files is `missing`.
+   * The raw archive is kept, except for `discardRawOf` (a rewritten file), whose raw_chunks are
+   * deleted in the same transaction.
    */
-  rebuildSession(sessionId: SessionId): Promise<void>;
+  rebuildSession(sessionId: SessionId, opts?: { discardRawOf?: number }): Promise<void>;
   markFileMissing(fileId: number): Promise<void>;
+  /**
+   * Sets the liveness status (`live` / `idle` / `ended`) of sessions whose source files did not
+   * change, e.g. when the agent process exits. Bumps the revision of every session whose status
+   * actually changed and returns those changes.
+   */
+  setSessionStatus(sessionIds: SessionId[], status: SessionStatus): Promise<ChangeSet>;
   /** `.jsonl` → `.jsonl.zst`, or moved into archived_sessions: move the checkpoint over. */
   markFileSuperseded(oldFileId: number, newFileId: number): Promise<void>;
-  /** Archives raw lines; only Claude Code sources call this. */
+  /**
+   * Archives raw lines; only Claude Code sources call this. Bytes below the file's archived end
+   * are dropped (re-imports do not duplicate the archive); a chunk that directly follows a small
+   * last chunk is merged into it, up to 512 KiB.
+   */
   putRawChunk(chunk: RawChunk): Promise<void>;
   prune(policy: RetentionPolicy): Promise<PruneReport>;
 }
@@ -88,6 +102,11 @@ export interface QueryRepository {
   getRaw(ref: RawRef): Promise<string | null>;
   /** Change log entries after `changeSeq`, or `'resync'` when they were already trimmed. */
   changesSince(changeSeq: number): Promise<Change[] | Resync>;
+  /**
+   * Every account value learned so far (`IngestBatch.privateValues`). Only for masking output;
+   * never sent to clients.
+   */
+  privateValues(): Promise<string[]>;
 }
 
 /** Factory signature implementations export and the contract tests consume. */

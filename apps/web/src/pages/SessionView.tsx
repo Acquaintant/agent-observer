@@ -1,0 +1,106 @@
+/** Session view (design.md §7): header, ledger + inspector; curve / compaction tabs land in M2. */
+import type { SessionNode } from '@agent-observer/model';
+import { useEffect, useState } from 'react';
+import { useSessionTree } from '../api/client';
+import { AgentTag, Badge, StatusBadge } from '../components/common';
+import { duration, shortModel, tokens, totalTokens, when } from '../components/format';
+import { Inspector } from '../components/Inspector';
+import { Ledger } from '../components/Ledger';
+import { sessionHref } from '../router';
+import { useUi } from '../state/selection';
+
+type Tab = 'ledger' | 'curve' | 'compactions';
+
+function Header({ node, tree }: { node: SessionNode; tree: SessionNode[] }) {
+  const s = node.session;
+  const u = s.stats.usage;
+  const span = s.startedAt && s.lastEventAt ? s.lastEventAt - s.startedAt : null;
+  return (
+    <div className="border-b border-zinc-200 px-4 py-2 dark:border-zinc-800">
+      <div className="flex items-center gap-2">
+        <AgentTag agent={s.agent} />
+        <StatusBadge status={s.status} />
+        {s.depth > 0 ? (
+          <Badge className="bg-violet-100 dark:bg-violet-900/40">
+            subagent {s.agentType ?? ''}
+          </Badge>
+        ) : null}
+        <h1 className="truncate text-base font-semibold">
+          {s.title ?? s.firstPrompt?.split('\n')[0] ?? s.id}
+        </h1>
+      </div>
+      <div className="mt-1 flex flex-wrap gap-x-4 gap-y-0.5 text-xs text-zinc-500">
+        <span className="font-mono">{s.cwd}</span>
+        {s.gitBranch ? <span>⎇ {s.gitBranch}</span> : null}
+        {s.model ? <span>{shortModel(s.model)}</span> : null}
+        {s.cliVersion ? <span>v{s.cliVersion}</span> : null}
+        <span>{when(s.startedAt)}</span>
+        {span !== null ? <span>{duration(span)}</span> : null}
+        <span>
+          {s.stats.turnCount} turns · {s.stats.stepCount} steps · {s.stats.toolCallCount} tools
+          {s.stats.toolErrorCount > 0 ? ` (${s.stats.toolErrorCount} errors)` : ''}
+        </span>
+        <span title="input / cache read / cache write / output">
+          {tokens(totalTokens(u))} tok ({tokens(u.input)} in · {tokens(u.cacheRead)} cache r ·{' '}
+          {tokens(u.cacheWrite)} cache w · {tokens(u.output)} out)
+        </span>
+        <span>
+          context peak {tokens(s.stats.peakContextTokens)} · last{' '}
+          {tokens(s.stats.lastContextTokens)}
+        </span>
+        {s.stats.compactionCount > 0 ? <span>◆ {s.stats.compactionCount} compactions</span> : null}
+        {s.parent ? (
+          <a className="text-sky-600" href={sessionHref(s.parent.sessionId)}>
+            ↑ parent session
+          </a>
+        ) : null}
+        {tree.length > 1 && s.depth === 0 ? <span>⑂ {tree.length - 1} subagents</span> : null}
+      </div>
+    </div>
+  );
+}
+
+export function SessionView({ sessionId }: { sessionId: string }) {
+  const tree = useSessionTree(sessionId);
+  const reset = useUi((s) => s.reset);
+  const [tab, setTab] = useState<Tab>('ledger');
+  useEffect(() => reset(), [sessionId, reset]);
+  if (tree.error)
+    return <p className="p-4 text-sm text-rose-600">{(tree.error as Error).message}</p>;
+  if (!tree.data) return <p className="p-4 text-sm text-zinc-400">loading…</p>;
+  const node = tree.data.find((n) => n.session.id === sessionId) ?? tree.data[0];
+  if (!node) return <p className="p-4 text-sm text-zinc-500">Session not found.</p>;
+  return (
+    <div className="flex h-full flex-col">
+      <Header node={node} tree={tree.data} />
+      <div className="flex gap-1 border-b border-zinc-200 px-4 text-sm dark:border-zinc-800">
+        {(['ledger', 'curve', 'compactions'] as Tab[]).map((t) => (
+          <button
+            key={t}
+            type="button"
+            className={`px-2 py-1 ${tab === t ? 'border-b-2 border-sky-500 font-medium' : 'text-zinc-500'}`}
+            onClick={() => setTab(t)}
+          >
+            {t === 'ledger' ? 'Ledger' : t === 'curve' ? 'Context curve' : 'Compactions'}
+          </button>
+        ))}
+      </div>
+      {tab === 'ledger' ? (
+        <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
+          <div className="min-h-0 border-r border-zinc-200 dark:border-zinc-800">
+            <Ledger rootId={node.session.id} />
+          </div>
+          <div className="min-h-0">
+            <Inspector />
+          </div>
+        </div>
+      ) : (
+        <p className="p-6 text-sm text-zinc-500">
+          {tab === 'curve'
+            ? 'The context-token curve with compaction markers arrives in M2.'
+            : 'The four-tab compaction detail (trigger, shadowed content, summary, before/after) arrives in M2.'}
+        </p>
+      )}
+    </div>
+  );
+}

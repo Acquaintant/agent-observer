@@ -7,7 +7,12 @@
 // Allow-lists are shared with the redactor on purpose: the audit checks that every kept value
 // sits under one of them, not how the redactor decided.
 import { LexNum } from './jsonl.ts';
-import { CONTENT_ZONE_KEYS, KEEP_NUMBER_KEYS, KEEP_TOKEN_KEYS } from './redact.ts';
+import {
+  CONTENT_ZONE_KEYS,
+  CONTENT_ZONE_TOKEN_KEYS,
+  KEEP_NUMBER_KEYS,
+  KEEP_TOKEN_KEYS,
+} from './redact.ts';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /**
@@ -107,7 +112,7 @@ export function mask(v: string): string {
 /**
  * Walks the original and redacted record in parallel. Every string (and object key) that
  * survived unchanged must be id-shaped, contain no letters/digits, be a fixed harness phrase,
- * or be a short token under an allow-listed key (outside content zones; `type`/`status` inside
+ * or be a short token under an allow-listed key (outside content zones; CONTENT_ZONE_TOKEN_KEYS inside
  * them). Anything else is reported.
  */
 export function auditKept(original: unknown, redacted: unknown): KeptViolation[] {
@@ -140,7 +145,7 @@ export function auditKept(original: unknown, redacted: unknown): KeptViolation[]
         return;
       const tokenKey =
         key !== undefined &&
-        (key === 'type' || key === 'status' || (!zone && KEEP_TOKEN_KEYS.has(key)));
+        (CONTENT_ZONE_TOKEN_KEYS.has(key) || (!zone && KEEP_TOKEN_KEYS.has(key)));
       if (tokenKey && SHORT_TOKEN.test(a)) return;
       if (
         key !== undefined &&

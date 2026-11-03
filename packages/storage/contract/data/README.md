@@ -1,12 +1,21 @@
 # Contract test data
 
-Golden `IngestBatch` JSON files used by `runStorageContract` (`../run-contract.ts`). The specs
-commit these batches into the store under test and then assert the query results.
+Golden `IngestBatch` data used by `runStorageContract` (`../run-contract.ts`). The specs commit
+these batches into the store under test and then assert the query results.
 
-Provenance: the batches are produced in M1 by the ingest package's tests, by running the
-adapters and the assembler over the redacted sample sessions in the repository's `fixtures/`
-directory, and are regenerated whenever the adapters or the assembler change. They are checked
-in here (rather than read from `fixtures/` at test time) because `storage` may depend only on
-`model` (architecture.md §2): the contract suite must not import adapters or ingest.
+One gzipped JSON file per fixture, `<agent>-<fixture>.json.gz`, in the `GoldenData` format of
+`../../src/golden.ts`: the fixture's file registrations (paths relative to the repository root),
+the batches of a single-pass ingest (`single`), the batches of the same fixture ingested in
+several appended chunks (`chunked`, which exercises `truncateFrom`), and a few raw line samples.
+Byte payloads are encoded as `{"$utf8": ...}` / `{"$b64": ...}`. Raw chunks are left out of the
+batches (they are a verbatim copy of the fixture); the raw archive is tested with `rawSamples`
+and `putRawChunk`.
 
-The directory is empty in M0; the specs that need it are `it.todo`.
+Provenance: `packages/ingest/test/golden.test.ts` produces the data by running the Claude Code
+adapter and the assembler over the redacted sample sessions in `fixtures/claude-code/`, and fails
+when the checked-in files are stale. Regenerate after changing the adapters or the assembler:
+
+    UPDATE_GOLDEN=1 pnpm vitest run packages/ingest/test/golden.test.ts
+
+The data is checked in here (rather than produced at test time) because `storage` may depend
+only on `model` (architecture.md §2): the contract suite must not import adapters or ingest.

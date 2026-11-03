@@ -11,7 +11,7 @@
       "file": "sessions/2026/10/20/rollout-2026-10-20T14-10-36-01a157ee-e427-78f2-bcd2-496f9f45080c.jsonl",
       "kind": "codex",
       "lines": 171,
-      "bytes": 807108,
+      "bytes": 807137,
       "cliVersions": [
         "0.163.0-alpha.10.2"
       ],
@@ -76,7 +76,7 @@
       "file": "sessions/2026/10/20/rollout-2026-10-20T11-42-16-01a15767-13f8-7172-b2bb-faba581deb17.jsonl",
       "kind": "codex",
       "lines": 374,
-      "bytes": 1158015,
+      "bytes": 1158048,
       "cliVersions": [
         "0.163.0-alpha.10.2"
       ],

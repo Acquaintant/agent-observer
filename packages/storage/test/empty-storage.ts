@@ -22,6 +22,7 @@ export function createEmptyStorage(): Storage {
       truncateDerived: unsupported,
       rebuildSession: unsupported,
       markFileMissing: unsupported,
+      setSessionStatus: unsupported,
       markFileSuperseded: unsupported,
       putRawChunk: unsupported,
       prune: unsupported,
@@ -39,6 +40,7 @@ export function createEmptyStorage(): Storage {
       diffRequestHeaders: async (a) => Promise.reject(new NotFoundError('request header', a)),
       getRaw: () => guard(null),
       changesSince: (seq) => guard(seq < 0 ? RESYNC : []),
+      privateValues: () => guard([]),
     },
     blobs: {
       put: unsupported,

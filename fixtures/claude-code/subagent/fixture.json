@@ -11,7 +11,7 @@
       "file": "project-2/3edfb073-612d-47e8-bb06-e4dd942889a3.jsonl",
       "kind": "claude-main",
       "lines": 159,
-      "bytes": 685094,
+      "bytes": 685341,
       "versions": [
         "2.1.312"
       ],
@@ -84,7 +84,7 @@
       "file": "project-2/3edfb073-612d-47e8-bb06-e4dd942889a3/subagents/agent-af0903e419966eaf4.jsonl",
       "kind": "claude-subagent",
       "lines": 115,
-      "bytes": 597964,
+      "bytes": 598211,
       "versions": [
         "2.1.312"
       ],

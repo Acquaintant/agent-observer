@@ -36,6 +36,8 @@ export interface FileCheckpoint {
   ino: number | null;
   size: number;
   mtimeMs: EpochMs | null;
+  /** Inode change time at the last full read (null when not recorded). */
+  ctimeMs: EpochMs | null;
   /** sha256 of the first 4 KiB (decompressed), hex. */
   headHash: string | null;
   /** Position right after the last complete line that was read. */
@@ -82,6 +84,7 @@ export type FileCheckpointUpdate = Pick<FileCheckpoint, 'fileId'> &
       | 'ino'
       | 'size'
       | 'mtimeMs'
+      | 'ctimeMs'
       | 'headHash'
       | 'committedOffset'
       | 'committedLine'
@@ -146,6 +149,12 @@ export interface PendingBlob {
  */
 export interface IngestBatch {
   file: FileCheckpointUpdate;
+  /**
+   * When set, `truncateDerived(file.fileId, truncateFrom)` runs first, in the same transaction,
+   * so re-parsing from `resume_offset` replaces the tail atomically (readers never see the
+   * truncated state).
+   */
+  truncateFrom?: number;
   blobs: PendingBlob[];
   rawChunks: RawChunk[];
   sessions: SessionUpsert[];
@@ -159,6 +168,12 @@ export interface IngestBatch {
   hookRuns: HookRun[];
   compactions: Compaction[];
   contextItems: ContextItem[];
+  /**
+   * Account values (e-mails, account / organization ids) learned from private fields in this
+   * batch's records (design.md §6). The store keeps their union, never returns them through the
+   * API, and the server masks them in every response.
+   */
+  privateValues?: string[];
 }
 
 export function emptyBatch(file: FileCheckpointUpdate): IngestBatch {

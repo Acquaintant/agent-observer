@@ -1,0 +1,78 @@
+/** One-shot commands: `ingest --once` and `rebuild` (architecture.md §3.9). */
+import { Coordinator, type FileTaskOutcome } from '@agent-observer/ingest';
+import { toSessionId } from '@agent-observer/model';
+import { SourceMissingError } from '@agent-observer/storage';
+import type { ResolvedConfig } from './config';
+import { openStorage } from './storage';
+import { acquireWriterLock } from './writer-lock';
+
+export interface OnceReport {
+  files: number;
+  outcomes: Partial<Record<FileTaskOutcome, number>>;
+  errors: string[];
+  sessions: number;
+  ms: number;
+}
+
+async function withCoordinator<T>(
+  config: ResolvedConfig,
+  fn: (c: Coordinator, errors: string[]) => Promise<T>,
+): Promise<T> {
+  const lock = acquireWriterLock(config.dbPath);
+  let storage: Awaited<ReturnType<typeof openStorage>>;
+  try {
+    storage = await openStorage(config);
+  } catch (e) {
+    lock.release();
+    throw e;
+  }
+  try {
+    await storage.migrate();
+    const errors: string[] = [];
+    const c = new Coordinator({
+      repo: storage.ingest,
+      roots: { claudeCode: config.claudeRoots, codex: config.codexRoots },
+      claudeSessionsDirs: config.claudeSessionsDirs,
+      onError: (m) => errors.push(m),
+    });
+    return await fn(c, errors);
+  } finally {
+    await storage.close();
+    lock.release();
+  }
+}
+
+export function runIngestOnce(config: ResolvedConfig): Promise<OnceReport> {
+  const t0 = Date.now();
+  return withCoordinator(config, async (c, errors) => {
+    const r = await c.scanOnce();
+    const outcomes: OnceReport['outcomes'] = {};
+    for (const x of r.results) outcomes[x.outcome] = (outcomes[x.outcome] ?? 0) + 1;
+    const sessions = new Set(r.results.map((x) => x.sessionId).filter(Boolean)).size;
+    return { files: r.files, outcomes, errors, sessions, ms: Date.now() - t0 };
+  });
+}
+
+/** Rebuilds one session (or every known session) from its source files. */
+export function runRebuild(config: ResolvedConfig, session?: string): Promise<OnceReport> {
+  const t0 = Date.now();
+  return withCoordinator(config, async (c, errors) => {
+    const scan = await c.scanOnce();
+    const ids = session
+      ? [toSessionId(session)]
+      : [...new Set(scan.results.map((x) => x.sessionId).filter((x) => x !== undefined))];
+    const outcomes: OnceReport['outcomes'] = {};
+    for (const id of ids) {
+      try {
+        await c.rebuild(id);
+        outcomes.rebuilt = (outcomes.rebuilt ?? 0) + 1;
+      } catch (e) {
+        // Sessions with missing source files are not rebuilt in M1 (design.md §5.4.6).
+        if (!(e instanceof SourceMissingError)) throw e;
+        outcomes.skipped = (outcomes.skipped ?? 0) + 1;
+        errors.push(e.message);
+      }
+    }
+    return { files: scan.files, outcomes, errors, sessions: ids.length, ms: Date.now() - t0 };
+  });
+}

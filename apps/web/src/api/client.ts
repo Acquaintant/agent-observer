@@ -1,0 +1,137 @@
+/** fetch wrappers + TanStack Query hooks for the server API (design.md §6). */
+import type {
+  ApiError,
+  RequestHeader,
+  SessionListResponse,
+  SessionNode,
+  Turn,
+  TurnDetail,
+} from '@agent-observer/model';
+import { useInfiniteQuery, useQueries, useQuery } from '@tanstack/react-query';
+
+export class HttpError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function getJson<T>(path: string): Promise<T> {
+  const r = await fetch(path, { headers: { accept: 'application/json' } });
+  if (!r.ok) {
+    let msg = `${r.status} ${r.statusText}`;
+    try {
+      msg = ((await r.json()) as ApiError).error.message;
+    } catch {
+      // keep the status text
+    }
+    throw new HttpError(r.status, msg);
+  }
+  return (await r.json()) as T;
+}
+
+const enc = encodeURIComponent;
+/** Refresh interval while live updates over SSE are not implemented (M4). */
+export const POLL_MS = 5_000;
+
+export interface SessionQuery {
+  agent?: string;
+  status?: string;
+  q?: string;
+}
+
+export function useSessions(filter: SessionQuery) {
+  return useInfiniteQuery({
+    queryKey: ['sessions', filter],
+    initialPageParam: '',
+    queryFn: ({ pageParam }) => {
+      const p = new URLSearchParams({ limit: '100' });
+      if (filter.agent) p.set('agent', filter.agent);
+      if (filter.status) p.set('status', filter.status);
+      if (filter.q) p.set('q', filter.q);
+      if (pageParam) p.set('cursor', pageParam);
+      return getJson<SessionListResponse>(`/api/sessions?${p}`);
+    },
+    getNextPageParam: (last) => last.nextCursor ?? undefined,
+    refetchInterval: POLL_MS,
+  });
+}
+
+export function useSessionTree(id: string) {
+  return useQuery({
+    queryKey: ['tree', id],
+    queryFn: () => getJson<SessionNode[]>(`/api/sessions/${enc(id)}/tree`),
+    refetchInterval: POLL_MS,
+  });
+}
+
+export function turnsQuery(id: string) {
+  return {
+    queryKey: ['turns', id],
+    queryFn: () => getJson<Turn[]>(`/api/sessions/${enc(id)}/turns`),
+    refetchInterval: POLL_MS,
+  };
+}
+
+export function useTurnsOf(ids: string[]) {
+  return useQueries({ queries: ids.map((id) => turnsQuery(id)) });
+}
+
+export function turnDetailQuery(turnId: string, live: boolean) {
+  return {
+    queryKey: ['turn', turnId],
+    queryFn: () => getJson<TurnDetail>(`/api/turns/${enc(turnId)}`),
+    // Closed turns never change; open ones are polled.
+    staleTime: live ? 2_000 : Number.POSITIVE_INFINITY,
+    refetchInterval: live ? POLL_MS : (false as const),
+  };
+}
+
+export function useTurnDetails(items: { id: string; live: boolean }[]) {
+  return useQueries({ queries: items.map((t) => turnDetailQuery(t.id, t.live)) });
+}
+
+export function useHeader(hash: string | undefined) {
+  return useQuery({
+    queryKey: ['header', hash],
+    enabled: hash !== undefined,
+    queryFn: () => getJson<RequestHeader>(`/api/headers/${hash}`),
+    staleTime: Number.POSITIVE_INFINITY,
+  });
+}
+
+export function useBlobText(hash: string | undefined, enabled: boolean) {
+  return useQuery({
+    queryKey: ['blob', hash],
+    enabled: enabled && hash !== undefined,
+    staleTime: Number.POSITIVE_INFINITY,
+    queryFn: async () => {
+      const r = await fetch(`/api/blobs/${hash}`);
+      if (!r.ok) throw new HttpError(r.status, `blob ${r.status}`);
+      const type = r.headers.get('content-type') ?? '';
+      if (!type.startsWith('text/'))
+        return { binary: true as const, size: (await r.arrayBuffer()).byteLength };
+      return { binary: false as const, text: await r.text() };
+    },
+  });
+}
+
+export interface RawRefLike {
+  fileId: number;
+  offset: number;
+  len: number;
+  line: number;
+}
+
+export function useRaw(ref: RawRefLike | undefined, enabled: boolean) {
+  return useQuery({
+    queryKey: ['raw', ref?.fileId, ref?.offset, ref?.len],
+    enabled: enabled && ref !== undefined,
+    staleTime: Number.POSITIVE_INFINITY,
+    queryFn: () =>
+      getJson<{ json: unknown; unparsable?: boolean }>(
+        `/api/raw?file=${ref?.fileId}&offset=${ref?.offset}&len=${ref?.len}&line=${ref?.line}`,
+      ),
+  });
+}

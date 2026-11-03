@@ -29,9 +29,12 @@ unless the string is structural:
   `mcp__` prefix;
 - inside content (tool inputs/outputs, embedded JSON, file contents) numbers are scrambled
   (same digit count) and field names are scrambled unless they are built-in tool parameters;
-- canonical placeholders that do not keep the original length: e-mails → `userN@example.com`,
+- canonical placeholders that do not keep the original length: e-mails → `userN@example.com`
+  (one placeholder per address, case-insensitive, whether it appears bare, inside text or inside
+  a sentence stored in an e-mail field such as Claude's `session_context.userEmail`),
   hosts → `host-N.example`, git remotes → `owner-N/repo-N`, home directories → `userN`,
-  Claude project directories → `project-N`.
+  Claude project directories → `project-N`, personal names (every git `user.name`) →
+  `User N`, URL schemes other than http(s)/file/ws/ssh/git/… → `scheme-N`.
 
 Placeholders are deterministic for a given salt (HMAC), so equal strings stay equal and linkage
 between records survives. The salt comes only from the `FIXTURE_SALT` environment variable. Keep it
