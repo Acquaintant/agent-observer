@@ -1,6 +1,6 @@
 /** `user` records: prompts (turn/start), tool results, compaction summaries, context input. */
 import { claudeSubagentSessionId, type ToolStatus, type TurnTrigger } from '@agent-observer/model';
-import { contentText, exitCodeOf, toolResultText, userBlocks } from './content';
+import { contentText, exitCodeOf, toolResultImages, toolResultText, userBlocks } from './content';
 import { arr, isObj, num, type Obj, obj, str } from './json';
 import { claudeToolKind, DENIED_RE, defined, INTERRUPT_RE, LOCAL_COMMAND_RE } from './rules';
 import { contentFlags, type ParserState, type RecordCtx } from './state';
@@ -100,6 +100,7 @@ function toolResult(ctx: RecordCtx, c: Obj, count: number): void {
       time: at,
       raw,
       nativeCallId: id,
+      nativeId: str(j.uuid),
       status,
       output: text,
       detail,
@@ -108,6 +109,8 @@ function toolResult(ctx: RecordCtx, c: Obj, count: number): void {
       endedAt: at,
     }),
   );
+  const images = toolResultImages(c.content, id, contentFlags(j), str(j.uuid));
+  if (images.length > 0) out.push({ type: 'step/output', time: at, raw, blocks: images });
   const agentId = str(d?.agentId);
   const name = st.toolNames.get(id);
   if (!agentId || !st.nativeUuid) return;

@@ -7,6 +7,8 @@ import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import {
+  type CompactionDetail,
+  compactionId,
   type SessionId,
   type SessionSummary,
   type TurnDetail,
@@ -17,7 +19,11 @@ import type { ChangeSet } from '../src/changes';
 import { decodeGolden, type GoldenData, remapFileIds } from '../src/golden';
 import type { Storage } from '../src/storage';
 
-export const GOLDEN_FIXTURES = ['claude-code-subagent', 'claude-code-compaction'] as const;
+export const GOLDEN_FIXTURES = [
+  'claude-code-subagent',
+  'claude-code-compaction',
+  'claude-code-compaction-full',
+] as const;
 export type GoldenName = (typeof GOLDEN_FIXTURES)[number];
 
 const cache = new Map<string, GoldenData>();
@@ -98,6 +104,10 @@ export interface Dump {
   turns: Record<string, unknown>;
   details: TurnDetail[];
   curves: Record<string, unknown>;
+  /** Every compaction detail (covers every context item of each closed epoch). */
+  compactions: CompactionDetail[];
+  /** Item seqs and token totals of the context at each step (covers the open epoch). */
+  contexts: Record<string, unknown>;
 }
 
 /** Everything the query side returns for the given sessions, minus `omit` keys. */
@@ -113,11 +123,31 @@ export async function dump(
   const turns: Record<string, unknown> = {};
   const curves: Record<string, unknown> = {};
   const details: TurnDetail[] = [];
+  const compactions: CompactionDetail[] = [];
+  const contexts: Record<string, unknown> = {};
   for (const id of [...ids].sort()) {
     const ts = await q.getTurns(id);
     turns[id] = ts;
-    curves[id] = await q.getContextCurve(id);
+    const curve = await q.getContextCurve(id);
+    curves[id] = curve;
     for (const t of ts) details.push(await q.getTurnDetail(turnId(id, t.seq)));
+    for (const c of curve.compactions)
+      compactions.push(await q.getCompaction(compactionId(id, c.seq)));
+    const last = curve.points.at(-1);
+    const perStep: unknown[] = [];
+    for (const p of curve.points) {
+      const snap = await q.getContextAt(id, p.stepSeq);
+      // Full items at the last step, compact digests elsewhere (keeps the dump small).
+      perStep.push(
+        p === last
+          ? snap
+          : [snap.epoch, snap.tokensEst, snap.reportedTokens, snap.items.map((i) => i.seq)],
+      );
+    }
+    contexts[id] = perStep;
   }
-  return strip({ sessions, turns, details, curves } satisfies Dump, new Set(omit));
+  return strip(
+    { sessions, turns, details, curves, compactions, contexts } satisfies Dump,
+    new Set(omit),
+  );
 }

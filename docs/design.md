@@ -148,6 +148,7 @@ Compaction {
 ContextItem {                           // 上下文窗口模型：每条内容在哪一步进入、哪一步被移出
   seq; epoch; blockSeq | toolCallId; kind; tokensEst;
   addedStepSeq; droppedStepSeq?; droppedByCompactionSeq?;
+  raw?;                                 // 产生这一条的原始记录（kept 条目是压缩记录），截断重解析时据此删除
 }
 
 RequestHeader { hash; system: blobRef; tools: blobRef; toolNames; params; model }   // 按 hash 去重
@@ -156,6 +157,18 @@ Usage { input; output; cacheRead; cacheWrite; reasoning }   // input 是未命�
 
 RawRef { fileId; line; offset; len }    // 每个实体都带，界面可以一键跳到原始 JSON
 ```
+
+**上下文模型的规则**（组装器 `packages/ingest/src/context-model.ts`）：
+- 发给模型的每个内容块进入当前 epoch，`addedStepSeq` 是它出现时的下一个步序号（第 N 步自己的输出要到第 N+1 次请求才在上下文里）。只有同时是 `role=system` 且 `kind=meta` 的块（系统提示、无法识别的记录）不进上下文；`isMeta` 的 user 消息和渲染进上下文的附件（包括 hook 的 `rendered` 输出）都进上下文。摘要块单独处理。
+- 一次压缩把旧 epoch 里所有还在的条目标记 `droppedStepSeq` = 下一个步序号、`droppedByCompactionSeq` = 这次压缩；`shadowed` 是这些条目的 seq 范围。
+- 原样保留的消息（Claude 的 `preservedMessages.uuids`，没有时沿 `parentUuid` 从 `preservedSegment.tailUuid` 走到 `headUuid`）按记录 uuid 找到内容块：找到的记为 `keptRefs` 里的 `{kind:'block'}`，并在新 epoch 里加一条 `kept` 条目（同一个块）；找不到的（hook、提示这类不带模型内容的记录）记为 `{kind:'native'}`。
+- 新 epoch 的顺序：摘要、`kept` 条目、之后的内容。
+- token 估计：
+  - 文本、工具调用和结果按 UTF-8 字节数 / 4 估计（请求快照的系统提示词和工具定义也按字节数）。这对代码和 JSON 偏低约 1.4 倍，所以估计和上报的差额在界面上显示为"未归属"（`unattributed` = 上报 − 估计），而不是悄悄折算。
+  - 图片按尺寸估计：从 base64 里的 PNG / GIF / WebP / JPEG 文件头读出宽高，按读它的模型（会话最近一次请求的模型）的视觉规则缩放后取 w × h / 750。上限来自 Anthropic 的模型迁移文档：Opus 4.7+、Sonnet 5+、Fable / Mythos 是高分辨率，长边 ≤ 2576 px、≤ 3.75 MP、每张 ≤ 4784 token；更早的模型和认不出的模型 ID 长边 ≤ 1568 px、≤ ~1.15 MP（约 1600 token 封顶），这对高分辨率模型偏低，差额显示为"未归属"。读不出尺寸时用 1600。208k 会话第 54 步的估计 / 上报比因此从 0.68 升到 0.78——这是开发者本机真实数据的实测结果；compaction-full fixture 里的 base64 被截断、读不出尺寸，走 1600 的回退，仍是 0.68。图片出现在第一次请求之前（还不知道模型）时，先按旧规则估计，下一步开始时按该步的模型重新估计。
+  - 工具结果里的图片拆成单独的图片块（`role=tool`，同一个 `toolCallId`），按图片估计，不按 "[image]" 占位文本。
+  - thinking 在 transcript 里只有签名，没有正文：该步的 usage 到达（或更新）时，把它的 thinking 条目估计为 max(0, output − 可见输出的估计)，平均分给该步的 thinking 块，并重新写这些条目和内容块的 `tokensEst`（两者一致；重复解析结果相同）。
+  - API 在服务端做的上下文编辑（`context_management`，例如清掉旧的工具结果）不在 transcript 里，没有建模；它们只体现在"未归属"里。
 
 实体的对外 ID（`/api/turns/:id`、`/api/compactions/:id` 等使用）是 `<sessionId>#<类型字母><seq>`，类型字母为 `t`（轮）、`s`（步）、`b`（内容块）、`c`（工具调用）、`k`（压缩）、`x`（上下文条目），例如 `claude:<uuid>#t3`；RequestHeader 用 sha256 hex。
 
@@ -174,14 +187,15 @@ RawRef { fileId; line; offset; len }    // 每个实体都带，界面可以一�
 | 带 `promptSource` 的 `user` | `turn/start` |
 | `system/turn_duration` | `turn/end`（带 durationMs） |
 | `assistant`，按 `message.id` 分组，内容块按到达顺序（同一消息的行按 `apiBlockIndex` 依次写出；块的 seq 一经提交就不再改，所以不按 `apiBlockIndex` 重排） | 一个 Step 的 `step/output`、`step/usage` |
-| `assistant.requestRef` → `api-request` + `api-request-shape` | `request/header`，以及消息链 base/keep/tail |
+| `assistant.requestRef` → `api-request` + `api-request-shape` | `request/header`（系统提示词、工具定义、参数）。消息链 base/keep/tail 和 `api-request-blob` 不使用：上下文按记录本身重建（§3.1） |
 | `tool_use` 块 / `user.tool_result` + `toolUseResult` | `tool/call` / `tool/result` |
 | `attachment.hook_success` | `hook/run` |
 | `<session>/subagents/agent-*.jsonl` + `.meta.json.toolUseId` | 子会话 + `subagent/link` |
 | `system/compact_boundary` | `compaction/start`，带 trigger、preTokens、postTokens、durationMs、保留的消息 |
 | 随后的 `user.isCompactSummary` | `compaction/summary`（摘要原文） |
 | 压缩之后重新注入的 attachments | 压缩后上下文的一部分 |
-| `logicalParentUuid` 之前的事件 | `shadowed` 范围 |
+| `compact_boundary.compactMetadata.preservedMessages.uuids` / `preservedSegment` | `keptRefs`（按记录 uuid 关联到内容块和工具结果） |
+| 压缩时旧 epoch 里所有还在上下文中的条目 | `shadowed` 范围（不使用 `logicalParentUuid`） |
 
 缺失项：`prompt`、`rawOutput`、`callUsage`。
 
@@ -230,10 +244,13 @@ interface IngestRepository {
   // 删除某个文件 resumeOffset 之后的派生数据（重新解析最后一个未结束的轮之前调用）
   // 同一事务内按剩余的行重算受影响会话的统计（stats），避免重新提交时重复累加
   truncateDerived(fileId, fromOffset): Promise<void>;
-  // 同样重置并重算会话统计。会话有任何源文件处于 missing 时抛 SourceMissingError、什么都不改
-  // （见 §5.4.6）。raw_chunks 保留；opts.discardRawOf 指定的文件（被改写的文件）的 raw_chunks
-  // 在同一事务里删掉
-  rebuildSession(sessionId, opts?: { discardRawOf?: fileId }): Promise<void>;
+  // 同样重置并重算会话统计。会话有任何源文件处于 missing 时抛 SourceMissingError、什么都不改，
+  // 除非 opts.fromArchive：调用方随后从 readRawArchive 重新导入这些文件（它们保持 missing，见 §5.4.6）。
+  // raw_chunks 保留；opts.discardRawOf 指定的文件（被改写的文件）的 raw_chunks 在同一事务里删掉
+  rebuildSession(sessionId, opts?: { discardRawOf?: fileId; fromArchive?: boolean }): Promise<void>;
+  // 文件从 0 到 raw_chunks 末尾的存档原文（按存档本身的范围，不看 committed_offset——重建会把它清零）；
+  // 存档为空、有缺口或短于 committed_offset 时返回 null
+  readRawArchive(fileId): Promise<Uint8Array | null>;
   markFileMissing(fileId): Promise<void>;
   // 文件没变、但进程状态变了（例如 CLI 退出）时更新会话的 live / idle / ended；
   // 只给状态真正变化的会话加 revision，返回这些变化
@@ -253,11 +270,20 @@ interface QueryRepository {
   getSessionTree(rootSessionId): Promise<SessionNode[]>;    // 主会话 + 所有子 agent
   getTurns(sessionId): Promise<Turn[]>;
   getTurnDetail(turnId): Promise<TurnDetail>;               // 步、内容块（预览）、工具调用、hook
-  getContextCurve(sessionId): Promise<CurvePoint[]>;        // 每一步的上下文 token + 压缩标记
+  // { points: 每一步的上下文 token（compactionSeqs = 紧挨在这一步之前的所有压缩）, compactions: 所有压缩,
+  //   contextItemCount: 会话的上下文条目数 }；未知的会话抛 NotFoundError
+  getContextCurve(sessionId): Promise<ContextCurve>;
+  // 触发信息、摘要块、被遮蔽的条目、保留的条目，以及压缩前后的上下文（before = 这次压缩移出的全部条目；
+  // after = 压缩后第一次请求看到的条目，还没有请求时是到目前为止的新 epoch。紧接着又一次压缩、
+  // 中间没有请求时 after 为空，reportedTokens 为 null——那次请求属于后一个 epoch；界面显示"没有请求看到这个 epoch"）
   getCompaction(compactionId): Promise<CompactionDetail>;
+  // 第 N 步发出时的上下文（该步 epoch 里 added ≤ N 且还没移出的条目），返回 ContextSnapshot：
+  // sessionId、stepSeq、epoch、requestHeaderHash?、items（按 seq）、blocks（条目的内容块预览）、
+  // headerTokensEst（系统提示词 + 工具的估计）、tokensEst（header + 条目估计之和）、
+  // reportedTokens（API 上报的该步上下文 token；合成的出错步没有，为 null）。未知的步抛 NotFoundError
   getContextAt(sessionId, stepSeq): Promise<ContextSnapshot>;
   getRequestHeader(id): Promise<RequestHeader>;
-  diffRequestHeaders(a, b): Promise<HeaderDiff>;
+  diffRequestHeaders(a, b): Promise<HeaderDiff>;           // 工具增删、定义变化（toolsChanged）、系统提示词、参数
   getRaw(ref: RawRef): Promise<string | null>;               // 源文件或 raw_chunks；都没有时返回 null
   changesSince(changeSeq): Promise<Change[] | 'resync'>;
   // 导入时从账号字段学到的值（IngestBatch.privateValues 的并集，存在 app_state）；
@@ -285,7 +311,7 @@ interface Redactor {                                         // 写入远端前�
 - 时间统一存毫秒级 epoch 整数。
 - `packages/storage` 提供一套契约测试：提交一组黄金 IngestBatch 数据（由 ingest 的测试从 fixture 生成，存放在 `contract/data/`）后，断言各个查询的结果。SQLite 实现必须通过；以后的 PostgreSQL 实现跑同一套测试。
   - 黄金数据的格式由 `packages/storage/src/golden.ts` 定义（`GoldenData`：文件登记、一次性导入的批次 `single`、分多次追加导入的批次 `chunked`、若干原始行样本 `rawSamples`），每个 fixture 一个 `<agent>-<fixture>.json.gz`；字节内容编码成 `{"$utf8"}` / `{"$b64"}`。批次里不带 `rawChunks`（那只是 fixture 的原样拷贝），原始行存档用 `rawSamples` + `putRawChunk` 测。`UPDATE_GOLDEN=1` 重新生成，`packages/ingest/test/golden.test.ts` 检查它和当前的适配器、组装器一致。
-- M1 中 `searchSessions` 用 LIKE 扫描（FTS5 索引 `search_docs` 已建表，M4 开始写入），`getCompaction` 只返回压缩记录和摘要块，`getContextAt` 和 `prune` 抛出"尚未实现"错误（分别在 M2、M4 实现）。
+- `searchSessions` 目前用 LIKE 扫描（FTS5 索引 `search_docs` 已建表，M4 开始写入）；`prune` 抛出"尚未实现"错误（M4 实现）。
 
 ### 5.2 SQLite 实现（v1）
 
@@ -313,7 +339,7 @@ interface Redactor {                                         // 写入远端前�
 | 派生 | `session_files`、`session_links` | 会话由哪些文件组成；会话之间的关系（子 agent、spawn、resume、fork） |
 | 派生 | `turns`、`steps`、`content_blocks`、`tool_calls`、`hook_runs` | 具体的会话链路 |
 | 派生 | `request_headers` | 去重后的系统提示词和工具定义快照 |
-| 派生 | `compactions`、`context_items` | 压缩事件；上下文窗口模型 |
+| 派生 | `compactions`、`context_items` | 压缩事件；上下文窗口模型（条目带产生它的原始记录位置，截断时删掉尾部产生的条目、把被删压缩移出的条目恢复为在上下文中） |
 | 派生 | `search_docs` | FTS5 全文索引（trigram，支持中文和代码片段） |
 | 派生 | `change_log` | 变化流水，用于 SSE 断线重连后补发，只保留最近约 1 万条 |
 
@@ -334,7 +360,16 @@ interface Redactor {                                         // 写入远端前�
    - Codex 把 `.jsonl` 改写成 `.jsonl.zst`，或挪到 `archived_sessions/`：用会话 ID 匹配到已有记录，内容前缀一致就把旧文件标为 `superseded`，检查点转移到新文件。两份同时存在时优先用 `.zst`。
    - Claude 的文件被清理：标记为 `missing`，数据保留。标记为 `missing` 的文件重新出现时，先把它改回 `active`，再按上面的规则判断（变短了就重建）；只有会话的**其他** missing 文件才会阻止重建。
    - 被改写的文件，它的 `raw_chunks` 在重建的同一事务里删掉，之后从头重新存档。
-6. **规则升级**：启动时，`adapter_version` 低于当前版本的会话逐个重建，每个会话一个事务；存档层（包括 `raw_chunks`）不动。派生层的表结构有不兼容的变化时，丢弃整个派生层后从源文件和 `raw_chunks` 重新导入，存档层保持不动。M1 中只能从源文件重建：会话有任何源文件处于 `missing` 时不重建（CLI `rebuild` 和规则升级都跳过，并给出明确提示），以免删掉无法再导入的数据；从 `raw_chunks` 重建以后再做。
+6. **规则升级**：启动时，`adapter_version` 低于当前版本的会话逐个重建，源文件重建每个会话一个事务；存档重建按下文的崩溃恢复设计；存档层（包括 `raw_chunks`）不动。派生层的表结构有不兼容的变化时，丢弃整个派生层后从源文件和 `raw_chunks` 重新导入，存档层保持不动。
+   - 源文件还在：从源文件重建。
+   - 源文件已删除（Claude 会在 30 天后清理 transcript）：`raw_chunks` 从 0 连续覆盖到 `committed_offset` 时，从存档原文重新解析（`readRawArchive` + `rebuildSession(…, { fromArchive: true })`）；启动时（进程的第一次扫描）对 `missing` 且版本落后的文件自动这样做，rebuild 时也一样；失败的（会话, 适配器版本）在进程内记住，不再重试。文件保持 `missing`；会话从重放的第一批起就是 `source_missing`，会话摘要的 `adapterVersion` 取它所有文件（不含 superseded 文件）的最小值，所以重放没走完（崩溃或抛错）时会话读作版本落后。删除行（`rebuildSession`）和重放不在同一个事务里，所以按崩溃恢复设计：`rebuildSession` 把文件的 `adapter_version` 清零，重放的每一批也写 0，只有最后一批写当前版本——中途崩溃后文件仍是"`missing` 且版本落后"，下次启动从存档完整重放一遍（`readRawArchive` 按存档本身的范围读，不受已清零的 `committed_offset` 影响）。存档替代不了时抛 `SourceMissingError`，`reason` 说明原因（`archive_gap`：某个缺失文件的存档为空、有缺口或短于已提交位置，消息里写明并列出文件；`no_archive`：没有可重放的存档）。`ingest --once` 的 `rebuilt` 计数包括这些存档重建，失败的进 `errors`；`doctor` 列出版本落后、下次启动会从存档重建的文件数，以及无法重建的会话和原因。结果和源文件还在时的重建相同（子 agent 的 `.meta.json` 也不在时除外）。
+   - 存档有缺口：仍然不重建（CLI `rebuild` 和规则升级都跳过，并给出明确提示），以免删掉无法再导入的数据。
+   - 界面横幅（会话页，任一条件成立时显示）：
+     - 会话的 `adapterVersion`（所有文件的最小值，不含 superseded 文件）低于当前版本（`/api/status` 的 `adapterVersions`）：有文件由旧版解析器导入，或存档重放没走完；
+     - 会话有步骤但没有上下文条目（`ContextCurve.contextItemCount` 为 0）；
+     - 会话是 `source_missing` 且没有步骤（存档重放在删除行之后中断，或无法进行）。
+     
+     文案按情况：源文件还在时"由旧版解析器导入（源文件还在时会自动重新导入）"；源文件已删除且是第一或第三种情况时"从原始归档重新导入未完成或无法进行（启动时重试；doctor 列出无法重建的会话）"；其余"由旧版解析器导入且源文件已删除"。
 7. **首次导入**：本机现有约 1.42 GB 数据，预计需要几分钟，进度通过 SSE 推到界面上。
 
 ### 5.5 实时推送
@@ -369,18 +404,20 @@ interface Redactor {                                         // 写入远端前�
 | `GET /api/blobs/:ref` | 按需加载的大块内容 |
 | `GET /api/raw?file=&offset=&len=` | 原始 JSON 记录 |
 | `GET /api/stream` | SSE：会话列表变化、会话内新增内容、导入进度 |
-| `GET /api/status` | 服务和导入状态（worker / 线程内、扫描进度、最近一次错误） |
+| `GET /api/status` | 服务和导入状态（worker / 线程内、扫描进度、最近一次错误）、当前各适配器版本（`adapterVersions`） |
 
 只监听 `127.0.0.1`，不向外发出任何请求；`Host` 头不是 `127.0.0.1:<port>` 或 `localhost:<port>` 的请求返回 403（防 DNS rebinding）。显示时隐藏 `creator_user_id`、`userEmail` 这类账号字段（键列表 `PRIVATE_KEYS` 在 `packages/model`）：
 - 返回的 JSON 删掉这些键。
 - 从这些字段的值里提取**原子值**：其中的邮箱地址和 UUID；整个值是单个 token（不含空白）时取整个值。Claude Code 的 `session_context.userEmail` 是一整段话，只取其中的地址。
 - 导入时把学到的值随批次提交（`IngestBatch.privateValues`），存储按并集保存在 `app_state`（键 `private_values`），跨所有文件和会话（包括子 agent）有效，不经任何 API 返回。
-- server 每个请求读取这组值，在所有输出里替换：所有 JSON 响应（会话、树、轮、轮详情、工具输入输出、请求快照、搜索结果）的每个字符串、`/api/raw`、`/api/blobs`（UTF-8 文本按文本替换；其他编码和二进制按 latin1 逐字节视图替换其中的 ASCII 形式；和所有 `/api/*` 响应一样是 `no-store`）。邮箱和 UUID 不区分大小写；邮箱替换成 `[redacted:email]`，邮箱的本地部分（@ 之前，≥ 6 个字符、不是 admin/info/user/test/support/contact 这类常见词）单独出现（按词边界）时也替换成 `[redacted:email]`；其他值替换成 `[redacted:account]`。
+- server 每个请求读取这组值，在所有输出里替换：所有 JSON 响应（会话、树、轮、轮详情、工具输入输出、请求快照、搜索结果）的每个字符串、`/api/raw`、`/api/blobs`（UTF-8 文本按文本替换；其他编码和二进制按 latin1 逐字节视图替换其中的 ASCII 形式；和所有 `/api/*` 响应一样是 `no-store`）。邮箱和 UUID 不区分大小写；邮箱替换成 `[redacted:email]`，邮箱的本地部分（@ 之前，≥ 6 个字符、不是 admin/info/user/test/support/contact 这类常见词）单独出现（边界见下一条）时也替换成 `[redacted:email]`；其他值替换成 `[redacted:account]`。
+- 按值的形状而不是键名判断标识符（键名 `id`、`ref`、`cursor` 也会出现在工具输入和原始 JSON 里）：整个字符串符合标识符语法（`isIdValue`：我们的会话 / 实体 ID `claude|codex:<uuid>[/agent-x][#t3]`、列表 cursor `<ms>|<会话 ID>`、40–64 位 hex hash、UUID、按真实字母表的原生 ID：`toolu_` / `msg_` / `req_` 加 20–40 个字母数字，`agent-` 加 `a?` + 16–17 位 hex；子 agent 段同样）时不替换本地部分，但账号值整体出现时照样替换；其他字符串不论键名都照常替换。本地部分的边界：只有紧挨着的 ASCII 字母算连成一个词（`x<本地部分>`、`<本地部分>x` 不替换，以免误伤）；数字、标点、`+`、`%`、字符串首尾都是边界，前面是百分号转义（`%2F`、`%40`、`%2B`，转义里的 hex 字母不算）也是——所以 `feature-<本地部分>`、`toolu_<本地部分>`、`a+<本地部分>`、`%2FUsers%2F<本地部分>%2Fx`、`1<本地部分>`、`<本地部分>2026` 都会替换，真实 ID 靠上面的语法保留。所以本地部分恰好是 `claude`、`agent`、`codex` 这类词（这几个也在常见词表里）或出现在 ID 里时，会话 ID 和链接仍然可用。
+- 本地部分和主目录名相同时，路径里的这一段也会被替换：`cwd` 和文件路径显示为脱敏后的值；`?cwd=` 过滤在 server 端按未脱敏的原值匹配。
 - 读取这组值失败、且本进程还没成功读到过时，`/api/*` 返回 500（"privacy filter unavailable"），不输出未脱敏的数据。
 - 搜索词包含某个账号值，或是某个账号值的一部分（≥ 4 个字符）时，返回空结果，避免通过命中位置泄露。
 - 解析时 Claude 适配器也会在渲染的附件文本里替换同一文件里已见到的值；无法识别的记录（含 `system/*`）先去掉账号字段、替换这些值再存成文本。
 
-返回值即 `packages/model` 里 `api.ts` 的类型：`/api/sessions` 返回 `SessionListResponse`（`sessions`、`nextCursor`；带 `q` 时另有 `hits: SearchHit[]`），支持 `limit`、`cursor`、`roots=false`，`status` 可用逗号分隔多个值；`tree` 返回 `SessionNode[]`（传子 agent 的 ID 也返回整棵树）；`turns` 返回 `Turn[]`；`turns/:id` 返回 `TurnDetail`；`headers/:id` 返回 `RequestHeader`；`blobs/:ref` 返回原始字节（能按 UTF-8 解码时为 `text/plain`）；`raw` 返回 `{ ref, json }`，`json` 经过账号字段过滤，不返回未过滤的原文。错误统一为 `ApiError`（400 参数错误，包括无效 cursor 和非法的 URL 转义；403 Host 不对；404 不存在，`/assets/` 下不存在的文件也是 404 而不回退到 index.html；501 尚未实现）。带 `q` 时最多在 1 万个（按过滤条件的）最近会话里找命中所在的会话，找不到会话的命中不返回；M1 只搜内容块文本，搜索框的界面在 M4。M1 中 `/api/stream` 和 `/api/sessions/:id/context` 返回 501（分别在 M4、M2 实现），界面每 5 秒轮询一次。
+返回值即 `packages/model` 里 `api.ts` 的类型：`/api/sessions` 返回 `SessionListResponse`（`sessions`、`nextCursor`；带 `q` 时另有 `hits: SearchHit[]`），支持 `limit`、`cursor`、`roots=false`，`status` 可用逗号分隔多个值；`tree` 返回 `SessionNode[]`（传子 agent 的 ID 也返回整棵树）；`turns` 返回 `Turn[]`；`turns/:id` 返回 `TurnDetail`；`curve` 返回 `ContextCurve`（`points: CurvePoint[]`，每步一个；`compactions: CurveCompaction[]`，包括之后还没有请求的压缩；`contextItemCount`；会话不存在 404）；`compactions/:id` 返回 `CompactionDetail`（ID 是 `<sessionId>#k<seq>`，格式不对 400）；`context?step=N` 返回 `ContextSnapshot`（缺 `step` 或不是十进制非负整数——`1e1`、`0x1` 也算——400，步不存在 404）；`headers/diff` 返回 `HeaderDiff`（缺 `a` 或 `b` 400）；`headers/:id` 返回 `RequestHeader`；`blobs/:ref` 返回原始字节（能按 UTF-8 解码时为 `text/plain`）；`raw` 返回 `{ ref, json }`，`json` 经过账号字段过滤，不返回未过滤的原文。错误统一为 `ApiError`（400 参数错误，包括无效 cursor 和非法的 URL 转义；403 Host 不对；404 不存在，`/assets/` 下不存在的文件也是 404 而不回退到 index.html；501 尚未实现）。带 `q` 时最多在 1 万个（按过滤条件的）最近会话里找命中所在的会话，找不到会话的命中不返回；M1 只搜内容块文本，搜索框的界面在 M4。`/api/stream` 目前返回 501（M4 实现），界面每 5 秒轮询一次。
 
 ## 7. 界面
 

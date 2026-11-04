@@ -79,9 +79,10 @@ src/
   roots.ts          默认根目录：~/.claude/projects、~/.codex/sessions、~/.codex/archived_sessions
   discover.ts       扫描根目录，识别文件角色（main / subagent / subagent_meta），读取会话 ID
   watcher.ts        fs.watch 加定时 stat 兜底，发出 FileChanged 事件，带防抖
-  reader.ts         从给定偏移读取，按换行切分，保留半行；返回 RawRecord[] 和新的偏移
+  reader.ts         从给定偏移读取，按换行切分，保留半行；返回 RawRecord[] 和新的偏移；
+                    linesFromBytes 对内存里的存档原文做同样的切分
   zstd.ts           .zst 流式解压；解压后的偏移映射
-  fingerprint.ts    head_hash、tail_fp 的计算
+  fingerprint.ts    head_hash、tail_fp 的计算（文件和内存字节两种）
   identity.ts       判断文件是被追加、被改写，还是迁移成了 .zst / 挪进了 archived_sessions
   liveness.ts       live 判断：Claude 看 ~/.claude/sessions/<pid>.json 和进程是否存在，Codex 看修改时间和 task_complete
 ```
@@ -135,7 +136,7 @@ src/
   batch.ts          IngestBatch：一批要写入的实体，加上文件检查点
   changes.ts        ChangeSet、Change
   retention.ts      RetentionPolicy
-  errors.ts         StorageError、SchemaMismatchError、NotFoundError、SourceMissingError、InvalidArgumentError
+  errors.ts         StorageError、SchemaMismatchError、NotFoundError、SourceMissingError（reason：missing / archive_gap / no_archive）、InvalidArgumentError
 contract/
   run-contract.ts   runStorageContract(makeStorage)：任何实现都调用这个函数注册同一套测试
   context.ts        ContractContext：每个用例拿到的新存储实例和 data/ 目录
@@ -159,16 +160,19 @@ src/
     0002_derived.ts     会话链路相关的所有表和索引
     0003_search.ts      FTS5 虚拟表（SQLite 独有，用 sql`` 原样写）
     0004_ctime.ts       files.ctime_ms
+    0005_context_items.ts  context_items 的 raw_* 列（截断时删除尾部产生的条目）+ ctx_dropped、ctx_raw 索引
   schema.ts             Kysely 的数据库类型定义（表 → 列类型）
-  ingest-repo.ts        IngestRepository 实现：commitBatch 在 BEGIN IMMEDIATE 事务里执行；raw_chunks 写入
-  derived-sql.ts        truncateDerived / rebuild 用的删除和统计重算
-  query-repo.ts         QueryRepository 实现（含曲线、搜索、会话树、getRaw）
+  ingest-repo.ts        IngestRepository 实现：commitBatch 在 BEGIN IMMEDIATE 事务里执行；raw_chunks 写入；
+                        readRawArchive（从 0 连续覆盖时按存档本身的范围拼出原文）
+  derived-sql.ts        truncateDerived / rebuild 用的删除和统计重算（截断时：删除尾部记录产生的 context_items，
+                        把被删除的压缩移出的条目恢复为在上下文中）
+  query-repo.ts         QueryRepository 实现（含曲线、压缩详情、getContextAt、请求快照 diff、搜索、会话树、getRaw）
   rows.ts               行 ↔ 实体映射
   blob-store.ts         BlobStore 实现：sha256、zstd、ON CONFLICT DO NOTHING
   codec.ts              hex / sha256 / zstd 编解码
 test/
   contract.test.ts      runStorageContract(() => createSqliteStorage({ path: ':memory:' }))
-  sqlite.test.ts        文件数据库上的契约测试、权限、PRAGMA、拒绝外来或更新的数据库
+  sqlite.test.ts        文件数据库上的契约测试、权限、PRAGMA、拒绝外来或更新的数据库、从 v4 升级
 ```
 
 ### 3.6 `packages/ingest`
@@ -176,12 +180,14 @@ test/
 ```
 src/
   coordinator.ts    跑在 worker 里的总控：收到 FileChanged → 读取 → 解析 → 组装 → 写入
-  file-task.ts      处理单个文件：取检查点、判断身份变化、从 resume_offset 读到末尾
+  file-task.ts      处理单个文件：取检查点、判断身份变化、从 resume_offset 读到末尾；
+                    rebuildFromArchive：源文件已删除时从 raw_chunks 重建会话（design §5.4.6；重放写 adapter_version 0 直到最后一批，崩溃后下次启动重来）
   assembler.ts      ObsEvent → 实体：维护当前的 turn / step，分配 seq，配对 tool_call 和 tool_result
-  context-model.ts  维护 context_items：每一步新增了哪些内容；遇到压缩时标记被移出的内容，epoch 加 1
+  context-model.ts  维护 context_items：每一步新增了哪些内容；遇到压缩时标记被移出的内容，epoch 加 1，
+                    把保留的消息（按记录 uuid）解析成 keptRefs 和新 epoch 里的 kept 条目（规则见 design §3.1）
   stats.ts          会话统计的增量累加
   batcher.ts        按行数、字节数或时间切批（2000 行 / 8 MiB / 50 ms）
-  rebuild.ts        adapter_version 落后时逐个会话重建
+  rebuild.ts        adapter_version 落后时逐个会话重建（coordinator 启动时的第一次扫描对 missing 文件走存档重建，失败的不在进程内重试）
   retention.ts      定时执行清理
   progress.ts       首次导入的进度
   worker.ts         worker_thread 入口：和主线程之间用带类型的消息通信
@@ -199,7 +205,7 @@ src/
   ingest-worker.ts  worker_thread 入口（构建为 dist/ingest-worker.mjs）
   writer-lock.ts    单写者锁文件（见 §4）
   once.ts           ingest --once、rebuild
-  doctor.ts         doctor 检查
+  doctor.ts         doctor 检查（含无法从存档重建的会话）
   privacy.ts        输出前去掉账号字段（规则在 model 的 privacy.ts）
   static.ts         生产模式下托管 web 的构建产物
   routes/           （预留；M1 的路由都在 app.ts）
@@ -216,14 +222,17 @@ src/
   pages/
     SessionList/    会话列表、过滤、搜索、清理期限提醒横幅
     Session/        会话视图（三块布局）
-  components/
-    ContextCurve/   上下文曲线：SVG 折线、压缩标记点、刷选范围
-    Ledger/         记录列表：Turn、Step、ToolCall、Compaction、HeaderChange 行（虚拟滚动）
-    Inspector/      详情面板：内容、usage、请求快照、原始 JSON
-    Compaction/     压缩详情的四个标签页
-    HeaderDiff/     系统提示词和工具定义的对比
-    common/         代码块、JSON 树、token 徽章、耗时、"未记录"标记
-  state/            选中项、实时跟随开关（Zustand）
+  components/       （平铺的文件，不分子目录）
+    ContextCurve.tsx  上下文曲线：SVG 折线、压缩处的陡降标记、悬停十字线和提示、点击 / 刷选跳到该步、表格视图
+    curve-geometry.ts 曲线的纯几何计算（有单元测试）
+    Ledger.tsx  ledger-rows.ts  记录列表：Turn、Step、ToolCall、Compaction、HeaderChange 行（虚拟滚动）；
+                      被选中压缩遮蔽的步淡化显示；跳转时滚动到目标行
+    Inspector.tsx     详情面板：内容、usage、请求快照、"第 N 步的上下文"、原始 JSON
+    ContextView.tsx   上下文条目列表、压缩详情的四个标签页（触发 / 被压掉的内容 / 摘要 / 前后对比）、HeaderDiff
+    line-diff.ts      系统提示词的行 diff（纯函数，有单元测试）
+    blocks.tsx        内容块、全文、原始 JSON 视图
+    common.tsx  format.ts  徽章、"未记录"标记、token 和耗时格式化
+  state/            选中项、展开状态、跳转目标、遮蔽淡化（Zustand）；实时跟随开关在 M4
 ```
 
 ### 3.9 `apps/cli`

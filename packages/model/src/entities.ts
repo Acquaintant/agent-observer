@@ -309,7 +309,15 @@ export type ContextItemKind =
   | 'kept'
   | 'attachment';
 
-/** When each piece of content entered the context window and when it left it. */
+/**
+ * When each piece of content entered the context window and when it left it (design.md §3.1).
+ *
+ * Items belong to one epoch. `addedStepSeq` is the first request that contained the item — the
+ * step that was next when its content appeared, which may not exist yet. A compaction drops
+ * every item of the old epoch (`droppedStepSeq` = the first request after it,
+ * `droppedByCompactionSeq` = its seq); content it carries over verbatim reappears in the new
+ * epoch as `kept` items pointing at the same block, after the `summary` item.
+ */
 export interface ContextItem {
   sessionId: SessionId;
   seq: number;
@@ -323,6 +331,11 @@ export interface ContextItem {
   /** First request that no longer contained the item. */
   droppedStepSeq?: number;
   droppedByCompactionSeq?: number;
+  /**
+   * Record that created the item: the content block's record, or the compaction boundary for
+   * `kept` items. Used to truncate a file's tail (`truncateDerived`) consistently.
+   */
+  raw?: RawRef;
 }
 
 // ---------------------------------------------------------------------------

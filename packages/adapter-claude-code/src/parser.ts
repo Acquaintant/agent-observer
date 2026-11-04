@@ -67,6 +67,7 @@ export class ClaudeCodeParser implements Parser {
       emittedHeaders: new Set(),
       toolNames: new Map(),
       privateValues: new Set(),
+      parents: new Map(),
     };
     this.#safe = { fileId: ctx.fileId, line: ctx.startLine, offset: ctx.startOffset, len: 0 };
   }
@@ -96,6 +97,9 @@ export class ClaudeCodeParser implements Parser {
     if (t !== undefined && t > st.lastTime) st.lastTime = t;
     const ctx: RecordCtx = { st, j, at: t ?? st.lastTime, raw: rawRefOf(record), out };
     sessionMeta(ctx);
+    const uuid = str(j.uuid);
+    const parent = str(j.parentUuid);
+    if (uuid !== undefined && parent !== undefined) st.parents.set(uuid, parent);
     const type = str(j.type);
     let turnEnded = false;
     switch (type) {

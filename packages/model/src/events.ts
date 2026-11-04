@@ -126,6 +126,8 @@ export interface ToolCallEvent extends EventBase<'tool/call'> {
 
 export interface ToolResultEvent extends EventBase<'tool/result'> {
   nativeCallId: string;
+  /** Native id of the record carrying the result (Claude message uuid); links kept refs. */
+  nativeId?: string;
   status: ToolStatus;
   /** Result text (serialised JSON for structured output). */
   output?: string;

@@ -6,7 +6,14 @@
 export type { IngestBatch, IngestRepository } from '@agent-observer/storage';
 export { type AssembledRows, Assembler, type AssemblerOptions } from './assembler';
 export { Batcher, type BatchLimits, DEFAULT_BATCH_LIMITS } from './batcher';
-export { BlobCollector } from './blobs';
+export {
+  BlobCollector,
+  blockTokensEst,
+  IMAGE_TOKENS_EST,
+  imageDims,
+  imageTokensEst,
+} from './blobs';
+export { type CompactResult, ContextModel, contextKind } from './context-model';
 export {
   Coordinator,
   type CoordinatorOptions,
@@ -21,6 +28,7 @@ export {
   type FileTaskOutcome,
   type FileTaskResult,
   ingestFile,
+  rebuildFromArchive,
   sessionIdForFile,
 } from './file-task';
 export { statsDelta } from './stats';

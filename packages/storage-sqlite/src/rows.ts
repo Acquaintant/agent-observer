@@ -7,6 +7,8 @@ import type {
   ContentBlock,
   ContentKind,
   ContentRole,
+  ContextItem,
+  ContextItemKind,
   FileCodec,
   FileRole,
   HookRun,
@@ -31,6 +33,7 @@ import type {
   BlobsTable,
   CompactionsTable,
   ContentBlocksTable,
+  ContextItemsTable,
   FilesTable,
   HookRunsTable,
   RequestHeadersTable,
@@ -117,7 +120,14 @@ export function fileFromRow(r: FileRow): FileCheckpoint {
   };
 }
 
-export function summaryFromRow(r: SessionRow): SessionSummary {
+/**
+ * `minFileVersion` = the lowest `adapter_version` of the session's files (see
+ * `MIN_FILE_VERSION`): a file still parsed by an older adapter, or an archive replay that has not
+ * reached its last batch, makes the whole session read as outdated (design.md §5.4 step 6).
+ */
+export function summaryFromRow(
+  r: SessionRow & { min_file_version?: number | null },
+): SessionSummary {
   return {
     id: r.id as SessionId,
     agent: r.agent as AgentKind,
@@ -128,6 +138,10 @@ export function summaryFromRow(r: SessionRow): SessionSummary {
     rootSessionId: r.root_session_id as SessionId,
     depth: r.depth,
     revision: r.revision,
+    adapterVersion:
+      r.min_file_version !== undefined && r.min_file_version !== null
+        ? Math.min(r.adapter_version, r.min_file_version)
+        : r.adapter_version,
     stats: {
       turnCount: r.turn_count,
       stepCount: r.step_count,
@@ -364,5 +378,25 @@ export function headerFromRow(r: Sel<RequestHeadersTable>, blob: BlobLookup): Re
     ...opt('tools', blob(r.tools_blob_id)),
     ...opt('systemTokensEst', r.system_tokens_est),
     ...opt('toolsTokensEst', r.tools_tokens_est),
+  };
+}
+
+export function contextItemFromRow(
+  r: Sel<ContextItemsTable>,
+  blockSeq: number | null,
+  droppedByCompactionSeq: number | null,
+): ContextItem {
+  return {
+    sessionId: r.session_id as SessionId,
+    seq: r.seq,
+    epoch: r.epoch,
+    kind: r.kind as ContextItemKind,
+    addedStepSeq: r.added_step_seq,
+    ...opt('blockSeq', blockSeq),
+    ...opt('toolCallId', r.tool_call_id),
+    ...opt('tokensEst', r.tokens_est),
+    ...opt('droppedStepSeq', r.dropped_step_seq),
+    ...opt('droppedByCompactionSeq', droppedByCompactionSeq),
+    ...opt('raw', rawOf(r)),
   };
 }

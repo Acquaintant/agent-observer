@@ -1,7 +1,7 @@
 /** Ledger (design.md §7): Turn / Step / ToolCall / Compaction / header-change rows, virtualized. */
 import type { Turn, TurnDetail } from '@agent-observer/model';
 import { useVirtualizer } from '@tanstack/react-virtual';
-import { type KeyboardEvent, useMemo, useRef } from 'react';
+import { type KeyboardEvent, useEffect, useMemo, useRef } from 'react';
 import { useTurnDetails, useTurnsOf } from '../api/client';
 import { useUi } from '../state/selection';
 import { Badge, ToolStatus } from './common';
@@ -50,6 +50,13 @@ function onEnter(e: KeyboardEvent<HTMLDivElement>): void {
 
 function indent(depth: number): { paddingLeft: string } {
   return { paddingLeft: `${0.75 + depth * 1.1}rem` };
+}
+
+/** Epoch of the content a row belongs to (for dimming shadowed steps). */
+function epochOf(row: LedgerRow, epochs: Map<string, number>): number | undefined {
+  if (row.kind === 'step') return row.step.contextEpoch;
+  if (row.kind === 'tool') return epochs.get(`${row.sessionId}:${row.tool.stepSeq}`);
+  return undefined;
 }
 
 function RowView({ row }: { row: LedgerRow }) {
@@ -206,13 +213,34 @@ function RowView({ row }: { row: LedgerRow }) {
         </div>
       );
     }
-    case 'header':
+    case 'header': {
+      const isSel =
+        selected?.kind === 'header' &&
+        selected.sessionId === row.sessionId &&
+        selected.to === row.to;
       return (
-        <div className={`${base} text-xs text-zinc-500`} style={indent(row.depth)}>
+        <div
+          className={`${base} cursor-pointer text-xs text-zinc-500 ${isSel ? 'bg-sky-50 dark:bg-sky-950' : 'hover:bg-zinc-50 dark:hover:bg-zinc-900'}`}
+          style={indent(row.depth)}
+          onClick={() =>
+            select({
+              kind: 'header',
+              sessionId: row.sessionId,
+              turnSeq: row.turn.seq,
+              to: row.to,
+              ...(row.from ? { from: row.from } : {}),
+            })
+          }
+          role="treeitem"
+          tabIndex={0}
+          onKeyDown={onEnter}
+        >
           ⚙ {row.from ? 'request header changed' : 'request header'}{' '}
           <span className="font-mono">{row.to.slice(0, 10)}</span>
+          {row.from ? <span className="text-sky-600">diff ↗</span> : null}
         </div>
       );
+    }
     case 'loading':
       return (
         <div className={`${base} text-xs text-zinc-400`} style={indent(row.depth)}>
@@ -238,6 +266,24 @@ export function Ledger({ rootId }: { rootId: string }) {
     getItemKey: (i) => rows[i]?.key ?? i,
     overscan: 20,
   });
+  const shade = useUi((s) => s.shade);
+  const focus = useUi((s) => s.focus);
+  const setFocus = useUi((s) => s.setFocus);
+  const epochs = useMemo(() => {
+    const m = new Map<string, number>();
+    for (const r of rows)
+      if (r.kind === 'step') m.set(`${r.sessionId}:${r.step.seq}`, r.step.contextEpoch);
+    return m;
+  }, [rows]);
+  // Scroll to a row requested by the curve or a jump link once it exists (its turn may be loading).
+  useEffect(() => {
+    if (!focus) return;
+    const i = rows.findIndex((r) => r.key === focus);
+    if (i >= 0) {
+      v.scrollToIndex(i, { align: 'center' });
+      setFocus(null);
+    }
+  }, [focus, rows, v, setFocus]);
   return (
     <div ref={parent} className="h-full overflow-auto" role="tree" aria-label="session ledger">
       <div style={{ height: v.getTotalSize(), position: 'relative' }}>
@@ -256,7 +302,27 @@ export function Ledger({ rootId }: { rootId: string }) {
                 transform: `translateY(${item.start}px)`,
               }}
             >
-              <RowView row={row} />
+              <div
+                className={
+                  shade &&
+                  row.kind !== 'turn' &&
+                  'sessionId' in row &&
+                  row.sessionId === shade.sessionId &&
+                  epochOf(row, epochs) === shade.epoch
+                    ? 'h-full opacity-40'
+                    : 'h-full'
+                }
+                title={
+                  shade &&
+                  'sessionId' in row &&
+                  row.sessionId === shade.sessionId &&
+                  epochOf(row, epochs) === shade.epoch
+                    ? 'compacted away (shadowed)'
+                    : undefined
+                }
+              >
+                <RowView row={row} />
+              </div>
             </div>
           );
         })}

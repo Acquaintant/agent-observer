@@ -14,22 +14,27 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { Coordinator, ingestFile } from '@agent-observer/ingest';
 import type {
+  CompactionDetail,
+  ContextCurve,
+  ContextSnapshot,
+  HeaderDiff,
   SessionId,
   SessionListResponse,
   SessionNode,
   Turn,
   TurnDetail,
 } from '@agent-observer/model';
-import { turnId } from '@agent-observer/model';
+import { compactionId, turnId } from '@agent-observer/model';
 import { discoverClaude } from '@agent-observer/source';
-import type { Storage } from '@agent-observer/storage';
+import { SourceMissingError, type Storage } from '@agent-observer/storage';
 import { createSqliteStorage } from '@agent-observer/storage-sqlite';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/app';
 import { ConfigError, parseConfig, resolveConfig } from '../src/config';
-import { containsPrivateValue, redactValues, stripPrivate } from '../src/privacy';
+import { containsPrivateValue, redactValues, scrubPrivate, stripPrivate } from '../src/privacy';
 
 const FIXTURES = join(import.meta.dirname, '../../../fixtures/claude-code');
 const MAIN = '3edfb073-612d-47e8-bb06-e4dd942889a3';
@@ -478,12 +483,391 @@ describe('HTTP API', () => {
     expect((await site.request('/%E0%A4%A')).status).toBe(400);
   });
 
-  it('reports M2/M4 endpoints as not implemented and unknown routes as 404', async () => {
-    await get(`/api/sessions/${encodeURIComponent(`claude:${MAIN}`)}/context?step=0`, 501);
+  it('reports M4 endpoints as not implemented and unknown routes as 404', async () => {
     await get('/api/stream', 501);
     await get('/api/nope', 404);
     const st = await get<{ ok: boolean }>('/api/status');
     expect(st.ok).toBe(true);
+  });
+});
+
+describe('M2 context routes (compaction-full fixture)', () => {
+  const FULL = 'claude:84210e8c-5014-42d7-b8ea-af2a43bafdcd';
+  let storage: Storage;
+  let app: ReturnType<typeof createApp>;
+  const get = async <T>(path: string, status = 200): Promise<T> => {
+    const r = await app.request(path);
+    expect(r.status, `${path}: ${await r.clone().text()}`).toBe(status);
+    return (await r.json()) as T;
+  };
+
+  beforeAll(async () => {
+    const root = tmp();
+    copyTree(join(FIXTURES, 'compaction-full'), root);
+    storage = await createSqliteStorage({ path: join(tmp(), 'observer.db') });
+    await storage.migrate();
+    await ingestRoot(storage, root);
+    app = createApp({ query: storage.query, blobs: storage.blobs });
+  });
+  afterAll(async () => {
+    await storage.close();
+  });
+
+  it('serves the curve with its compaction, the compaction detail and context at a step', async () => {
+    const sid = encodeURIComponent(FULL);
+    const curve = await get<ContextCurve>(`/api/sessions/${sid}/curve`);
+    expect(curve.compactions).toHaveLength(1);
+    const k = curve.compactions[0];
+    expect(k).toMatchObject({ preTokens: 208861, postTokens: 12422, trigger: 'auto' });
+    const d = await get<CompactionDetail>(
+      `/api/compactions/${encodeURIComponent(compactionId(FULL as SessionId, 0))}`,
+    );
+    expect(d.compaction.sessionId).toBe(FULL);
+    expect(d.shadowedItems.length).toBeGreaterThan(0);
+    expect(d.keptItems.length).toBeGreaterThan(0);
+    expect(d.summary?.kind).toBe('summary');
+    const step = k?.afterStepSeq ?? 0;
+    const ctxAt = await get<ContextSnapshot>(`/api/sessions/${sid}/context?step=${step}`);
+    expect(ctxAt.stepSeq).toBe(step);
+    expect(ctxAt.items.length).toBeGreaterThan(0);
+    expect(ctxAt.reportedTokens).toBe(curve.points[step]?.contextTokens);
+    await get(`/api/sessions/${sid}/context?step=99999`, 404);
+    await get(`/api/sessions/${sid}/context`, 400);
+    await get(`/api/sessions/${sid}/context?step=-1`, 400);
+    await get(`/api/sessions/${sid}/context?step=1e1`, 400);
+    await get(`/api/sessions/${sid}/context?step=0x1`, 400);
+    await get(
+      `/api/sessions/${encodeURIComponent('claude:00000000-0000-4000-8000-00000000dead')}/curve`,
+      404,
+    );
+    await get('/api/compactions/garbage', 400);
+    await get(`/api/compactions/${encodeURIComponent(compactionId(FULL as SessionId, 9))}`, 404);
+  });
+
+  it('diffs request headers across the session', async () => {
+    const hashes = new Set<string>();
+    for (const t of await storage.query.getTurns(FULL as SessionId)) {
+      const d = await storage.query.getTurnDetail(turnId(FULL as SessionId, t.seq));
+      for (const s of d.steps) if (s.requestHeaderHash) hashes.add(s.requestHeaderHash);
+    }
+    const [a, b] = [...hashes];
+    if (!a) throw new Error('no headers');
+    const diff = await get<HeaderDiff>(`/api/headers/diff?a=${a}&b=${b ?? a}`);
+    expect(diff.a.hash).toBe(a);
+    expect(Array.isArray(diff.toolsChanged)).toBe(true);
+    await get(`/api/headers/diff?a=${a}`, 400);
+    await get(`/api/headers/diff?a=${a}&b=${'0'.repeat(64)}`, 404);
+  });
+
+  it('masks account values in the M2 responses and keeps ids intact', async () => {
+    const real0 = storage.query;
+    const values = ['user1@example.com'];
+    const query = new Proxy(real0, {
+      get(target, key) {
+        if (key === 'privateValues') return async () => values;
+        const v = Reflect.get(target, key);
+        return typeof v === 'function' ? v.bind(target) : v;
+      },
+    });
+    const masked = createApp({ query, blobs: storage.blobs });
+    const sid = encodeURIComponent(FULL);
+    const texts: string[] = [];
+    for (const path of [
+      `/api/sessions/${sid}/curve`,
+      `/api/compactions/${encodeURIComponent(compactionId(FULL as SessionId, 0))}`,
+      `/api/sessions/${sid}/context?step=0`,
+    ]) {
+      const r = await masked.request(path);
+      expect(r.status).toBe(200);
+      texts.push(await r.text());
+    }
+    const all = texts.join('\n');
+    expect(all).not.toContain('user1@example.com');
+    expect(all).toContain(FULL);
+  });
+});
+
+describe('rebuild from the raw archive when the source is gone', () => {
+  const FULL = 'claude:84210e8c-5014-42d7-b8ea-af2a43bafdcd' as SessionId;
+  /** Query results plus every compaction and context snapshot; the session status left out. */
+  const full = async (storage: Storage) => {
+    const snap = (await snapshot(storage, [FULL])) as Record<string, { session: object }>;
+    const s = snap[FULL];
+    if (s) s.session = { ...s.session, status: 'x' };
+    const curve = await storage.query.getContextCurve(FULL);
+    const contexts = [];
+    for (const p of curve.points) contexts.push(await storage.query.getContextAt(FULL, p.stepSeq));
+    const comps = [];
+    for (const c of curve.compactions)
+      comps.push(await storage.query.getCompaction(compactionId(FULL, c.seq)));
+    return { snap, contexts, comps };
+  };
+  const setup = async () => {
+    const root = tmp();
+    copyTree(join(FIXTURES, 'compaction-full'), root);
+    const path = join(tmp(), 'observer.db');
+    const storage = await createSqliteStorage({ path });
+    await storage.migrate();
+    await ingestRoot(storage, root);
+    const file = (await storage.ingest.listFiles())[0];
+    if (!file) throw new Error('no file');
+    return { root, path, storage, file };
+  };
+  /** Pretends the rows were written by an older adapter (what an ADAPTER_VERSION bump sees). */
+  const makeStale = (path: string, sql: string) => {
+    const db = new DatabaseSync(path);
+    db.exec(`UPDATE files SET adapter_version = 1; ${sql}`);
+    db.close();
+  };
+
+  it('re-imports from raw_chunks and equals a rebuild with the source present', async () => {
+    const a = await setup();
+    const b = await setup();
+    try {
+      // A: source present, adapter bumped → ordinary rebuild from the file.
+      makeStale(a.path, '');
+      const ca = new Coordinator({
+        repo: a.storage.ingest,
+        roots: { claudeCode: [a.root], codex: [] },
+      });
+      await ca.scanOnce();
+      await ca.stop();
+      // B: source deleted, then the adapter bumped → rebuild from the archive.
+      rmSync(b.file.path);
+      const cb = new Coordinator({
+        repo: b.storage.ingest,
+        roots: { claudeCode: [b.root], codex: [] },
+      });
+      await cb.scanOnce();
+      expect((await b.storage.ingest.listFiles())[0]?.status).toBe('missing');
+      await cb.stop();
+      makeStale(b.path, '');
+      // The check runs at startup: a new process (coordinator) after the adapter bump.
+      const cb2 = new Coordinator({
+        repo: b.storage.ingest,
+        roots: { claudeCode: [b.root], codex: [] },
+      });
+      await cb2.scanOnce();
+      await cb2.stop();
+      const after = (await b.storage.ingest.listFiles())[0];
+      expect(after).toMatchObject({ status: 'missing', adapterVersion: 2 });
+      const [sa, sb] = [await full(a.storage), await full(b.storage)];
+      expect(sb).toEqual(sa);
+      expect(sb.contexts.at(-1)?.items.length).toBeGreaterThan(100);
+      const list = await b.storage.query.listSessions({ rootsOnly: false }, { limit: 5 });
+      expect(list.find((s) => s.id === FULL)?.status).toBe('source_missing');
+    } finally {
+      await a.storage.close();
+      await b.storage.close();
+    }
+  });
+
+  /** Source present (A) vs deleted (B); returns A's rebuilt query results as the reference. */
+  const reference = async () => {
+    const a = await setup();
+    try {
+      makeStale(a.path, '');
+      const c = new Coordinator({
+        repo: a.storage.ingest,
+        roots: { claudeCode: [a.root], codex: [] },
+      });
+      await c.scanOnce();
+      await c.stop();
+      return await full(a.storage);
+    } finally {
+      await a.storage.close();
+    }
+  };
+  const deleted = async () => {
+    const b = await setup();
+    rmSync(b.file.path);
+    const c = new Coordinator({
+      repo: b.storage.ingest,
+      roots: { claudeCode: [b.root], codex: [] },
+    });
+    await c.scanOnce();
+    await c.stop();
+    makeStale(b.path, '');
+    return b;
+  };
+  const restart = async (b: Awaited<ReturnType<typeof setup>>) => {
+    const c = new Coordinator({
+      repo: b.storage.ingest,
+      roots: { claudeCode: [b.root], codex: [] },
+    });
+    await c.scanOnce();
+    await c.stop();
+  };
+
+  it('recovers on the next start after a crash right after the rows were dropped', async () => {
+    const ref = await reference();
+    const b = await deleted();
+    try {
+      // The crash: rebuildSession committed, the replay never ran.
+      await b.storage.ingest.rebuildSession(FULL, { fromArchive: true });
+      expect((await b.storage.query.getContextCurve(FULL)).points).toHaveLength(0);
+      expect((await b.storage.ingest.readRawArchive(b.file.fileId))?.length).toBe(b.file.size);
+      await restart(b);
+      expect(await full(b.storage)).toEqual(ref);
+      expect((await b.storage.ingest.listFiles())[0]).toMatchObject({
+        status: 'missing',
+        adapterVersion: 2,
+      });
+    } finally {
+      await b.storage.close();
+    }
+  });
+
+  it('recovers on the next start after a crash in the middle of the replay', async () => {
+    const ref = await reference();
+    const b = await deleted();
+    try {
+      let commits = 0;
+      const crashing = new Proxy(b.storage.ingest, {
+        get(target, key) {
+          const v = Reflect.get(target, key);
+          if (key === 'commitBatch')
+            return (batch: Parameters<typeof target.commitBatch>[0]) => {
+              if (++commits === 3) throw new Error('crash');
+              return target.commitBatch(batch);
+            };
+          return typeof v === 'function' ? v.bind(target) : v;
+        },
+      });
+      const c = new Coordinator({
+        repo: crashing,
+        roots: { claudeCode: [b.root], codex: [] },
+        limits: { lines: 100 },
+      });
+      await c.scanOnce();
+      await c.stop();
+      expect(commits).toBe(3);
+      const partial = (await b.storage.ingest.listFiles())[0];
+      expect(partial?.adapterVersion).toBe(0); // stale until the last batch
+      expect(partial?.committedOffset).toBeGreaterThan(0);
+      expect(partial?.committedOffset).toBeLessThan(b.file.size);
+      // The partial session reads as outdated and source_missing (the banner's condition).
+      const mid = (await b.storage.query.listSessions({ rootsOnly: false }, { limit: 5 })).find(
+        (s) => s.id === FULL,
+      );
+      expect(mid).toMatchObject({ adapterVersion: 0, status: 'source_missing' });
+      const node = (await b.storage.query.getSessionTree(FULL))[0];
+      expect(node?.session.adapterVersion).toBe(0);
+      await restart(b);
+      expect(await full(b.storage)).toEqual(ref);
+      const done = (await b.storage.query.listSessions({ rootsOnly: false }, { limit: 5 })).find(
+        (s) => s.id === FULL,
+      );
+      expect(done).toMatchObject({ adapterVersion: 2, status: 'source_missing' });
+    } finally {
+      await b.storage.close();
+    }
+  });
+
+  it('keeps refusing when the archive has a gap', async () => {
+    const b = await setup();
+    try {
+      rmSync(b.file.path);
+      const c = new Coordinator({
+        repo: b.storage.ingest,
+        roots: { claudeCode: [b.root], codex: [] },
+      });
+      await c.scanOnce();
+      makeStale(b.path, 'DELETE FROM raw_chunks WHERE start_offset = 0;');
+      // Taken after the bump: the summary's adapterVersion is the files' minimum (1 now).
+      const before = await full(b.storage);
+      expect(await b.storage.ingest.readRawArchive(b.file.fileId)).toBeNull();
+      await c.scanOnce();
+      await expect(c.rebuild(FULL)).rejects.toBeInstanceOf(SourceMissingError);
+      await c.stop();
+      expect(await full(b.storage)).toEqual(before);
+      expect((await b.storage.ingest.listFiles())[0]?.adapterVersion).toBe(1);
+    } finally {
+      await b.storage.close();
+    }
+  });
+});
+
+describe('back-to-back compactions (synthetic transcript)', () => {
+  it('reports no size for an epoch no request saw and lists both on the curve', async () => {
+    const uuid = '11111111-2222-4333-8444-555555555555';
+    const sid = `claude:${uuid}` as SessionId;
+    const root = tmp();
+    mkdirSync(join(root, 'p'), { recursive: true });
+    let n = 0;
+    const u = () => `00000000-0000-4000-8000-${String(++n).padStart(12, '0')}`;
+    const ts = (i: number) => new Date(1_800_000_000_000 + i * 1000).toISOString();
+    const usage = { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 1000 };
+    const recs: object[] = [];
+    const prompt = (text: string) =>
+      recs.push({
+        type: 'user',
+        uuid: u(),
+        promptSource: 'typed',
+        timestamp: ts(n),
+        message: { role: 'user', content: text },
+      });
+    const answer = (id: string, ctx: number) =>
+      recs.push({
+        type: 'assistant',
+        uuid: u(),
+        timestamp: ts(n),
+        message: {
+          id,
+          role: 'assistant',
+          model: 'm',
+          content: [{ type: 'text', text: 'ok' }],
+          stop_reason: 'end_turn',
+          usage: { ...usage, cache_read_input_tokens: ctx },
+        },
+      });
+    const compact = (pre: number) => {
+      recs.push({
+        type: 'system',
+        subtype: 'compact_boundary',
+        uuid: u(),
+        timestamp: ts(n),
+        compactMetadata: { trigger: 'auto', preTokens: pre, postTokens: 100 },
+      });
+      recs.push({
+        type: 'user',
+        uuid: u(),
+        isCompactSummary: true,
+        timestamp: ts(n),
+        message: { role: 'user', content: 'summary' },
+      });
+    };
+    prompt('a');
+    answer('msg_1', 5000);
+    compact(5000);
+    compact(200);
+    prompt('b');
+    answer('msg_2', 300);
+    writeFileSync(
+      join(root, 'p', `${uuid}.jsonl`),
+      `${recs.map((r) => JSON.stringify(r)).join('\n')}\n`,
+    );
+    const storage = await createSqliteStorage({ path: ':memory:' });
+    await storage.migrate();
+    try {
+      await ingestRoot(storage, root);
+      const curve = await storage.query.getContextCurve(sid);
+      expect(curve.compactions.map((c) => [c.afterStepSeq, c.beforeStepSeq])).toEqual([
+        [0, 1],
+        [0, 1],
+      ]);
+      expect(curve.points[1]?.compactionSeqs).toEqual([0, 1]);
+      const first = await storage.query.getCompaction(compactionId(sid, 0));
+      // Epoch 1 was replaced before any request: nothing of it reached step 1.
+      expect(first.after.reportedTokens).toBeNull();
+      expect(first.after.items).toEqual([]);
+      const second = await storage.query.getCompaction(compactionId(sid, 1));
+      expect(second.before.items.map((i) => i.kind)).toEqual(['summary']);
+      expect(second.after.reportedTokens).toBe(curve.points[1]?.contextTokens);
+      expect(second.after.items[0]?.kind).toBe('summary');
+    } finally {
+      await storage.close();
+    }
   });
 });
 
@@ -539,6 +923,143 @@ describe('privacy', () => {
     // Common or short local parts are not masked on their own.
     expect(redactValues('admin panel', values)).toBe('admin panel');
     expect(containsPrivateValue('JDOE.PRIVATE', values)).toBe(true);
+  });
+});
+
+describe('masking keeps identifiers intact', () => {
+  it('a user whose e-mail local part is `claude` still gets working session ids and links', async () => {
+    const storage = await createSqliteStorage({ path: ':memory:' });
+    await storage.migrate();
+    const root = tmp();
+    copyTree(join(FIXTURES, 'subagent'), root);
+    await ingestRoot(storage, root);
+    // Methods use private class fields, so forward them to the real instance.
+    const real0 = storage.query;
+    const query = new Proxy(real0, {
+      get(target, key) {
+        if (key === 'privateValues')
+          return async () => ['claude@corp.example', 'agent@corp.example'];
+        const v = Reflect.get(target, key);
+        return typeof v === 'function' ? v.bind(target) : v;
+      },
+    });
+    const app = createApp({ query, blobs: storage.blobs });
+    const list = (await (
+      await app.request('/api/sessions?roots=false')
+    ).json()) as SessionListResponse;
+    const real = (await storage.query.listSessions({ rootsOnly: false }, { limit: 50 })).map(
+      (s) => s.id,
+    );
+    expect(list.sessions.map((s) => s.id).sort()).toEqual([...real].sort());
+    const root0 = list.sessions.find((s) => s.depth === 0);
+    if (!root0) throw new Error('no root');
+    const r = await app.request(`/api/sessions/${encodeURIComponent(root0.id)}/tree`);
+    expect(r.status).toBe(200);
+    const tree = (await r.json()) as SessionNode[];
+    const child = tree.find((n) => n.session.depth > 0);
+    expect(child?.session.rootSessionId).toBe(root0.id);
+    expect(child?.link?.parentSessionId).toBe(root0.id);
+    expect(child?.session.id).toMatch(/^claude:[0-9a-f-]{36}\/agent-/);
+    const turns = (await (
+      await app.request(`/api/sessions/${encodeURIComponent(root0.id)}/turns`)
+    ).json()) as Turn[];
+    const t0 = turns[0];
+    if (!t0) throw new Error('no turns');
+    expect(t0.sessionId).toBe(root0.id);
+    const d = await app.request(`/api/turns/${encodeURIComponent(turnId(root0.id, t0.seq))}`);
+    expect(d.status).toBe(200);
+    const detail = (await d.json()) as TurnDetail;
+    for (const c of detail.toolCalls) {
+      if (c.subagentSessionId) expect(real).toContain(c.subagentSessionId);
+    }
+    await storage.close();
+  });
+
+  it('keeps identifier-shaped values intact and masks everything else, whatever the key', () => {
+    const values = ['af0903e4@corp.example'];
+    const sid = 'claude:af0903e4-1111-4111-8111-111111111111';
+    const ids = {
+      id: `${sid}#t3`,
+      sessionId: `${sid}/agent-a0123456789abcdef`,
+      nextCursor: `1700000000000|${sid}`,
+      requestHeaderHash: `af0903e4${'0'.repeat(56)}`,
+      nativeCallId: 'toolu_01AbCdEfGhIjKlMnOpQrStUv',
+      nativeRequestId: 'req_011CabcdefghijklmnopQRST',
+      nativeId: 'af0903e4-2222-4222-8222-222222222222',
+      childNativeId: 'agent-a0123456789abcdef',
+      list: [`${sid}#k0`],
+      // Ids that contain the local part next to digits / `-` / `_` (now boundaries).
+      agentWithLp: 'agent-aaf0903e4af0903e4',
+      subWithLp: `${sid}/agent-aaf0903e4af0903e4#t2`,
+      cursorWithLp: `1700000000000|${sid}/agent-af0903e41234abcd5`,
+      toolWithLp: 'toolu_01af0903e4AbCdEfGhIjKlMn',
+      hashWithLp: `${'1'.repeat(8)}af0903e4${'2'.repeat(48)}`,
+    };
+    expect(scrubPrivate(ids, values, { keepIds: true })).toEqual(ids);
+    const out = scrubPrivate(
+      {
+        text: 'see x:af0903e4 and af0903e4@corp.example',
+        id: 'x:af0903e4',
+        input: { ref: 'af0903e4/fix', id: 'af0903e4', cursor: 'af0903e4' },
+        // Not ids: the grammar no longer accepts any suffix.
+        fake: ['toolu_af0903e4', 'agent-af0903e4', `${sid}/agent-af0903e4`, 'feature-af0903e4'],
+      },
+      values,
+      { keepIds: true },
+    );
+    expect(out).toEqual({
+      text: 'see x:[redacted:email] and [redacted:email]',
+      id: 'x:[redacted:email]',
+      input: { ref: '[redacted:email]/fix', id: '[redacted:email]', cursor: '[redacted:email]' },
+      fake: [
+        'toolu_[redacted:email]',
+        'agent-[redacted:email]',
+        'claude:[redacted:email]-1111-4111-8111-111111111111/agent-[redacted:email]',
+        'feature-[redacted:email]',
+      ],
+    });
+    // A whole account value is masked in any field, inside ids too.
+    expect(scrubPrivate({ id: 'af0903e4@corp.example' }, values, { keepIds: true })).toEqual({
+      id: '[redacted:email]',
+    });
+    const acct = 'af0903e4-1111-4111-8111-111111111111';
+    expect(scrubPrivate({ sessionId: sid }, [acct], { keepIds: true }).sessionId).not.toContain(
+      acct,
+    );
+  });
+
+  it('masks private values hidden in id-like strings (regressions)', () => {
+    const out = scrubPrivate(
+      {
+        input: { ref: 'jdoeexample/fix', id: 'jdoeexample', cursor: 'jdoeexample' },
+        a: { ref: 'req_acct98765432' },
+        b: [
+          'agent-jdoeexample',
+          'feature-jdoeexample',
+          'toolu_jdoeexample',
+          'x.jdoeexample+y',
+          'x+jdoeexample',
+          'a+jdoeexample',
+          '+jdoeexample',
+          '%2Bjdoeexample',
+          '%2FUsers%2Fjdoeexample%2Fx',
+          '%40jdoeexample',
+          '1jdoeexample',
+          'jdoeexample1',
+          'jdoeexample2026',
+          '+jdoeexample-x',
+        ],
+        // Letter-adjacent: a different word, left alone.
+        c: ['xjdoeexample', 'jdoeexamplex'],
+      },
+      ['jdoeexample@gmail.com', 'acct98765432'],
+      { keepIds: true },
+    );
+    const { c, ...masked } = out as typeof out & { c: string[] };
+    expect(c).toEqual(['xjdoeexample', 'jdoeexamplex']);
+    const text = JSON.stringify(masked);
+    expect(text).not.toContain('jdoeexample');
+    expect(text).not.toContain('acct98765432');
   });
 });
 

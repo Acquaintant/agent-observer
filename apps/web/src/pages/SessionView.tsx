@@ -1,15 +1,17 @@
-/** Session view (design.md §7): header, ledger + inspector; curve / compaction tabs land in M2. */
+/** Session view (design.md §7): header, context curve, ledger + inspector, compactions tab. */
 import type { SessionNode } from '@agent-observer/model';
 import { useEffect, useState } from 'react';
-import { useSessionTree } from '../api/client';
+import { useCurve, useSessionTree, useStatus } from '../api/client';
+import { ContextCurve } from '../components/ContextCurve';
+import { CompactionDetail } from '../components/ContextView';
 import { AgentTag, Badge, StatusBadge } from '../components/common';
 import { duration, shortModel, tokens, totalTokens, when } from '../components/format';
 import { Inspector } from '../components/Inspector';
 import { Ledger } from '../components/Ledger';
 import { sessionHref } from '../router';
-import { useUi } from '../state/selection';
+import { jumpToCompaction, useUi } from '../state/selection';
 
-type Tab = 'ledger' | 'curve' | 'compactions';
+type Tab = 'ledger' | 'compactions';
 
 function Header({ node, tree }: { node: SessionNode; tree: SessionNode[] }) {
   const s = node.session;
@@ -48,7 +50,12 @@ function Header({ node, tree }: { node: SessionNode; tree: SessionNode[] }) {
           context peak {tokens(s.stats.peakContextTokens)} · last{' '}
           {tokens(s.stats.lastContextTokens)}
         </span>
-        {s.stats.compactionCount > 0 ? <span>◆ {s.stats.compactionCount} compactions</span> : null}
+        {s.stats.compactionCount > 0 ? (
+          <span>
+            ◆ {s.stats.compactionCount}{' '}
+            {s.stats.compactionCount === 1 ? 'compaction' : 'compactions'}
+          </span>
+        ) : null}
         {s.parent ? (
           <a className="text-sky-600" href={sessionHref(s.parent.sessionId)}>
             ↑ parent session
@@ -60,10 +67,79 @@ function Header({ node, tree }: { node: SessionNode; tree: SessionNode[] }) {
   );
 }
 
+/** Explains an empty context model (design.md §5.4 step 6). */
+/**
+ * Shown when the context model is incomplete (design.md §5.4 step 6), in one of these cases:
+ * a file of the session was parsed by an older adapter (`adapterVersion` is the minimum over its
+ * files, so an unfinished archive replay counts too); steps without context items; or the source
+ * is gone and nothing was imported.
+ */
+function ContextModelBanner({ node }: { node: SessionNode }) {
+  const s = node.session;
+  const curve = useCurve(s.id);
+  const status = useStatus();
+  const current = status.data?.adapterVersions?.[s.agent];
+  const old = current !== undefined && s.adapterVersion < current;
+  const points = curve.data?.points.length;
+  const empty = (points ?? 0) > 0 && curve.data?.contextItemCount === 0;
+  const missing = s.status === 'source_missing';
+  const unrebuilt = missing && points === 0;
+  if (!old && !empty && !unrebuilt) return null;
+  const text = !missing
+    ? '上下文模型不可用：由旧版解析器导入（源文件还在时会自动重新导入）'
+    : old || unrebuilt
+      ? '上下文模型不完整：源文件已删除，从原始归档重新导入未完成或无法进行（启动时重试；doctor 列出无法重建的会话）'
+      : '上下文模型不可用：由旧版解析器导入且源文件已删除';
+  return (
+    <div
+      role="status"
+      className="border-b border-amber-200 bg-amber-50 px-4 py-1.5 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200"
+    >
+      {text}
+    </div>
+  );
+}
+
+function CompactionsTab({ sessionId }: { sessionId: string }) {
+  const curve = useCurve(sessionId);
+  const list = curve.data?.compactions ?? [];
+  const [seq, setSeq] = useState<number | null>(null);
+  const current = seq ?? list[0]?.seq ?? null;
+  if (list.length === 0)
+    return <p className="p-6 text-sm text-zinc-500">No compactions in this session.</p>;
+  return (
+    <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_minmax(0,4fr)]">
+      <ul className="min-h-0 overflow-auto border-r border-zinc-200 text-sm dark:border-zinc-800">
+        {list.map((c) => (
+          <li key={c.seq}>
+            <button
+              type="button"
+              className={`w-full px-3 py-2 text-left ${c.seq === current ? 'bg-fuchsia-50 dark:bg-fuchsia-950/40' : ''}`}
+              onClick={() => setSeq(c.seq)}
+            >
+              ◆ {c.seq + 1} · {c.trigger}
+              <div className="text-xs tabular-nums text-zinc-500">
+                {tokens(c.preTokens)} → {tokens(c.postTokens)}
+              </div>
+            </button>
+          </li>
+        ))}
+      </ul>
+      <div className="min-h-0 overflow-auto p-4">
+        {current !== null ? (
+          <CompactionDetail key={current} sessionId={sessionId} seq={current} />
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
 export function SessionView({ sessionId }: { sessionId: string }) {
   const tree = useSessionTree(sessionId);
   const reset = useUi((s) => s.reset);
   const [tab, setTab] = useState<Tab>('ledger');
+  const curve = useCurve(sessionId);
+  const curveTurn = (stepSeq: number) => curve.data?.points[stepSeq]?.turnSeq ?? 0;
   useEffect(() => reset(), [sessionId, reset]);
   if (tree.error)
     return <p className="p-4 text-sm text-rose-600">{(tree.error as Error).message}</p>;
@@ -74,17 +150,28 @@ export function SessionView({ sessionId }: { sessionId: string }) {
     <div className="flex h-full flex-col">
       <Header node={node} tree={tree.data} />
       <div className="flex gap-1 border-b border-zinc-200 px-4 text-sm dark:border-zinc-800">
-        {(['ledger', 'curve', 'compactions'] as Tab[]).map((t) => (
+        {(['ledger', 'compactions'] as Tab[]).map((t) => (
           <button
             key={t}
             type="button"
             className={`px-2 py-1 ${tab === t ? 'border-b-2 border-sky-500 font-medium' : 'text-zinc-500'}`}
             onClick={() => setTab(t)}
           >
-            {t === 'ledger' ? 'Ledger' : t === 'curve' ? 'Context curve' : 'Compactions'}
+            {t === 'ledger' ? 'Ledger' : `Compactions (${node.session.stats.compactionCount})`}
           </button>
         ))}
       </div>
+      <ContextCurve
+        sessionId={node.session.id}
+        contextWindow={node.session.stats.contextWindow ?? null}
+        onCompaction={(c) => {
+          // The ledger lists a compaction in the turn of the step after it (else the one before).
+          const turnSeq = curveTurn(c.beforeStepSeq ?? c.afterStepSeq ?? 0);
+          setTab('ledger');
+          jumpToCompaction(node.session.id, turnSeq, c.seq);
+        }}
+      />
+      <ContextModelBanner node={node} />
       {tab === 'ledger' ? (
         <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
           <div className="min-h-0 border-r border-zinc-200 dark:border-zinc-800">
@@ -95,11 +182,7 @@ export function SessionView({ sessionId }: { sessionId: string }) {
           </div>
         </div>
       ) : (
-        <p className="p-6 text-sm text-zinc-500">
-          {tab === 'curve'
-            ? 'The context-token curve with compaction markers arrives in M2.'
-            : 'The four-tab compaction detail (trigger, shadowed content, summary, before/after) arrives in M2.'}
-        </p>
+        <CompactionsTab sessionId={node.session.id} />
       )}
     </div>
   );

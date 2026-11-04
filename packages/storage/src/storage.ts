@@ -1,8 +1,8 @@
 import type {
   CompactionDetail,
   CompactionId,
+  ContextCurve,
   ContextSnapshot,
-  CurvePoint,
   HeaderDiff,
   PageRequest,
   RawRef,
@@ -60,11 +60,21 @@ export interface IngestRepository {
   /**
    * Drops the session's derived data and resets its files so they are re-imported. Session
    * aggregates are reset to zero (they are rebuilt by the following batches). Throws
-   * `SourceMissingError` (and changes nothing) while any of the session's files is `missing`.
+   * `SourceMissingError` (and changes nothing) while any of the session's files is `missing`,
+   * unless `fromArchive` is set: the caller then re-imports the missing files from
+   * `readRawArchive` (they keep the `missing` status).
    * The raw archive is kept, except for `discardRawOf` (a rewritten file), whose raw_chunks are
    * deleted in the same transaction.
    */
-  rebuildSession(sessionId: SessionId, opts?: { discardRawOf?: number }): Promise<void>;
+  rebuildSession(
+    sessionId: SessionId,
+    opts?: { discardRawOf?: number; fromArchive?: boolean },
+  ): Promise<void>;
+  /**
+   * The archived raw bytes of `fileId` from offset 0 to the end of its raw archive, or null when
+   * the archive is empty, has a gap, or ends before `committed_offset` (design.md §5.4 step 6).
+   */
+  readRawArchive(fileId: number): Promise<Uint8Array | null>;
   markFileMissing(fileId: number): Promise<void>;
   /**
    * Sets the liveness status (`live` / `idle` / `ended`) of sessions whose source files did not
@@ -92,9 +102,14 @@ export interface QueryRepository {
   getTurns(sessionId: SessionId): Promise<Turn[]>;
   /** Steps, content block previews, tool calls and hooks of one turn. */
   getTurnDetail(turnId: TurnId): Promise<TurnDetail>;
-  /** Context tokens per step plus compaction markers. */
-  getContextCurve(sessionId: SessionId): Promise<CurvePoint[]>;
+  /** Context tokens per step plus every compaction (drawn as drops). */
+  getContextCurve(sessionId: SessionId): Promise<ContextCurve>;
+  /** Trigger, summary, shadowed / kept items and the context before and after. */
   getCompaction(compactionId: CompactionId): Promise<CompactionDetail>;
+  /**
+   * What the model saw when step `stepSeq` was sent: request header estimate plus the items of
+   * the step's epoch added at or before it and not yet dropped. NotFoundError for unknown steps.
+   */
   getContextAt(sessionId: SessionId, stepSeq: number): Promise<ContextSnapshot>;
   getRequestHeader(hash: string): Promise<RequestHeader>;
   diffRequestHeaders(a: string, b: string): Promise<HeaderDiff>;

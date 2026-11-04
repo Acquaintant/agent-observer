@@ -6,19 +6,21 @@
  */
 import type { Adapter, DiscoveredFile, SessionId, SessionStatus } from '@agent-observer/model';
 import {
+  classifyClaudePath,
   discoverClaude,
   discoverCodex,
   liveClaudeSessions,
   SourceWatcher,
   statFile,
 } from '@agent-observer/source';
-import type { ChangeSet, IngestRepository } from '@agent-observer/storage';
+import { type ChangeSet, type IngestRepository, SourceMissingError } from '@agent-observer/storage';
 import type { BatchLimits } from './batcher';
 import {
   DEFAULT_ADAPTERS,
   type FileState,
   type FileTaskResult,
   ingestFile,
+  rebuildFromArchive,
   sessionIdForFile,
 } from './file-task';
 
@@ -51,6 +53,8 @@ export interface CoordinatorOptions {
 export interface ScanReport {
   files: number;
   results: FileTaskResult[];
+  /** Sessions re-imported from the raw archive by this scan (the startup check, §5.4.6). */
+  archiveRebuilt: number;
 }
 
 export class Coordinator {
@@ -66,6 +70,10 @@ export class Coordinator {
   #watcher: SourceWatcher | undefined;
   #stopped = false;
   #queuedScan: Promise<ScanReport> | null = null;
+  /** The startup check for outdated sessions with missing sources ran (`#rebuildStaleMissing`). */
+  #archiveChecked = false;
+  /** `<session>@<adapter version>` archive rebuilds that failed in this process. */
+  readonly #archiveFailed = new Set<string>();
 
   constructor(opts: CoordinatorOptions) {
     this.#opts = opts;
@@ -173,9 +181,11 @@ export class Coordinator {
         done++;
       }
       await this.#markVanished(new Set(files.map((f) => f.path)));
+      // At startup only (the first scan of this process); `rebuild` covers explicit requests.
+      const archiveRebuilt = this.#archiveChecked ? 0 : await this.#rebuildStaleMissing();
       await this.#syncStatuses(files);
       this.#opts.onProgress?.({ phase: 'idle', filesDone: done, filesTotal: total });
-      return { files: total, results };
+      return { files: total, results, archiveRebuilt };
     });
     this.#queuedScan = p;
     return p;
@@ -206,10 +216,69 @@ export class Coordinator {
     });
   }
 
-  /** Drops a session's derived data and re-imports its files. */
+  #deps() {
+    return {
+      repo: this.#opts.repo,
+      adapters: this.#adapters,
+      cache: this.#cache,
+      retried: this.#retried,
+      statusFor: this.#statusFor,
+      ...(this.#opts.limits ? { limits: this.#opts.limits } : {}),
+      ...(this.#opts.onChanges ? { onChanges: this.#opts.onChanges } : {}),
+    };
+  }
+
+  /**
+   * Sessions with a missing source file parsed by an older adapter are re-imported from the raw
+   * archive when it covers the files (design.md §5.4 step 6); others stay as they are.
+   */
+  async #rebuildStaleMissing(): Promise<number> {
+    this.#archiveChecked = true;
+    const stale = new Map<SessionId, number>();
+    for (const a of this.#adapters) {
+      for (const cp of await this.#opts.repo.listFiles({
+        agent: a.agent,
+        status: ['missing'],
+        adapterVersionBelow: a.version,
+      })) {
+        const f = classifyClaudePath(cp.rootPath, cp.path);
+        try {
+          if (f) stale.set(sessionIdForFile(f), a.version);
+        } catch {
+          // not a session file
+        }
+      }
+    }
+    let rebuilt = 0;
+    for (const [id, version] of stale) {
+      if (this.#stopped) break;
+      const key = `${id}@${version}`;
+      if (this.#archiveFailed.has(key)) continue;
+      try {
+        await rebuildFromArchive(this.#deps(), id);
+        rebuilt++;
+      } catch (e) {
+        // Not retried by this process (an archive with a gap stays one).
+        this.#archiveFailed.add(key);
+        this.#opts.onError?.(e instanceof SourceMissingError ? e.message : `${id}: ${String(e)}`);
+      }
+    }
+    return rebuilt;
+  }
+
+  /**
+   * Drops a session's derived data and re-imports its files (from the raw archive when a source
+   * file is missing; `SourceMissingError` when the archive does not cover it).
+   */
   rebuild(sessionId: SessionId): Promise<void> {
     return this.#enqueue(async () => {
-      await this.#opts.repo.rebuildSession(sessionId);
+      try {
+        await this.#opts.repo.rebuildSession(sessionId);
+      } catch (e) {
+        if (!(e instanceof SourceMissingError)) throw e;
+        await rebuildFromArchive(this.#deps(), sessionId);
+        return;
+      }
       for (const [path, f] of this.#known) {
         try {
           if (sessionIdForFile(f) === sessionId) {

@@ -10,7 +10,7 @@ import { encodeGolden } from '@agent-observer/storage';
 import { describe, expect, it } from 'vitest';
 import { buildGolden, GOLDEN_DIR } from './helpers';
 
-const FIXTURES = ['subagent', 'compaction'];
+const FIXTURES = ['subagent', 'compaction', 'compaction-full'];
 
 describe('golden contract data', () => {
   for (const name of FIXTURES) {

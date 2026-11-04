@@ -11,36 +11,8 @@ import { arr, canonicalJson, num, type Obj, obj, str } from './json';
 import { COMPACTION_MISSING, defined, IGNORED_SYSTEM } from './rules';
 import { contentFlags, type ParserState, type RecordCtx } from './state';
 
-/** Returns true when the record ended a turn (SubagentStop in a subagent transcript). */
-export function attachmentRecord({ st, j, at, raw, out }: RecordCtx): boolean {
-  const a = obj(j.attachment) ?? {};
-  const type = str(a.type) ?? '';
-  if (type.startsWith('hook_')) {
-    const toolUseId = str(a.toolUseID);
-    const event = str(a.hookEvent) ?? str(a.hookName) ?? 'unknown';
-    out.push(
-      defined({
-        type: 'hook/run',
-        time: at,
-        raw,
-        event,
-        command: str(a.command),
-        decision: type === 'hook_success' ? undefined : type.slice('hook_'.length),
-        exitCode: num(a.exitCode),
-        durationMs: num(a.durationMs),
-        stdout: str(a.stdout) || str(a.content) || undefined,
-        stderr: str(a.stderr) || undefined,
-        nativeToolCallId: toolUseId?.startsWith('toolu_') ? toolUseId : undefined,
-      }),
-    );
-    if (st.isSubagent && event === 'SubagentStop' && st.inTurn) {
-      out.push({ type: 'turn/end', time: at, raw, status: 'completed' });
-      st.inTurn = false;
-      return true;
-    }
-    return false;
-  }
-  // Attachments that were rendered into the model context; others are bookkeeping.
+/** Attachments that were rendered into the model context (hook output too); others are bookkeeping. */
+function renderedAttachment({ st, j, at, raw, out }: RecordCtx): void {
   privateValues(j, st.privateValues);
   const rendered = (arr(j.rendered) ?? [])
     .map((r) => str(obj(r)?.content))
@@ -63,6 +35,40 @@ export function attachmentRecord({ st, j, at, raw, out }: RecordCtx): boolean {
       ],
     });
   }
+}
+
+/** Returns true when the record ended a turn (SubagentStop in a subagent transcript). */
+export function attachmentRecord(ctx: RecordCtx): boolean {
+  const { st, j, at, raw, out } = ctx;
+  const a = obj(j.attachment) ?? {};
+  const type = str(a.type) ?? '';
+  if (type.startsWith('hook_')) {
+    const toolUseId = str(a.toolUseID);
+    const event = str(a.hookEvent) ?? str(a.hookName) ?? 'unknown';
+    out.push(
+      defined({
+        type: 'hook/run',
+        time: at,
+        raw,
+        event,
+        command: str(a.command),
+        decision: type === 'hook_success' ? undefined : type.slice('hook_'.length),
+        exitCode: num(a.exitCode),
+        durationMs: num(a.durationMs),
+        stdout: str(a.stdout) || str(a.content) || undefined,
+        stderr: str(a.stderr) || undefined,
+        nativeToolCallId: toolUseId?.startsWith('toolu_') ? toolUseId : undefined,
+      }),
+    );
+    renderedAttachment(ctx);
+    if (st.isSubagent && event === 'SubagentStop' && st.inTurn) {
+      out.push({ type: 'turn/end', time: at, raw, status: 'completed' });
+      st.inTurn = false;
+      return true;
+    }
+    return false;
+  }
+  renderedAttachment(ctx);
   return false;
 }
 
@@ -82,9 +88,11 @@ export function systemRecord({ st, j, at, raw, out }: RecordCtx): boolean {
   if (sub === 'compact_boundary') {
     const m = obj(j.compactMetadata) ?? {};
     const trig = str(m.trigger);
-    const kept = arr(obj(m.preservedMessages)?.uuids)?.filter(
-      (x): x is string => typeof x === 'string',
-    );
+    const kept =
+      arr(obj(m.preservedMessages)?.uuids)?.filter((x): x is string => typeof x === 'string') ??
+      preservedSegment(st, obj(m.preservedSegment));
+    const preTokens = num(m.preTokens);
+    const postTokens = num(m.postTokens);
     out.push(
       defined({
         type: 'compaction/start',
@@ -95,12 +103,15 @@ export function systemRecord({ st, j, at, raw, out }: RecordCtx): boolean {
           : trig === 'auto'
             ? 'auto'
             : 'unknown') as CompactionTrigger,
-        preTokens: num(m.preTokens),
-        postTokens: num(m.postTokens),
+        preTokens,
+        postTokens,
         durationMs: num(m.durationMs),
         keptNativeIds: kept,
         shadowedUntilNativeId: str(j.logicalParentUuid),
-        missing: [...COMPACTION_MISSING],
+        missing:
+          preTokens === undefined && postTokens === undefined
+            ? [...COMPACTION_MISSING, 'tokens' as const]
+            : [...COMPACTION_MISSING],
       }),
     );
     st.compactionOpen = true;
@@ -134,6 +145,24 @@ export function systemRecord({ st, j, at, raw, out }: RecordCtx): boolean {
     json: scrubPrivate(j, privateValues(j, st.privateValues)),
   });
   return false;
+}
+
+/**
+ * Kept messages from `compactMetadata.preservedSegment` (head … tail along `parentUuid`) when the
+ * boundary has no `preservedMessages` list. Undefined when the chain cannot be walked.
+ */
+function preservedSegment(st: ParserState, seg: Obj | undefined): string[] | undefined {
+  const head = str(seg?.headUuid);
+  const tail = str(seg?.tailUuid);
+  if (!head || !tail) return undefined;
+  const out: string[] = [];
+  let at: string | undefined = tail;
+  while (at !== undefined && out.length < 100_000) {
+    out.push(at);
+    if (at === head) return out.reverse();
+    at = st.parents.get(at);
+  }
+  return undefined;
 }
 
 /** `api-request-shape`: remember the system prompt + tool definitions by shapeHash. */

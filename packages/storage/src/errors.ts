@@ -41,12 +41,28 @@ export class SourceMissingError extends StorageError {
   override readonly name: string = 'SourceMissingError';
   readonly sessionId: string;
   readonly paths: string[];
-  constructor(sessionId: string, paths: string[]) {
+  /**
+   * Why the raw archive could not stand in (design.md §5.4 step 6): `archive_gap` = a missing
+   * file's raw_chunks are empty, have a gap or end early; `no_archive` = nothing to replay.
+   */
+  readonly reason: 'missing' | 'archive_gap' | 'no_archive';
+  constructor(
+    sessionId: string,
+    paths: string[],
+    reason: 'missing' | 'archive_gap' | 'no_archive' = 'missing',
+  ) {
+    const why =
+      reason === 'archive_gap'
+        ? `source file(s) are missing and their raw archive has a gap or is incomplete`
+        : reason === 'no_archive'
+          ? 'no missing source file has a raw archive to replay'
+          : 'source file(s) are missing';
     super(
-      `session ${sessionId} was not rebuilt: ${paths.length} source file(s) are missing (${paths.join(', ')})`,
+      `session ${sessionId} was not rebuilt: ${paths.length > 0 ? `${paths.length} ` : ''}${why}${paths.length > 0 ? ` (${paths.join(', ')})` : ''}`,
     );
     this.sessionId = sessionId;
     this.paths = paths;
+    this.reason = reason;
   }
 }
 

@@ -159,6 +159,29 @@ describe('file task', () => {
     rmSync(root, { recursive: true, force: true });
   });
 
+  it('fills in a missing ctime on the next scan (databases migrated to 0004)', async () => {
+    const root = copyFixture('subagent');
+    const f = await mainFile(root);
+    const repo = new MemoryIngestRepo();
+    await ingestFile(deps(repo), f);
+    const cp = repo.files.get(f.path);
+    if (!cp) throw new Error('no checkpoint');
+    expect(cp.ctimeMs).not.toBeNull();
+    const ctime = cp.ctimeMs;
+    cp.ctimeMs = null; // as left by migration 0004
+    const n = repo.batches.length;
+    expect((await ingestFile(deps(repo), f)).outcome).toBe('unchanged');
+    expect(repo.files.get(f.path)?.ctimeMs).toBe(ctime);
+    const b = repo.batches.slice(n);
+    expect(b).toHaveLength(1);
+    expect(b[0]?.sessions).toEqual([]);
+    expect(b[0]?.file).toEqual({ fileId: cp.fileId, ctimeMs: ctime });
+    // Recorded once: the next scan writes nothing.
+    expect((await ingestFile(deps(repo), f)).outcome).toBe('unchanged');
+    expect(repo.batches).toHaveLength(n + 1);
+    rmSync(root, { recursive: true, force: true });
+  });
+
   it('records a half-line append without re-parsing', async () => {
     const root = copyFixture('subagent');
     const f = await mainFile(root);

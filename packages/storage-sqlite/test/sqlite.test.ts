@@ -55,6 +55,40 @@ describe('sqlite storage', () => {
     expect(fts).toBeDefined();
   });
 
+  it('upgrades a v4 database to the current schema, keeping its rows', async () => {
+    const path = join(tmp(), 'v4.db');
+    const s = await createSqliteStorage({ path });
+    await s.migrate();
+    await s.close();
+    // Turn it back into what M1 (schema v4) left behind.
+    const db = new DatabaseSync(path);
+    db.exec(`DROP INDEX ctx_dropped; DROP INDEX ctx_raw;
+      ALTER TABLE context_items DROP COLUMN raw_file_id;
+      ALTER TABLE context_items DROP COLUMN raw_line;
+      ALTER TABLE context_items DROP COLUMN raw_offset;
+      ALTER TABLE context_items DROP COLUMN raw_len;
+      DELETE FROM schema_migrations WHERE version > 4;
+      INSERT INTO sessions(id, agent, native_id, root_session_id, adapter_version)
+        VALUES ('claude:00000000-0000-4000-8000-000000000001', 'claude-code', 'n', 'claude:00000000-0000-4000-8000-000000000001', 1);
+      INSERT INTO context_items(session_id, seq, epoch, kind, added_step_seq)
+        VALUES ('claude:00000000-0000-4000-8000-000000000001', 0, 0, 'message', 0);`);
+    db.close();
+    const up = await createSqliteStorage({ path });
+    await up.migrate();
+    await up.close();
+    const check = new DatabaseSync(path, { readOnly: true });
+    const v = check.prepare('SELECT max(version) AS v FROM schema_migrations').get() as {
+      v: number;
+    };
+    expect(v.v).toBe(SCHEMA_VERSION);
+    const cols = (
+      check.prepare('PRAGMA table_info(context_items)').all() as { name: string }[]
+    ).map((c) => c.name);
+    expect(cols).toEqual(expect.arrayContaining(['raw_file_id', 'raw_offset']));
+    expect(check.prepare('SELECT count(*) AS n FROM context_items').get()).toEqual({ n: 1 });
+    check.close();
+  });
+
   it('refuses a database created by another application without modifying it', async () => {
     const path = join(tmp(), 'foreign.db');
     const db = new DatabaseSync(path);

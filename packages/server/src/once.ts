@@ -48,6 +48,8 @@ export function runIngestOnce(config: ResolvedConfig): Promise<OnceReport> {
     const r = await c.scanOnce();
     const outcomes: OnceReport['outcomes'] = {};
     for (const x of r.results) outcomes[x.outcome] = (outcomes[x.outcome] ?? 0) + 1;
+    // Sessions whose missing sources were re-imported from the raw archive (design.md §5.4.6).
+    if (r.archiveRebuilt > 0) outcomes.rebuilt = (outcomes.rebuilt ?? 0) + r.archiveRebuilt;
     const sessions = new Set(r.results.map((x) => x.sessionId).filter(Boolean)).size;
     return { files: r.files, outcomes, errors, sessions, ms: Date.now() - t0 };
   });
@@ -67,10 +69,11 @@ export function runRebuild(config: ResolvedConfig, session?: string): Promise<On
         await c.rebuild(id);
         outcomes.rebuilt = (outcomes.rebuilt ?? 0) + 1;
       } catch (e) {
-        // Sessions with missing source files are not rebuilt in M1 (design.md §5.4.6).
+        // A missing source file whose raw archive has a gap cannot be rebuilt (design.md §5.4.6).
         if (!(e instanceof SourceMissingError)) throw e;
         outcomes.skipped = (outcomes.skipped ?? 0) + 1;
-        errors.push(e.message);
+        // The startup check may already have reported the same session.
+        if (!errors.includes(e.message)) errors.push(e.message);
       }
     }
     return { files: scan.files, outcomes, errors, sessions: ids.length, ms: Date.now() - t0 };

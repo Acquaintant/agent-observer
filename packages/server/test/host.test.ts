@@ -1,3 +1,4 @@
+import { DatabaseSync } from 'node:sqlite';
 /** Writer lock, worker restart and rebuild refusal (architecture.md §4, design.md §5.4.6). */
 
 import { spawn } from 'node:child_process';
@@ -8,6 +9,7 @@ import {
   mkdtempSync,
   readdirSync,
   rmSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
@@ -16,6 +18,7 @@ import { dirname, join, relative } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
 import { type ResolvedConfig, resolveConfig } from '../src/config';
+import { runDoctor } from '../src/doctor';
 import { IngestHost } from '../src/ingest-host';
 import { runIngestOnce, runRebuild } from '../src/once';
 import { acquireWriterLock, WriterLockError } from '../src/writer-lock';
@@ -81,6 +84,19 @@ describe('writer lock', () => {
     const l = acquireWriterLock(db);
     // Now it is held by this process: a second attempt is refused and names the lock file.
     expect(() => acquireWriterLock(db)).toThrow(`(lock ${db}.writer.lock)`);
+    l.release();
+    expect(existsSync(`${db}.writer.lock`)).toBe(false);
+  });
+
+  it('recognises its own lock through a symlinked directory or a relative path', () => {
+    const dir = tmp();
+    const db = join(dir, 'linked.db');
+    const alias = join(tmp(), 'alias');
+    symlinkSync(dir, alias);
+    const l = acquireWriterLock(db);
+    // Same database, different spelling: still held by this process, so refused (not stale).
+    expect(() => acquireWriterLock(join(alias, 'linked.db'))).toThrow(WriterLockError);
+    expect(() => acquireWriterLock(relative(process.cwd(), db))).toThrow(WriterLockError);
     l.release();
     expect(existsSync(`${db}.writer.lock`)).toBe(false);
   });
@@ -160,7 +176,7 @@ describe('writer lock under contention', () => {
 });
 
 describe('rebuild', () => {
-  it('skips sessions whose source files are missing, keeping their data', async () => {
+  it('rebuilds sessions whose source files are missing from the raw archive', async () => {
     const root = tmp();
     copyTree(join(FIXTURES, 'subagent'), root);
     const db = join(tmp(), 'observer.db');
@@ -173,8 +189,40 @@ describe('rebuild', () => {
     rmSync(join(root, main));
     const id = `claude:${main.split('/').at(-1)?.replace('.jsonl', '')}`;
     const r = await runRebuild(cfg, id);
-    expect(r.outcomes).toEqual({ skipped: 1 });
-    expect(r.errors.join()).toMatch(/source file\(s\) are missing/);
+    expect(r.outcomes).toEqual({ rebuilt: 1 });
+    expect(r.errors).toEqual([]);
+  });
+
+  it('counts archive rebuilds in ingest --once and reports sessions that cannot be rebuilt', async () => {
+    const root = tmp();
+    copyTree(join(FIXTURES, 'subagent'), root);
+    const db = join(tmp(), 'observer.db');
+    const cfg = config(root, db);
+    await runIngestOnce(cfg);
+    // Every transcript (main and subagents: one session each) is deleted.
+    const mains = readdirSync(root, { recursive: true, encoding: 'utf8' }).filter((p) =>
+      p.endsWith('.jsonl'),
+    );
+    expect(mains.length).toBeGreaterThan(1);
+    for (const m of mains) rmSync(join(root, m));
+    await runIngestOnce(cfg); // marks them missing
+    // An adapter bump; one archive loses its first chunk.
+    const sqlite = new DatabaseSync(db);
+    sqlite.exec('UPDATE files SET adapter_version = 1');
+    const gap = sqlite
+      .prepare("SELECT id, path FROM files WHERE status = 'missing' ORDER BY id LIMIT 1")
+      .get() as { id: number; path: string };
+    sqlite.exec(`DELETE FROM raw_chunks WHERE file_id = ${gap.id} AND start_offset = 0`);
+    sqlite.close();
+    const checks = await runDoctor(cfg);
+    const blocked = checks.filter((c) => c.name === 'cannot rebuild');
+    expect(blocked).toHaveLength(1);
+    expect(blocked[0]?.detail).toContain('raw archive');
+    const r = await runIngestOnce(cfg);
+    const missing = mains.length;
+    expect(r.outcomes.rebuilt).toBe(missing - 1);
+    expect(r.errors).toEqual([expect.stringMatching(/raw archive has a gap/)]);
+    expect(r.errors[0]).toContain(gap.path);
   });
 });
 

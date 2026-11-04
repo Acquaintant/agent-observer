@@ -712,18 +712,26 @@ async function writeRows(db: Db, b: IngestBatch, now: number): Promise<void> {
       .execute();
   }
 
+  // Compaction row ids, looked up once per (session, seq) in this batch.
+  const compactionIds = new Map<string, number | null>();
+  const compactionIdOf = async (sessionId: string, seq: number): Promise<number | null> => {
+    const k = `${sessionId}#${seq}`;
+    if (!compactionIds.has(k)) {
+      const r = await db
+        .selectFrom('compactions')
+        .select('id')
+        .where('session_id', '=', sessionId)
+        .where('seq', '=', seq)
+        .executeTakeFirst();
+      compactionIds.set(k, r?.id ?? null);
+    }
+    return compactionIds.get(k) ?? null;
+  };
   for (const i of b.contextItems) {
     const compactionId =
       i.droppedByCompactionSeq === undefined
         ? null
-        : ((
-            await db
-              .selectFrom('compactions')
-              .select('id')
-              .where('session_id', '=', i.sessionId)
-              .where('seq', '=', i.droppedByCompactionSeq)
-              .executeTakeFirst()
-          )?.id ?? null);
+        : await compactionIdOf(i.sessionId, i.droppedByCompactionSeq);
     await db
       .insertInto('context_items')
       .values({
@@ -737,6 +745,7 @@ async function writeRows(db: Db, b: IngestBatch, now: number): Promise<void> {
         added_step_seq: i.addedStepSeq,
         dropped_step_seq: i.droppedStepSeq ?? null,
         dropped_by_compaction_id: compactionId,
+        ...rawCols(i.raw),
       })
       .onConflict((oc) =>
         oc
@@ -751,6 +760,10 @@ async function writeRows(db: Db, b: IngestBatch, now: number): Promise<void> {
               'added_step_seq',
               'dropped_step_seq',
               'dropped_by_compaction_id',
+              'raw_file_id',
+              'raw_line',
+              'raw_offset',
+              'raw_len',
             ]),
           ),
       )
@@ -1126,7 +1139,43 @@ export class SqliteIngestRepository implements IngestRepository {
     });
   }
 
-  rebuildSession(sessionId: SessionId, opts: { discardRawOf?: number } = {}): Promise<void> {
+  async readRawArchive(fileId: number): Promise<Uint8Array | null> {
+    const f = await this.#db
+      .selectFrom('files')
+      .select('committed_offset')
+      .where('id', '=', fileId)
+      .executeTakeFirst();
+    if (!f) return null;
+    const chunks = await this.#db
+      .selectFrom('raw_chunks')
+      .select(['start_offset', 'end_offset', 'codec', 'data'])
+      .where('file_id', '=', fileId)
+      .orderBy('start_offset')
+      .execute();
+    // The archive's own extent, never committed_offset: a rebuild resets that to 0 (and an
+    // interrupted one leaves a prefix), while the chunks still hold the whole file.
+    let end = 0;
+    for (const c of chunks) {
+      if (c.start_offset > end) return null; // gap
+      end = Math.max(end, c.end_offset);
+    }
+    if (end === 0 || end < f.committed_offset) return null;
+    const out = new Uint8Array(end);
+    let at = 0;
+    for (const c of chunks) {
+      if (c.end_offset <= at) continue;
+      const data = decode(c.codec, c.data);
+      const from = at - c.start_offset;
+      out.set(data.subarray(from, from + (c.end_offset - at)), at);
+      at = c.end_offset;
+    }
+    return out;
+  }
+
+  rebuildSession(
+    sessionId: SessionId,
+    opts: { discardRawOf?: number; fromArchive?: boolean } = {},
+  ): Promise<void> {
     const now = this.#now();
     return writeTx(this.#db, async (db) => {
       const missing = await db
@@ -1139,7 +1188,7 @@ export class SqliteIngestRepository implements IngestRepository {
           db.selectFrom('session_files').select('file_id').where('session_id', '=', sessionId),
         )
         .execute();
-      if (missing.length > 0) {
+      if (missing.length > 0 && !opts.fromArchive) {
         throw new SourceMissingError(
           sessionId,
           missing.map((m) => m.path),
@@ -1167,7 +1216,8 @@ export class SqliteIngestRepository implements IngestRepository {
           resume_offset: 0,
           resume_line: 0,
           adapter_version: 0,
-          status: 'active',
+          // Missing files are re-imported from the raw archive and stay missing.
+          status: sql`CASE WHEN status = 'missing' THEN 'missing' ELSE 'active' END`,
           last_error: null,
         })
         .where(

@@ -336,9 +336,13 @@ CREATE TABLE context_items(  -- 上下文窗口模型：回答"第 N 步看到�
   added_step_seq          INTEGER NOT NULL,   -- 第一个包含它的请求
   dropped_step_seq        INTEGER,            -- 第一个不再包含它的请求
   dropped_by_compaction_id INTEGER REFERENCES compactions(id),
+  raw_file_id INTEGER, raw_line INTEGER, raw_offset INTEGER, raw_len INTEGER,  -- 产生这一条的记录（0005）
   PRIMARY KEY (session_id, seq)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX ctx_epoch ON context_items(session_id, epoch, seq);
+CREATE INDEX ctx_dropped ON context_items(dropped_by_compaction_id)
+  WHERE dropped_by_compaction_id IS NOT NULL;
+CREATE INDEX ctx_raw ON context_items(raw_file_id, raw_offset);
 
 -- 全文检索：contentless FTS5，trigram 分词支持中文和代码片段
 -- rowid = content_blocks.id，或 tool_calls.id + 2^40

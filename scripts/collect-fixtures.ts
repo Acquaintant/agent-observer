@@ -10,8 +10,14 @@
  *   --out <dir>                default <repo>/fixtures
  *   --claude-compaction <uuid> pick this Claude session for the compaction fixture
  *   --claude-subagent <uuid>   pick this Claude session for the subagent fixture
+ *   --claude-compaction-full <uuid>
+ *                              pick this Claude session for the compaction-full fixture (the
+ *                              whole transcript, so the pre-compaction context is complete)
+ *   --only <agent/name,...>    write only these fixtures (e.g. claude-code/compaction-full);
+ *                              the others are neither selected nor rewritten
  *   --codex <uuid>             pick this Codex thread for the Codex fixture
  *   --max-bytes <n>            size budget per fixture (default 2000000)
+ *   --max-full-bytes <n>       size budget of compaction-full (default 3000000)
  *   --dry-run                  select and verify, but write nothing
  *
  * Environment:
@@ -25,6 +31,11 @@
  * its JSON shape must match the original and no sensitive needle (home path, user name, host
  * name, git e-mail, cwd values, account ids, e-mails, secret-shaped strings found in the input)
  * may survive. Any failure aborts before anything is written.
+ *
+ * compaction-full keeps every line of the transcript except `api-request-blob` records (request
+ * message-chain blobs the adapter ignores) and shortens inline base64 media payloads to 64
+ * characters before redaction, so a whole session with screenshots fits the budget. The smallest
+ * eligible session (with a compact boundary and its summary) is chosen unless one is given.
  */
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -56,7 +67,8 @@ const LIVE_WINDOW_MS = 15 * 60 * 1000;
 
 const USAGE = `usage: node scripts/collect-fixtures.ts [--claude-root <dir>] [--codex-root <dir>]...
        [--out <dir>] [--claude-compaction <uuid>] [--claude-subagent <uuid>] [--codex <uuid>]
-       [--max-bytes <n>] [--dry-run]
+       [--claude-compaction-full <uuid>] [--only <agent/name,...>]
+       [--max-bytes <n>] [--max-full-bytes <n>] [--dry-run]
 The placeholder salt is read from the FIXTURE_SALT environment variable only (there is no --salt).`;
 
 function parseCli() {
@@ -72,8 +84,11 @@ function parseCli() {
         out: { type: 'string', default: join(REPO, 'fixtures') },
         'claude-compaction': { type: 'string' },
         'claude-subagent': { type: 'string' },
+        'claude-compaction-full': { type: 'string' },
         codex: { type: 'string' },
+        only: { type: 'string' },
         'max-bytes': { type: 'string', default: '2000000' },
+        'max-full-bytes': { type: 'string', default: '3000000' },
         'dry-run': { type: 'boolean', default: false },
       },
     }).values;
@@ -85,6 +100,15 @@ function parseCli() {
 
 const args = parseCli();
 const MAX_BYTES = Number(args['max-bytes']);
+const MAX_FULL_BYTES = Number(args['max-full-bytes']);
+const ONLY = args.only
+  ? new Set(
+      args.only
+        .split(',')
+        .map((x) => x.trim())
+        .filter(Boolean),
+    )
+  : null;
 /** Salt for deterministic placeholders; never written anywhere. Random when not given. */
 const SALT = process.env.FIXTURE_SALT;
 
@@ -102,6 +126,8 @@ interface SourceFile {
   lines: string[];
   window: Window;
   kind: 'claude-main' | 'claude-subagent' | 'claude-meta' | 'codex';
+  /** Applied to each parsed record before redaction (and before the shape / leak checks). */
+  transform?: (rec: Rec) => Rec;
 }
 
 interface Fixture {
@@ -113,6 +139,10 @@ interface Fixture {
   sessions: string[];
   /** Claude project directory name (sensitive; replaced by a canonical `project-N`). */
   projectDir?: string;
+  /** Size budget of this fixture (default MAX_BYTES). */
+  maxBytes?: number;
+  /** Extra README notes. */
+  notes?: string[];
 }
 
 function log(msg: string): void {
@@ -234,6 +264,98 @@ function selectClaudeCompaction(sessions: ClaudeSession[], want?: string): Fixtu
     };
   }
   return null;
+}
+
+/** Inline base64 media shorter than this is kept as is. */
+const MEDIA_KEEP_CHARS = 256;
+/** Length a longer base64 payload is cut to (a multiple of 4, so it still decodes). */
+const MEDIA_SHRUNK_CHARS = 64;
+const BASE64_RE = /^[A-Za-z0-9+/=]+$/;
+
+/**
+ * Shortens inline base64 media (`source.data` of image / document blocks, `toolUseResult.file
+ * .base64`) in place. Only the payload length changes; the record shape stays the same.
+ */
+function shrinkMedia(rec: Rec): Rec {
+  const visit = (v: unknown): void => {
+    if (Array.isArray(v)) {
+      v.forEach(visit);
+      return;
+    }
+    if (v === null || typeof v !== 'object') return;
+    const o = v as Rec;
+    for (const [k, x] of Object.entries(o)) {
+      if (
+        (k === 'data' || k === 'base64') &&
+        typeof x === 'string' &&
+        x.length > MEDIA_KEEP_CHARS &&
+        BASE64_RE.test(x.slice(0, 4096))
+      ) {
+        o[k] = x.slice(0, MEDIA_SHRUNK_CHARS);
+      } else visit(x);
+    }
+  };
+  visit(rec);
+  return rec;
+}
+
+/** Every line except `api-request-blob` records, as contiguous ranges. */
+function withoutRequestBlobs(recs: (Rec | null)[]): [number, number][] {
+  const ranges: [number, number][] = [];
+  recs.forEach((r, i) => {
+    if (r?.type === 'api-request-blob') return;
+    const last = ranges.at(-1);
+    if (last && last[1] === i - 1) last[1] = i;
+    else ranges.push([i, i]);
+  });
+  return ranges;
+}
+
+/** The smallest whole Claude session with a compaction (boundary + summary) that fits. */
+function selectClaudeCompactionFull(sessions: ClaudeSession[], want?: string): Fixture | null {
+  const candidates: { s: ClaudeSession; lines: string[]; w: Window; bytes: number }[] = [];
+  for (const s of sessions) {
+    if (want ? s.uuid !== want : claudeIsRecent(s)) continue;
+    if (!readFileSync(s.path, 'utf8').includes('"compact_boundary"')) continue;
+    const lines = readLines(s.path);
+    const recs = lines.map(parseLine);
+    const b = recs.findIndex((r) => r?.type === 'system' && r.subtype === 'compact_boundary');
+    if (b < 0 || !recs.slice(b + 1, b + 5).some((r) => r?.isCompactSummary === true)) continue;
+    const w: Window = {
+      ranges: withoutRequestBlobs(recs),
+      note: 'the whole transcript except `api-request-blob` records; inline base64 media shortened',
+    };
+    const bytes = byteLength(
+      windowLines(lines, w).map((l) => {
+        const r = parseLineLossless(l);
+        return r ? JSON.stringify(shrinkMedia(r)) : l;
+      }),
+    );
+    if (bytes > MAX_FULL_BYTES) {
+      log(`claude compaction-full: ${s.uuid} is ${bytes} bytes after trimming, skipping`);
+      continue;
+    }
+    candidates.push({ s, lines, w, bytes });
+  }
+  candidates.sort((a, b) => a.bytes - b.bytes);
+  const c = candidates[0];
+  if (!c) return null;
+  return {
+    name: 'compaction-full',
+    agent: 'claude-code',
+    title:
+      'Whole Claude Code session with an automatic compaction (complete pre-compaction context)',
+    sessions: [c.s.uuid],
+    projectDir: c.s.projectDir,
+    maxBytes: MAX_FULL_BYTES,
+    notes: [
+      '`api-request-blob` records were dropped (the adapter ignores them); every other record of the session is present, so the context before the compaction is complete.',
+      `Inline base64 media longer than ${MEDIA_KEEP_CHARS} characters (\`source.data\`, \`toolUseResult.file.base64\`) was cut to ${MEDIA_SHRUNK_CHARS} characters before redaction, so image blocks are much smaller than in the original. Image token estimates come from the dimensions in the image header (PNG, GIF and WebP headers fit in the 64 characters that are kept; JPEG falls back to a flat estimate), so they are not affected.`,
+    ],
+    files: [
+      { outPath: '', lines: c.lines, window: c.w, kind: 'claude-main', transform: shrinkMedia },
+    ],
+  };
 }
 
 function selectClaudeSubagent(sessions: ClaudeSession[], want?: string): Fixture | null {
@@ -567,7 +689,8 @@ function redactFixture(fx: Fixture, redactor: FixtureRedactor, problems: string[
     const outLines: string[] = [];
     const src = windowLines(f.lines, f.window);
     src.forEach((line, i) => {
-      const rec = parseLineLossless(line);
+      const parsed = parseLineLossless(line);
+      const rec = parsed && f.transform ? f.transform(parsed) : parsed;
       if (!rec) {
         problems.push(
           `${fx.agent}/${fx.name}: line ${i} of ${f.outPath || 'main'} is not a JSON object`,
@@ -811,6 +934,7 @@ function readme(o: Output, cov: Record<string, unknown>): string {
     '- Text content, paths, account ids and secrets are replaced by same-length placeholders; ids, hashes, timestamps, numbers, model names and record structure are original.',
     '- Lines outside the window were dropped, so references to records before the window (e.g. `parentUuid`, `api-request.base`, preserved-message uuids) may dangle.',
     '- Embedded JSON strings (e.g. Codex `arguments`) are re-serialised and may differ in whitespace from the original.',
+    ...(o.fixture.notes ?? []).map((n) => `- ${n}`),
     '',
   );
   return out.join('\n');
@@ -830,6 +954,10 @@ Layout mirrors the agents' own directories so the source layer can be pointed at
 - \`codex/<fixture>/sessions/YYYY/MM/DD/rollout-*.jsonl\`
 
 Each fixture has a \`README.md\` (what it covers) and a \`fixture.json\` (the same, machine-readable).
+\`--only claude-code/compaction-full\` (comma-separated) selects and writes just the named fixtures and
+leaves the others untouched. \`claude-code/compaction-full\` is a whole session (every record except
+\`api-request-blob\`, inline base64 media shortened), so the context before its compaction is complete;
+\`claude-code/compaction\` is a window around the same compaction.
 
 ## Redaction
 
@@ -847,7 +975,9 @@ unless the string is structural:
   \`mcp__\` prefix;
 - inside content (tool inputs/outputs, embedded JSON, file contents) numbers are scrambled
   (same digit count) and field names are scrambled unless they are built-in tool parameters;
-- canonical placeholders that do not keep the original length: e-mails → \`userN@example.com\`,
+- canonical placeholders that do not keep the original length: e-mails → \`userN@example.com\`
+  (one placeholder per address, case-insensitive, whether it appears bare, inside text or inside
+  a sentence stored in an e-mail field such as Claude's \`session_context.userEmail\`),
   hosts → \`host-N.example\`, git remotes → \`owner-N/repo-N\`, home directories → \`userN\`,
   Claude project directories → \`project-N\`, personal names (every git \`user.name\`) →
   \`User N\`, URL schemes other than http(s)/file/ws/ssh/git/… → \`scheme-N\`.
@@ -870,15 +1000,22 @@ function main(): number {
   const codex = discoverCodex(args['codex-root'] as string[]);
   log(`found ${claude.length} Claude sessions, ${codex.size} Codex rollouts`);
 
+  const wanted = (name: string) => ONLY === null || ONLY.has(name);
   const fixtures = [
-    selectClaudeCompaction(claude, args['claude-compaction']),
-    selectClaudeSubagent(claude, args['claude-subagent']),
-    selectCodex(codex, args.codex),
-  ].filter((f): f is Fixture => {
-    return f !== null;
-  });
+    wanted('claude-code/compaction')
+      ? selectClaudeCompaction(claude, args['claude-compaction'])
+      : null,
+    wanted('claude-code/subagent') ? selectClaudeSubagent(claude, args['claude-subagent']) : null,
+    wanted('codex/subagent-compaction') || wanted('codex/compaction')
+      ? selectCodex(codex, args.codex)
+      : null,
+    wanted('claude-code/compaction-full')
+      ? selectClaudeCompactionFull(claude, args['claude-compaction-full'])
+      : null,
+  ].filter((f): f is Fixture => f !== null && wanted(`${f.agent}/${f.name}`));
   for (const f of fixtures) log(`selected ${f.agent}/${f.name}: ${f.sessions.join(', ')}`);
-  if (fixtures.length < 3) log('warning: not every fixture kind could be selected');
+  const expected = ONLY?.size ?? 4;
+  if (fixtures.length < expected) log('warning: not every fixture kind could be selected');
 
   const redactor = SALT !== undefined ? new FixtureRedactor(SALT) : new FixtureRedactor();
   redactor.addNames(gitUserNames());
@@ -909,7 +1046,8 @@ function main(): number {
           `${resolveOutPath(o, f)}: ${secrets.length} secret-shaped token(s), e.g. ${secrets[0]?.masked}`,
         );
       }
-      if (f.bytes > MAX_BYTES) problems.push(`${resolveOutPath(o, f)} exceeds the size budget`);
+      if (f.bytes > (o.fixture.maxBytes ?? MAX_BYTES))
+        problems.push(`${resolveOutPath(o, f)} exceeds the size budget`);
     }
   }
   log(`redaction: ${JSON.stringify(redactor.stats)}; ${needles.size} sensitive needles checked`);

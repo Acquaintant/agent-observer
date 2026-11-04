@@ -72,7 +72,8 @@ function masked(c: Context): readonly string[] {
 }
 
 function json(c: Context, value: unknown, status: Status = 200): Response {
-  return c.json(scrubPrivate(value, masked(c)) as object, status);
+  // Identifier fields are masked for whole account values only, so ids and links keep working.
+  return c.json(scrubPrivate(value, masked(c), { keepIds: true }) as object, status);
 }
 
 function fail(c: Context, status: Exclude<Status, 200>, code: string, message: string): Response {
@@ -84,7 +85,7 @@ function int(v: string | undefined, name: string, def?: number): number {
     if (def === undefined) throw new BadRequest(`missing ${name}`);
     return def;
   }
-  const n = Number(v);
+  const n = /^\d{1,15}$/.test(v) ? Number(v) : Number.NaN;
   if (!Number.isSafeInteger(n) || n < 0)
     throw new BadRequest(`${name} must be a non-negative integer`);
   return n;

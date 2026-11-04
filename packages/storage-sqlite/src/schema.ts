@@ -271,7 +271,7 @@ export interface CompactionsTable extends RawCols {
   missing_fields: NText;
 }
 
-export interface ContextItemsTable {
+export interface ContextItemsTable extends RawCols {
   session_id: string;
   seq: Int;
   epoch: Int;

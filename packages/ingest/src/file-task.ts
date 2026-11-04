@@ -27,14 +27,19 @@ import {
   type SessionStatus,
 } from '@agent-observer/model';
 import {
+  classifyClaudePath,
   classifyFileChange,
   hasCompleteLine,
   headHash,
+  headHashOf,
   type LineChunk,
+  linesFromBytes,
+  type ReadOptions,
   readLines,
   statFile,
   statUnchanged,
   tailFingerprint,
+  tailFingerprintOf,
 } from '@agent-observer/source';
 import {
   type ChangeSet,
@@ -180,6 +185,20 @@ function rawChunksOf(
   ];
 }
 
+/**
+ * A checkpoint without `ctime_ms` (written before migration 0004, or by a path that did not
+ * record it) matches any ctime in `statUnchanged`; record the current one so later chmod-only
+ * changes are noticed. Checkpoint-only: no rows, no revision bump.
+ */
+async function recordMissingCtime(
+  repo: IngestRepository,
+  cp: FileCheckpoint,
+  stat: { ctimeMs: number },
+): Promise<void> {
+  if (cp.ctimeMs !== null) return;
+  await repo.commitBatch(emptyBatch({ fileId: cp.fileId, ctimeMs: stat.ctimeMs }));
+}
+
 /** Ingests whatever is new in `file`; never throws for per-file problems (architecture.md §7). */
 export async function ingestFile(
   deps: FileTaskDeps,
@@ -238,6 +257,7 @@ export async function ingestFile(
     (cp.status === 'active' || cp.status === 'error') &&
     statUnchanged(cp, stat)
   ) {
+    await recordMissingCtime(repo, cp, stat);
     return { outcome: 'unchanged', fileId, sessionId, batches: 0, lines: 0 };
   }
   try {
@@ -247,6 +267,7 @@ export async function ingestFile(
     const tail = await tailFingerprint(file.path, cp.committedOffset);
     const change = classifyFileChange(cp, stat, { headHash: head, tailFp: tail });
     if (change === 'unchanged' && !stale && !reappeared && cp.status !== 'error') {
+      await recordMissingCtime(repo, cp, stat);
       return { outcome: 'unchanged', fileId, sessionId, batches: 0, lines: 0 };
     }
     if (
@@ -321,11 +342,22 @@ async function run(
   sessionId: SessionId,
   stat: { dev: number; ino: number; size: number; mtimeMs: number; ctimeMs: number },
   now: () => number,
+  /** Re-import from the raw archive (the source file is gone) instead of reading the file. */
+  archive?: Uint8Array,
 ): Promise<{ batches: number; lines: number }> {
   const repo = deps.repo;
   const fileId = cp.fileId;
-  const archiveRaw = adapter.agent === 'claude-code';
-  const status = deps.statusFor?.(file, sessionId) ?? 'ended';
+  const archiveRaw = adapter.agent === 'claude-code' && archive === undefined;
+  const lines$ = (o: ReadOptions): AsyncIterable<LineChunk> | Iterable<LineChunk> =>
+    archive ? linesFromBytes(archive, o) : readLines(file.path, o);
+  const head = async (end: number) =>
+    archive ? headHashOf(archive, end) : headHash(file.path, end);
+  const tail = async (end: number) =>
+    archive ? tailFingerprintOf(archive, end) : tailFingerprint(file.path, end);
+  // An archive replay keeps the session `source_missing` from its first batch on.
+  const status: SessionStatus = archive
+    ? 'source_missing'
+    : (deps.statusFor?.(file, sessionId) ?? 'ended');
 
   // A cached state continues where it stopped: at the committed end (its flush emitted nothing,
   // so no rows depend on a premature flush) or at the resume point.
@@ -338,7 +370,7 @@ async function run(
   if (!state || !cached) {
     state = newState(file, adapter, fileId, sessionId);
     if (cp.resumeOffset > 0) {
-      for await (const chunk of readLines(file.path, {
+      for await (const chunk of lines$({
         fileId,
         offset: 0,
         line: 0,
@@ -380,14 +412,16 @@ async function run(
         size: last.size,
         mtimeMs: last.mtimeMs,
         ctimeMs: last.ctimeMs,
-        headHash: await headHash(file.path, pending.end),
+        headHash: await head(pending.end),
         committedOffset: pending.end,
         committedLine: pending.endLine,
         resumeOffset: Math.min(safe.offset, pending.end),
         resumeLine: Math.min(safe.line, pending.endLine),
-        tailFp: await tailFingerprint(file.path, pending.end),
-        adapterVersion: adapter.version,
-        status: 'active',
+        tailFp: await tail(pending.end),
+        // An archive replay stays stale (version 0) until its last batch: if it is interrupted,
+        // the next start sees an outdated missing file and replays the archive again.
+        adapterVersion: archive && !final ? 0 : adapter.version,
+        status: archive ? 'missing' : 'active',
         lastError:
           parseErrors > 0
             ? `${parseErrors} unparsable line(s), first at line ${firstErrorLine}`
@@ -410,7 +444,7 @@ async function run(
     batcher.reset();
   };
 
-  for await (const chunk of readLines(file.path, {
+  for await (const chunk of lines$({
     fileId,
     offset: state.offset,
     line: state.line,
@@ -444,4 +478,70 @@ async function run(
     deps.cache?.set(file.path, state);
   }
   return { batches, lines };
+}
+
+/**
+ * Re-imports a session whose source files are gone from the raw archive (design.md §5.4 step 6),
+ * e.g. after an adapter upgrade. Every file of the session must be a Claude file whose archive
+ * covers `[0, committed_offset)` without a gap; otherwise `SourceMissingError` is thrown and
+ * nothing changes. Files that still exist are re-read from disk as usual.
+ */
+export async function rebuildFromArchive(
+  deps: FileTaskDeps,
+  sessionId: SessionId,
+): Promise<FileTaskResult[]> {
+  const repo = deps.repo;
+  const now = deps.now ?? Date.now;
+  const adapters = deps.adapters ?? DEFAULT_ADAPTERS;
+  const files: {
+    cp: FileCheckpoint;
+    file: DiscoveredFile;
+    adapter: Adapter;
+    bytes?: Uint8Array;
+  }[] = [];
+  for (const cp of await repo.listFiles({ agent: 'claude-code' })) {
+    if (cp.status === 'superseded') continue;
+    const file = classifyClaudePath(cp.rootPath, cp.path);
+    if (!file) continue;
+    let id: SessionId;
+    try {
+      id = sessionIdForFile(file);
+    } catch {
+      continue;
+    }
+    if (id !== sessionId) continue;
+    const adapter = adapters.find((a) => a.matches(file));
+    if (!adapter) continue;
+    if (cp.status !== 'missing') {
+      files.push({ cp, file, adapter });
+      continue;
+    }
+    const bytes = await repo.readRawArchive(cp.fileId);
+    if (!bytes) throw new SourceMissingError(sessionId, [cp.path], 'archive_gap');
+    files.push({ cp, file, adapter, bytes });
+  }
+  if (!files.some((f) => f.bytes)) throw new SourceMissingError(sessionId, [], 'no_archive');
+  await repo.rebuildSession(sessionId, { fromArchive: true });
+  const out: FileTaskResult[] = [];
+  for (const f of files) {
+    deps.cache?.delete(f.file.path);
+    if (!f.bytes) {
+      out.push(await ingestFile(deps, f.file));
+      continue;
+    }
+    const cp = (await repo.getFileCheckpoint(f.file.path)) ?? f.cp;
+    const stat = {
+      dev: f.cp.dev ?? 0,
+      ino: f.cp.ino ?? 0,
+      size: f.cp.size,
+      mtimeMs: f.cp.mtimeMs ?? 0,
+      ctimeMs: f.cp.ctimeMs ?? 0,
+    };
+    const { cache: _cache, ...uncached } = deps;
+    const r = await run(uncached, f.adapter, f.file, cp, sessionId, stat, now, f.bytes);
+    // The batches carried the assembler's liveness; the session stays `source_missing`.
+    await repo.markFileMissing(cp.fileId);
+    out.push({ ...r, outcome: 'rebuilt', fileId: cp.fileId, sessionId });
+  }
+  return out;
 }

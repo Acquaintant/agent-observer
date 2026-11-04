@@ -11,6 +11,7 @@ import { archive } from './0001_archive';
 import { derived } from './0002_derived';
 import { search } from './0003_search';
 import { ctime } from './0004_ctime';
+import { contextItems } from './0005_context_items';
 
 export interface NamedMigration {
   version: number;
@@ -23,6 +24,7 @@ export const MIGRATIONS: readonly NamedMigration[] = [
   { version: 2, name: '0002_derived', migration: derived },
   { version: 3, name: '0003_search', migration: search },
   { version: 4, name: '0004_ctime', migration: ctime },
+  { version: 5, name: '0005_context_items', migration: contextItems },
 ];
 
 export const SCHEMA_VERSION: number = MIGRATIONS.length;

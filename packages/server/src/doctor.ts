@@ -2,7 +2,8 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, join } from 'node:path';
-import { discoverClaude } from '@agent-observer/source';
+import { DEFAULT_ADAPTERS, sessionIdForFile } from '@agent-observer/ingest';
+import { classifyClaudePath, discoverClaude } from '@agent-observer/source';
 import { LISTEN_HOST, type ResolvedConfig } from './config';
 import { openStorage } from './storage';
 
@@ -93,6 +94,42 @@ export async function runDoctor(config: ResolvedConfig): Promise<DoctorCheck[]> 
             status: 'warn',
             detail: `${f.path}: ${f.lastError ?? ''}`,
           });
+        }
+        // Missing sources parsed by an older adapter: re-imported from the raw archive at the next
+        // start, unless the archive cannot stand in (design.md §5.4 step 6).
+        const blocked = new Map<string, string>();
+        let pending = 0;
+        for (const a of DEFAULT_ADAPTERS) {
+          for (const f of await s.ingest.listFiles({
+            agent: a.agent,
+            status: ['missing'],
+            adapterVersionBelow: a.version,
+          })) {
+            const d = classifyClaudePath(f.rootPath, f.path);
+            let id: string | undefined;
+            try {
+              id = d ? sessionIdForFile(d) : undefined;
+            } catch {
+              id = undefined;
+            }
+            if (!id) continue;
+            if (await s.ingest.readRawArchive(f.fileId)) pending++;
+            else
+              blocked.set(
+                id,
+                `raw archive of ${f.path} has a gap or is incomplete (source deleted)`,
+              );
+          }
+        }
+        if (pending > 0 || blocked.size > 0) {
+          out.push({
+            name: 'archive rebuild',
+            status: blocked.size > 0 ? 'warn' : 'ok',
+            detail: `${pending} missing file(s) will be re-imported from the raw archive at the next start; ${blocked.size} session(s) cannot be rebuilt`,
+          });
+        }
+        for (const [id, reason] of blocked) {
+          out.push({ name: 'cannot rebuild', status: 'warn', detail: `${id}: ${reason}` });
         }
       } finally {
         await s.close();

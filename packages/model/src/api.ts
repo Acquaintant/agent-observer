@@ -54,6 +54,7 @@ export type SessionSummary = Pick<
   | 'cliVersion'
   | 'stats'
   | 'revision'
+  | 'adapterVersion'
 >;
 
 /** `GET /api/sessions` response. */
@@ -106,6 +107,32 @@ export interface TurnDetail {
   compactions: Compaction[];
 }
 
+/** `GET /api/sessions/:id/curve` (design.md §6, §7): context tokens per step + compactions. */
+export interface ContextCurve {
+  points: CurvePoint[];
+  /** Every compaction of the session, including one that no step has followed yet. */
+  compactions: CurveCompaction[];
+  /**
+   * Number of context items of the session. 0 with steps present means the context model is
+   * unavailable (parsed by an adapter before M2 and the source is gone, design.md §5.4 step 6).
+   */
+  contextItemCount: number;
+}
+
+/** A compaction as drawn on the curve: a drop between `afterStepSeq` and `beforeStepSeq`. */
+export type CurveCompaction = Pick<
+  Compaction,
+  | 'seq'
+  | 'trigger'
+  | 'at'
+  | 'epochBefore'
+  | 'epochAfter'
+  | 'afterStepSeq'
+  | 'beforeStepSeq'
+  | 'preTokens'
+  | 'postTokens'
+>;
+
 export interface CurvePoint {
   stepSeq: number;
   turnSeq: number;
@@ -113,27 +140,47 @@ export interface CurvePoint {
   outputTokens: number;
   epoch: number;
   at: EpochMs | null;
-  /** Set on the first step after a compaction. */
-  compactionSeq?: number;
+  /** Compactions right before this step (several when they ran back to back), in order. */
+  compactionSeqs?: number[];
 }
 
+/** `GET /api/compactions/:id` (design.md §7: trigger, shadowed content, summary, before/after). */
 export interface CompactionDetail {
   compaction: Compaction;
   summary?: ContentBlock;
+  /** Items of the old epoch the compaction dropped and did not carry over. */
   shadowedItems: ContextItem[];
+  /** `kept` items of the new epoch: content carried over verbatim. */
   keptItems: ContextItem[];
+  /**
+   * The context window at the moment of the compaction: every item of `epochBefore` it dropped
+   * (including content added after the last request). `stepSeq` is the last request before it
+   * (`afterStepSeq`, or -1), `reportedTokens` that request's context tokens.
+   */
   before: ContextSnapshot;
+  /**
+   * The context of the first request after the compaction (`stepSeq` = `beforeStepSeq`, or the
+   * seq that request will get when none followed yet; `reportedTokens` null then).
+   */
   after: ContextSnapshot;
 }
 
-/** What the model saw when a given step was sent. */
+/** `GET /api/sessions/:id/context?step=N`: what the model saw when step N was sent. */
 export interface ContextSnapshot {
   sessionId: SessionId;
   stepSeq: number;
   epoch: number;
   requestHeaderHash?: string;
+  /** Context items in context order (by seq). */
   items: ContextItem[];
+  /** Previews of the items' content blocks (by seq), so the UI can show them without a fetch. */
+  blocks: ContentBlock[];
+  /** Estimated tokens of the system prompt and tool definitions (from the request header). */
+  headerTokensEst: number;
+  /** `headerTokensEst` plus the items' estimates. */
   tokensEst: number;
+  /** Context tokens the API reported for this request; null when unknown. */
+  reportedTokens: number | null;
 }
 
 export interface HeaderDiff {
@@ -141,6 +188,8 @@ export interface HeaderDiff {
   b: RequestHeader;
   toolsAdded: string[];
   toolsRemoved: string[];
+  /** Tools present in both whose definition (description, schema) differs. */
+  toolsChanged: string[];
   systemChanged: boolean;
   paramsChanged: string[];
 }

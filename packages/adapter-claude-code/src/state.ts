@@ -38,6 +38,8 @@ export interface ParserState {
   toolNames: Map<string, string>;
   /** Values of account fields seen so far; masked in rendered text (design.md §6). */
   privateValues: Set<string>;
+  /** Record uuid → parentUuid, to walk a compaction's `preservedSegment`. */
+  parents: Map<string, string>;
 }
 
 /** Arguments every record handler receives. */

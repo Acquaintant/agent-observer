@@ -1,6 +1,10 @@
 /** fetch wrappers + TanStack Query hooks for the server API (design.md §6). */
 import type {
   ApiError,
+  CompactionDetail,
+  ContextCurve,
+  ContextSnapshot,
+  HeaderDiff,
   RequestHeader,
   SessionListResponse,
   SessionNode,
@@ -133,5 +137,55 @@ export function useRaw(ref: RawRefLike | undefined, enabled: boolean) {
       getJson<{ json: unknown; unparsable?: boolean }>(
         `/api/raw?file=${ref?.fileId}&offset=${ref?.offset}&len=${ref?.len}&line=${ref?.line}`,
       ),
+  });
+}
+
+export function useCurve(id: string) {
+  return useQuery({
+    queryKey: ['curve', id],
+    queryFn: () => getJson<ContextCurve>(`/api/sessions/${enc(id)}/curve`),
+    refetchInterval: POLL_MS,
+  });
+}
+
+export function useCompaction(id: string | undefined) {
+  return useQuery({
+    queryKey: ['compaction', id],
+    enabled: id !== undefined,
+    queryFn: () => getJson<CompactionDetail>(`/api/compactions/${enc(id ?? '')}`),
+    refetchInterval: POLL_MS,
+  });
+}
+
+export function useContextAt(sessionId: string, stepSeq: number | undefined) {
+  return useQuery({
+    queryKey: ['context', sessionId, stepSeq],
+    enabled: stepSeq !== undefined,
+    queryFn: () =>
+      getJson<ContextSnapshot>(`/api/sessions/${enc(sessionId)}/context?step=${stepSeq}`),
+    staleTime: 30_000,
+  });
+}
+
+export function useHeaderDiff(a: string | undefined, b: string | undefined) {
+  return useQuery({
+    queryKey: ['header-diff', a, b],
+    enabled: a !== undefined && b !== undefined,
+    queryFn: () => getJson<HeaderDiff>(`/api/headers/diff?a=${a}&b=${b}`),
+    staleTime: Number.POSITIVE_INFINITY,
+  });
+}
+
+/** `/api/status` (only the fields the UI reads). */
+export interface StatusResponse {
+  ok: boolean;
+  adapterVersions?: Record<string, number>;
+}
+
+export function useStatus() {
+  return useQuery({
+    queryKey: ['status'],
+    queryFn: () => getJson<StatusResponse>('/api/status'),
+    staleTime: 60_000,
   });
 }

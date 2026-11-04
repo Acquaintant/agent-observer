@@ -46,7 +46,11 @@ export function userBlocks(
 }
 
 /** Assistant message content → blocks. */
-export function assistantBlocks(content: unknown, flags: ContentFlag[]): ContentBlockInput[] {
+export function assistantBlocks(
+  content: unknown,
+  flags: ContentFlag[],
+  nativeId?: string,
+): ContentBlockInput[] {
   const out: ContentBlockInput[] = [];
   for (const c of arr(content) ?? []) {
     if (!isObj(c)) continue;
@@ -77,10 +81,30 @@ export function assistantBlocks(content: unknown, flags: ContentFlag[]): Content
         out.push({ role: 'assistant', kind: 'meta', text: JSON.stringify(c), flags });
     }
   }
-  return out;
+  // The record uuid links the blocks to compaction kept refs (preservedMessages).
+  return nativeId === undefined ? out : out.map((b) => ({ ...b, nativeId }));
 }
 
 /** Text of a `tool_result` block's content. */
+/**
+ * Images inside a tool_result's content, as their own blocks (role `tool`, the result's call id)
+ * so the context model counts them as images rather than as the "[image]" placeholder.
+ */
+export function toolResultImages(
+  content: unknown,
+  toolCallId: string,
+  flags: ContentFlag[],
+  nativeId?: string,
+): ContentBlockInput[] {
+  return (arr(content) ?? [])
+    .filter((c): c is Obj => isObj(c) && c.type === 'image')
+    .map((c) => ({
+      ...imageBlock(c, 'tool', flags),
+      toolCallId,
+      ...(nativeId !== undefined ? { nativeId } : {}),
+    }));
+}
+
 export function toolResultText(content: unknown): string {
   if (content === undefined || content === null) return '';
   return contentText(content);

@@ -1,5 +1,6 @@
 /** `agent-observer serve`: migrate, start ingest, serve the API (and web UI) on loopback. */
 import type { AddressInfo } from 'node:net';
+import { DEFAULT_ADAPTERS } from '@agent-observer/ingest';
 import { serve } from '@hono/node-server';
 import { createApp, loopbackHosts } from './app';
 import { LISTEN_HOST, type ResolvedConfig } from './config';
@@ -57,7 +58,12 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
     allowedHosts: () => hosts,
     query: reader.query,
     blobs: reader.blobs,
-    status: () => ({ startedAt, ingest: ingest?.status ?? null }),
+    status: () => ({
+      startedAt,
+      ingest: ingest?.status ?? null,
+      // Current parser versions: sessions below them were parsed by an older adapter.
+      adapterVersions: Object.fromEntries(DEFAULT_ADAPTERS.map((a) => [a.agent, a.version])),
+    }),
     ...(opts.webDir ? { webDir: opts.webDir } : {}),
   });
   const server = await new Promise<ReturnType<typeof serve>>((resolve, reject) => {

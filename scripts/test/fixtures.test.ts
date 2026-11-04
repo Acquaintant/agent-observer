@@ -20,9 +20,13 @@ interface FixtureJson {
 
 const FIXTURE_DIRS = [
   'claude-code/compaction',
+  'claude-code/compaction-full',
   'claude-code/subagent',
   'codex/subagent-compaction',
 ];
+
+/** Size budget per fixture file (collect-fixtures.ts --max-bytes / --max-full-bytes). */
+const BUDGET: Record<string, number> = { 'claude-code/compaction-full': 3_000_000 };
 
 function load(dir: string): { meta: FixtureJson; files: Map<string, Record<string, unknown>[]> } {
   const meta = JSON.parse(readFileSync(join(FIXTURES, dir, 'fixture.json'), 'utf8')) as FixtureJson;
@@ -54,7 +58,9 @@ describe.each(FIXTURE_DIRS)('fixture %s', (dir) => {
 
   it('stays within the size budget', () => {
     for (const f of meta.files) {
-      expect(readFileSync(join(FIXTURES, dir, f.file)).byteLength).toBeLessThan(2_000_000);
+      expect(readFileSync(join(FIXTURES, dir, f.file)).byteLength).toBeLessThan(
+        BUDGET[dir] ?? 2_000_000,
+      );
     }
   });
 
@@ -134,6 +140,28 @@ describe('fixture linkage survives redaction', () => {
     expect(md.trigger).toBe('auto');
     expect(typeof md.preTokens).toBe('number');
     expect(recs.some((r) => r.isCompactSummary === true)).toBe(true);
+  });
+
+  it('claude compaction-full holds every preserved message and the whole pre-compaction context', () => {
+    const { files } = load('claude-code/compaction-full');
+    const recs = [...files.values()].flat();
+    const b = recs.findIndex((r) => r.subtype === 'compact_boundary');
+    expect(b).toBeGreaterThan(0);
+    const md = recs[b]?.compactMetadata as {
+      preTokens: number;
+      postTokens: number;
+      preservedMessages: { anchorUuid: string; uuids: string[] };
+    };
+    expect([md.preTokens, md.postTokens]).toEqual([208861, 12422]);
+    const uuids = new Set(recs.map((r) => r.uuid));
+    for (const u of md.preservedMessages.uuids) expect(uuids.has(u), u).toBe(true);
+    expect(uuids.has(md.preservedMessages.anchorUuid)).toBe(true);
+    // Complete from the start: the first prompt and every parent link before the boundary resolve.
+    for (const r of recs.slice(0, b)) {
+      if (typeof r.parentUuid === 'string')
+        expect(uuids.has(r.parentUuid), r.parentUuid).toBe(true);
+    }
+    expect(recs.some((r) => r.type === 'api-request-blob')).toBe(false);
   });
 
   it('codex sub-agent thread links to its parent rollout and keeps compaction ids', () => {

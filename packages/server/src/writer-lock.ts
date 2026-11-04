@@ -11,8 +11,16 @@
  * unparsable lock younger than a few seconds counts as held.
  */
 import { randomBytes } from 'node:crypto';
-import { linkSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import {
+  linkSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 
 /** An unreadable lock younger than this is assumed to be being written by a live process. */
 const FRESH_MS = 5000;
@@ -73,14 +81,29 @@ function tryUnlink(path: string): void {
   }
 }
 
-/** Locks this process holds. A lock with our pid that is not in here was left by a crashed
- * earlier process that happened to have the same pid (containers, PID 1): it is stale. */
+/**
+ * Locks this process holds, keyed by `lockKey`. A lock with our pid that is not in here was left
+ * by a crashed earlier process that happened to have the same pid (containers, PID 1): it is
+ * stale.
+ */
 const heldHere = new Set<string>();
+
+/**
+ * Canonical identity of a lock path: realpath of its directory + file name, so the same database
+ * reached through a symlink or a relative path is recognised as already held by this process.
+ */
+function lockKey(path: string): string {
+  try {
+    return join(realpathSync(dirname(path)), basename(path));
+  } catch {
+    return path;
+  }
+}
 
 /** The lock at `path` is held (by a live process, by us, or too fresh to judge). */
 function held(path: string, owner: number | null): boolean {
   if (owner === null) return ageMs(path) < FRESH_MS;
-  if (owner === process.pid) return heldHere.has(path);
+  if (owner === process.pid) return heldHere.has(lockKey(path));
   return alive(owner);
 }
 
@@ -114,13 +137,14 @@ export function acquireWriterLock(dbPath: string): WriterLock {
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
     if (linkOurs(path, unique)) {
-      heldHere.add(path);
+      const key = lockKey(path);
+      heldHere.add(key);
       let released = false;
       const release = () => {
         if (released) return;
         released = true;
         process.off('exit', release);
-        heldHere.delete(path);
+        heldHere.delete(key);
         if (ownerOf(path) === process.pid) tryUnlink(path);
       };
       process.on('exit', release);

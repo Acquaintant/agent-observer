@@ -1,4 +1,6 @@
 import {
+  type Compaction,
+  type ContextItem,
   compactionId,
   PREVIEW_CHARS,
   type SessionId,
@@ -152,7 +154,7 @@ export function querySpecs(ctx: ContractContext, fixtures = true): void {
     expect(blobs).toBeGreaterThan(0);
   });
 
-  it('getContextCurve returns one point per step with compaction markers', async () => {
+  it('getContextCurve returns one point per step and every compaction', async () => {
     const { ids, sub, comp } = await replayBoth();
     // Latest snapshot of each compaction: a marker exists once a step followed it.
     const latest = new Map<string, number | undefined>();
@@ -162,22 +164,118 @@ export function querySpecs(ctx: ContractContext, fixtures = true): void {
     const expectedMarkers = [...latest.values()].filter((v) => v !== undefined).length;
     const all = await ctx.storage().query.listSessions({ rootsOnly: false }, { limit: 50 });
     let markers = 0;
+    let listed = 0;
     for (const id of ids) {
       const curve = await ctx.storage().query.getContextCurve(id);
-      expect(curve).toHaveLength(all.find((s) => s.id === id)?.stats.stepCount ?? -1);
-      expect(curve.map((p) => p.stepSeq)).toEqual(curve.map((_, i) => i));
-      markers += curve.filter((p) => p.compactionSeq !== undefined).length;
+      const points = curve.points;
+      expect(points).toHaveLength(all.find((s) => s.id === id)?.stats.stepCount ?? -1);
+      expect(points.map((p) => p.stepSeq)).toEqual(points.map((_, i) => i));
+      markers += points.reduce((n, p) => n + (p.compactionSeqs?.length ?? 0), 0);
+      listed += curve.compactions.length;
+      for (const c of curve.compactions) {
+        expect(latest.has(`${id}#${c.seq}`)).toBe(true);
+        expect(c.beforeStepSeq).toBe(latest.get(`${id}#${c.seq}`));
+      }
     }
     const compactions = all.reduce((n, s) => n + s.stats.compactionCount, 0);
     expect(compactions).toBe(latest.size);
     expect(compactions).toBeGreaterThan(0);
     expect(markers).toBe(expectedMarkers);
+    // Compactions no step has followed yet are on the curve too.
+    expect(listed).toBe(compactions);
   });
 
-  it.todo(
-    'getCompaction returns trigger, tokens, shadowed range, kept refs and missing fields (M2)',
-  );
-  it.todo('getContextAt returns the items the model saw at a given step (M2)');
+  /** Latest snapshot of every context item / compaction in the committed batches. */
+  const latestRows = (batches: { contextItems: ContextItem[]; compactions: Compaction[] }[]) => {
+    const items = new Map<number, ContextItem>();
+    const comps = new Map<number, Compaction>();
+    for (const b of batches) {
+      for (const i of b.contextItems) items.set(i.seq, i);
+      for (const c of b.compactions) comps.set(c.seq, c);
+    }
+    return { items: [...items.values()].sort((a, b) => a.seq - b.seq), comps };
+  };
+
+  it('getCompaction returns trigger, tokens, shadowed range, kept refs and missing fields', async () => {
+    const full = await replay(ctx.storage(), ctx.dataDir, 'claude-code-compaction-full');
+    const [id] = sessionsOf(full.batches);
+    if (!id) throw new Error('no session');
+    const { items, comps } = latestRows(full.batches);
+    const golden = comps.get(0);
+    if (!golden) throw new Error('no compaction');
+    const q = ctx.storage().query;
+    const d = await q.getCompaction(compactionId(id, 0));
+    expect(d.compaction).toEqual(golden);
+    expect(d.compaction).toMatchObject({
+      trigger: 'auto',
+      preTokens: 208861,
+      postTokens: 12422,
+      epochBefore: 0,
+      epochAfter: 1,
+    });
+    expect(d.compaction.missing).toEqual(expect.arrayContaining(['prompt', 'rawOutput']));
+    // Summary block: the compact summary, first item of the new epoch.
+    expect(d.summary?.seq).toBe(golden.summaryBlockSeq);
+    expect(d.summary?.kind).toBe('summary');
+    expect(d.after.items[0]).toMatchObject({ kind: 'summary', blockSeq: golden.summaryBlockSeq });
+    // Before = every item of the old epoch, all dropped by this compaction.
+    const old = items.filter((i) => i.epoch === 0);
+    expect(d.before.items).toEqual(old);
+    expect(golden.shadowed).toEqual({
+      fromItemSeq: old[0]?.seq,
+      toItemSeq: old.at(-1)?.seq,
+    });
+    // Kept items: carried over verbatim (same blocks), listed in keptRefs, not shadowed.
+    expect(d.keptItems.length).toBeGreaterThan(0);
+    const keptBlocks = d.keptItems.map((i) => i.blockSeq);
+    expect(golden.keptRefs.filter((r) => r.kind === 'block').map((r) => r.ref)).toEqual(keptBlocks);
+    expect(d.shadowedItems.length + d.keptItems.length).toBe(d.before.items.length);
+    for (const i of d.shadowedItems) expect(keptBlocks).not.toContain(i.blockSeq);
+    // Previews for every item; token estimates add up.
+    for (const snap of [d.before, d.after]) {
+      const seqs = new Set(snap.blocks.map((b) => b.seq));
+      for (const i of snap.items)
+        if (i.blockSeq !== undefined) expect(seqs.has(i.blockSeq)).toBe(true);
+      expect(snap.tokensEst).toBe(
+        snap.headerTokensEst + snap.items.reduce((n, i) => n + (i.tokensEst ?? 0), 0),
+      );
+    }
+    expect(d.before.headerTokensEst).toBeGreaterThan(0);
+    expect(d.before.stepSeq).toBe(golden.afterStepSeq);
+    expect(d.before.reportedTokens).toBeGreaterThan(200_000);
+    expect(d.after.tokensEst).toBeLessThan(d.before.tokensEst);
+  });
+
+  it('getContextAt returns the items the model saw at a given step', async () => {
+    const full = await replay(ctx.storage(), ctx.dataDir, 'claude-code-compaction-full');
+    const [id] = sessionsOf(full.batches);
+    if (!id) throw new Error('no session');
+    const { items } = latestRows(full.batches);
+    const q = ctx.storage().query;
+    const curve = await q.getContextCurve(id);
+    expect(curve.points.length).toBeGreaterThan(10);
+    expect(curve.contextItemCount).toBe(items.length);
+    let prev: { epoch: number; seqs: number[] } | undefined;
+    for (const p of curve.points) {
+      const snap = await q.getContextAt(id, p.stepSeq);
+      const want = items.filter(
+        (i) =>
+          i.epoch === p.epoch &&
+          i.addedStepSeq <= p.stepSeq &&
+          (i.droppedStepSeq === undefined || i.droppedStepSeq > p.stepSeq),
+      );
+      expect(snap.items).toEqual(want);
+      expect(snap).toMatchObject({ sessionId: id, stepSeq: p.stepSeq, epoch: p.epoch });
+      expect(snap.reportedTokens).toBe(p.contextTokens);
+      expect(snap.items.length).toBeGreaterThan(0);
+      // Within an epoch the context only grows.
+      const seqs = snap.items.map((i) => i.seq);
+      if (prev && prev.epoch === p.epoch)
+        expect(seqs.slice(0, prev.seqs.length)).toEqual(prev.seqs);
+      prev = { epoch: p.epoch, seqs };
+    }
+    await expect(q.getContextAt(id, 99_999)).rejects.toBeInstanceOf(NotFoundError);
+  });
 
   it('getRequestHeader / diffRequestHeaders report added and removed tools', async () => {
     const { sub } = await replayBoth();
@@ -200,6 +298,7 @@ export function querySpecs(ctx: ContractContext, fixtures = true): void {
     expect(self).toMatchObject({
       toolsAdded: [],
       toolsRemoved: [],
+      toolsChanged: [],
       systemChanged: false,
       paramsChanged: [],
     });

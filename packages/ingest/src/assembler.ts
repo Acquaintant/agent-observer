@@ -35,11 +35,21 @@ import {
   type Usage,
 } from '@agent-observer/model';
 import type { IngestBatch, SessionUpsert } from '@agent-observer/storage';
-import { BlobCollector, base64Bytes, estimateTokens } from './blobs';
+import {
+  BlobCollector,
+  base64Bytes,
+  blockTokensEst,
+  estimateTokens,
+  imageTokensEst,
+} from './blobs';
+import { ContextModel } from './context-model';
 import { cloneStats, newStats, statsDelta } from './stats';
 
 export const PROMPT_PREVIEW_CHARS = 200;
 const FIRST_PROMPT_CHARS = 500;
+const utf8 = new TextEncoder();
+/** UTF-8 byte length (token estimates are by bytes, not UTF-16 code units). */
+const utf8Len = (s: string): number => utf8.encode(s).length;
 const INPUT_SUMMARY_KEYS = [
   'description',
   'command',
@@ -102,6 +112,11 @@ export class Assembler {
   readonly sessionId: SessionId;
   readonly #session: Omit<Session, 'stats' | 'revision'>;
   readonly #blobs = new BlobCollector();
+  readonly #context: ContextModel;
+  /** Recent steps' visible output estimate and thinking blocks (for `#attributeThinking`). */
+  readonly #stepOut = new Map<number, { visible: number; thinking: ContentBlock[] }>();
+  /** Image blocks added before any model was known: sized again by the next step's model. */
+  #unsizedImages: { block: ContentBlock; bytes: Uint8Array | undefined }[] = [];
 
   #nextTurn = 0;
   #nextStep = 0;
@@ -137,6 +152,7 @@ export class Assembler {
 
   constructor(opts: AssemblerOptions) {
     this.sessionId = opts.sessionId;
+    this.#context = new ContextModel(opts.sessionId);
     this.#session = {
       id: opts.sessionId,
       agent: opts.agent,
@@ -211,6 +227,7 @@ export class Assembler {
         return;
       case 'compaction/end':
         this.#openCompaction = null;
+        this.#context.settle(this.#nextStep);
         return;
       case 'subagent/link':
         this.#subagentLink(e);
@@ -319,6 +336,7 @@ export class Assembler {
       if (existing) return existing;
     }
     const turn = this.#ensureTurn(e.time, e.raw);
+    this.#context.settle(this.#nextStep);
     const step: Step = {
       sessionId: this.sessionId,
       seq: this.#nextStep++,
@@ -340,7 +358,10 @@ export class Assembler {
     this.#stats.stepCount++;
     this.#dirtySteps.set(step.seq, step);
     this.#dirtyTurns.set(turn.seq, turn);
-    if (e.model && e.model !== '<synthetic>') this.#session.model = e.model;
+    if (e.model && e.model !== '<synthetic>') {
+      this.#session.model = e.model;
+      this.#sizeImagesFor(e.model);
+    }
     for (const c of this.#awaitingNextStep) {
       c.beforeStepSeq = step.seq;
       this.#dirtyCompactions.set(c.seq, c);
@@ -369,6 +390,39 @@ export class Assembler {
     const step = this.#stepFor(e.nativeRequestId, e.time, e.raw);
     if (e.time > 0) step.endedAt = e.time;
     this.#addBlocks(e.blocks, e.raw, step);
+    this.#attributeThinking(step);
+  }
+
+  #sizeImagesFor(model: string): void {
+    for (const { block, bytes } of this.#unsizedImages) {
+      const tokens = imageTokensEst(bytes, model);
+      if (block.tokensEst === tokens) continue;
+      block.tokensEst = tokens;
+      this.#context.setTokens(block.seq, tokens);
+      this.#dirtyBlocks.set(block.seq, block);
+    }
+    this.#unsizedImages = [];
+  }
+
+  /**
+   * Thinking text is not in the transcript (only its signature), so its size is what the step's
+   * reported output tokens leave after the visible output: max(0, output − visible estimate),
+   * split over the step's thinking blocks. Recomputed whenever output or usage changes.
+   */
+  #attributeThinking(step: Step): void {
+    const o = this.#stepOut.get(step.seq);
+    if (!o || o.thinking.length === 0 || step.usageSource !== 'reported') return;
+    const rest = Math.max(0, step.usage.output - o.visible);
+    const n = o.thinking.length;
+    o.thinking.forEach((b, i) => {
+      const tokens = Math.floor(rest / n) + (i < rest % n ? 1 : 0);
+      this.#context.setTokens(b.seq, tokens);
+      // The block row carries the same size, so its badge matches the context item.
+      if (b.tokensEst !== tokens) {
+        b.tokensEst = tokens;
+        this.#dirtyBlocks.set(b.seq, b);
+      }
+    });
   }
 
   #stepUsage(e: ObsEventOf<'step/usage'>): void {
@@ -378,7 +432,9 @@ export class Assembler {
     const delta = sub(after, before);
     step.usage = after;
     if (Object.keys(e.usage).length > 0) step.usageSource = 'reported';
-    step.contextTokens = step.usageSource === 'reported' ? contextTokens(after) : null;
+    // Synthetic steps (API errors, `<synthetic>` model) report all-zero usage: no context size.
+    const ctx = contextTokens(after);
+    step.contextTokens = step.usageSource === 'reported' && ctx > 0 ? ctx : null;
     if (e.stopReason !== undefined) step.stopReason = e.stopReason;
     if (e.ttftMs !== undefined) step.ttftMs = e.ttftMs;
     if (e.endedAt !== undefined) step.endedAt = e.endedAt;
@@ -401,6 +457,7 @@ export class Assembler {
       }
     }
     if (e.contextWindow !== undefined) this.#stats.contextWindow = e.contextWindow;
+    this.#attributeThinking(step);
   }
 
   #toolCall(e: ObsEventOf<'tool/call'>): void {
@@ -444,6 +501,7 @@ export class Assembler {
       kind: 'tool_result',
       text: e.output ?? '',
       toolCallId: e.nativeCallId,
+      ...(e.nativeId !== undefined ? { nativeId: e.nativeId } : {}),
     };
     if (!tc) {
       this.#addBlocks([block], e.raw, undefined);
@@ -497,13 +555,13 @@ export class Assembler {
       ...(e.system !== undefined
         ? {
             system: this.#blobs.blobText(e.system, 'application/json'),
-            systemTokensEst: estimateTokens(e.system.length),
+            systemTokensEst: estimateTokens(utf8Len(e.system)),
           }
         : {}),
       ...(e.tools !== undefined
         ? {
             tools: this.#blobs.blobText(e.tools, 'application/json'),
-            toolsTokensEst: estimateTokens(e.tools.length),
+            toolsTokensEst: estimateTokens(utf8Len(e.tools)),
           }
         : {}),
     };
@@ -519,7 +577,7 @@ export class Assembler {
       at: e.time > 0 ? e.time : null,
       epochBefore: this.#epoch,
       epochAfter: this.#epoch + 1,
-      keptRefs: (e.keptNativeIds ?? []).map((ref) => ({ kind: 'native' as const, ref })),
+      keptRefs: [],
       missing: [...e.missing],
       raw: e.raw,
       ...(e.durationMs !== undefined ? { durationMs: e.durationMs } : {}),
@@ -527,6 +585,15 @@ export class Assembler {
       ...(e.preTokens !== undefined ? { preTokens: e.preTokens } : {}),
       ...(e.postTokens !== undefined ? { postTokens: e.postTokens } : {}),
     };
+    const r = this.#context.compact(
+      c.seq,
+      c.epochAfter,
+      e.keptNativeIds ?? [],
+      this.#nextStep,
+      e.raw,
+    );
+    c.keptRefs = r.keptRefs;
+    if (r.shadowed) c.shadowed = r.shadowed;
     this.#epoch++;
     this.#stats.compactionCount++;
     this.#openCompaction = c;
@@ -547,6 +614,7 @@ export class Assembler {
       e.raw,
       undefined,
     );
+    if (b) this.#context.summary(b, this.#nextStep);
     const c = this.#openCompaction;
     if (!c || !b) return;
     c.summaryBlockSeq = b.seq;
@@ -601,8 +669,9 @@ export class Assembler {
     for (const input of inputs) {
       const flags = encodeContentFlags(input.flags ?? []);
       let content: ContentBlock['content'];
+      let bytes: Uint8Array | undefined;
       if (input.data !== undefined) {
-        const bytes = base64Bytes(input.data);
+        bytes = base64Bytes(input.data);
         content = {
           text: null,
           blob: this.#blobs.blob(bytes, input.mediaType ?? 'application/octet-stream'),
@@ -618,14 +687,30 @@ export class Assembler {
         role: input.role,
         kind: input.kind,
         content,
-        tokensEst: estimateTokens(content.byteLen),
+        // Images are sized for the model the session last used (the one that reads them next);
+        // before the first request, for the next step's model (`#sizeImagesFor`).
+        tokensEst: blockTokensEst(input.kind, content.byteLen, bytes, this.#session.model),
         flags,
         raw,
         ...(ts !== undefined ? { turnSeq: ts } : {}),
         ...(step ? { stepSeq: step.seq } : {}),
       };
+      if (step && input.role === 'assistant') {
+        let o = this.#stepOut.get(step.seq);
+        if (!o) {
+          o = { visible: 0, thinking: [] };
+          this.#stepOut.set(step.seq, o);
+          // Only recent steps get more output or usage.
+          for (const k of this.#stepOut.keys()) if (k < step.seq - 8) this.#stepOut.delete(k);
+        }
+        if (input.kind === 'thinking') o.thinking.push(b);
+        else o.visible += b.tokensEst ?? 0;
+      }
       if (ts === undefined) this.#prelude.push(b);
+      if (input.kind === 'image' && !this.#session.model)
+        this.#unsizedImages.push({ block: b, bytes });
       this.#dirtyBlocks.set(b.seq, b);
+      this.#context.add(b, input, this.#nextStep);
       out.push(b);
     }
     return out;
@@ -664,7 +749,7 @@ export class Assembler {
       toolCalls: snap(this.#dirtyTools),
       hookRuns: snap(this.#dirtyHooks),
       compactions: snap(this.#dirtyCompactions),
-      contextItems: [],
+      contextItems: this.#context.drain(),
     };
     for (const k of [
       'turns',

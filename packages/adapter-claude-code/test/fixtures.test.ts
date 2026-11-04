@@ -180,6 +180,125 @@ describe('claude-code adapter on fixtures', () => {
     expect(digest(events)).toMatchSnapshot();
   });
 
+  it("links the full fixture's kept messages to blocks and tool results by record uuid", () => {
+    const full: DiscoveredFile = {
+      ...compactionFile,
+      path: join(FIXTURES, 'compaction-full/project-1/84210e8c-5014-42d7-b8ea-af2a43bafdcd.jsonl'),
+    };
+    const { events } = parse(full);
+    const start = events.find((e) => e.type === 'compaction/start');
+    if (start?.type !== 'compaction/start') throw new Error('no compaction');
+    const kept = new Set(start.keptNativeIds);
+    const blockIds = new Set(
+      events.flatMap((e) =>
+        e.type === 'step/output' || e.type === 'turn/start'
+          ? e.blocks.map((b) => b.nativeId)
+          : e.type === 'tool/result'
+            ? [e.nativeId]
+            : [],
+      ),
+    );
+    // The assistant records among the kept messages carry their uuid on their blocks.
+    expect([...kept].filter((u) => blockIds.has(u)).length).toBeGreaterThan(0);
+    for (const e of events) {
+      if (e.type === 'step/output' && e.nativeRequestId) {
+        for (const b of e.blocks) expect(b.nativeId).toBeTruthy();
+      }
+      if (e.type === 'tool/result') expect(e.nativeId).toBeTruthy();
+    }
+  });
+
+  it('walks preservedSegment along parentUuid when preservedMessages is absent', () => {
+    const p = claudeCodeAdapter.createParser({
+      file: mainFile,
+      fileId: 1,
+      startOffset: 0,
+      startLine: 0,
+    });
+    const u = (n: number) => `00000000-0000-4000-8000-00000000000${n}`;
+    const recs = [
+      {
+        type: 'user',
+        uuid: u(1),
+        parentUuid: null,
+        promptSource: 'typed',
+        message: { content: 'a' },
+      },
+      { type: 'user', uuid: u(2), parentUuid: u(1), isMeta: true, message: { content: 'b' } },
+      { type: 'user', uuid: u(3), parentUuid: u(2), isMeta: true, message: { content: 'c' } },
+      {
+        type: 'system',
+        subtype: 'compact_boundary',
+        uuid: u(4),
+        compactMetadata: {
+          trigger: 'manual',
+          preservedSegment: { headUuid: u(2), anchorUuid: u(5), tailUuid: u(3) },
+        },
+      },
+    ];
+    const events = recs.flatMap((json, line) =>
+      p.push({ fileId: 1, line, offset: line * 100, len: 99, json }),
+    );
+    const start = events.find((e) => e.type === 'compaction/start');
+    expect(start).toMatchObject({
+      trigger: 'manual',
+      keptNativeIds: [u(2), u(3)],
+      missing: ['prompt', 'rawOutput', 'callUsage', 'tokens'],
+    });
+  });
+
+  it('emits rendered hook output and tool-result images as context blocks', () => {
+    const p = claudeCodeAdapter.createParser({
+      file: mainFile,
+      fileId: 1,
+      startOffset: 0,
+      startLine: 0,
+    });
+    const recs = [
+      {
+        type: 'attachment',
+        uuid: 'h1',
+        attachment: { type: 'hook_success', hookEvent: 'SessionStart', content: 'x' },
+        rendered: [{ content: 'hook context' }],
+        renderedRole: 'user',
+      },
+      {
+        type: 'user',
+        uuid: 'r1',
+        message: {
+          content: [
+            {
+              type: 'tool_result',
+              tool_use_id: 'toolu_1',
+              content: [
+                { type: 'text', text: 'shot' },
+                {
+                  type: 'image',
+                  source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgo=' },
+                },
+              ],
+            },
+          ],
+        },
+      },
+    ];
+    const events = recs
+      .flatMap((json, line) => p.push({ fileId: 1, line, offset: line * 100, len: 99, json }))
+      .filter((e) => e.type !== 'session/start');
+    expect(events.map((e) => e.type)).toEqual([
+      'hook/run',
+      'step/output',
+      'tool/result',
+      'step/output',
+    ]);
+    expect(events[1]).toMatchObject({
+      blocks: [{ role: 'user', kind: 'attachment', text: 'hook context', nativeId: 'h1' }],
+    });
+    expect(events[3]).toMatchObject({
+      blocks: [{ role: 'tool', kind: 'image', toolCallId: 'toolu_1', nativeId: 'r1' }],
+    });
+  });
+
   it('reports non-cached input as usage.input', () => {
     const { events } = parse(mainFile);
     const u = events.find((e) => e.type === 'step/usage');

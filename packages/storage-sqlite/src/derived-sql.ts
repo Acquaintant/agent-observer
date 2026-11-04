@@ -45,7 +45,12 @@ export async function truncateRows(db: Db, fileId: number, from: number): Promis
     WHERE raw_file_id = ${fileId} AND raw_offset < ${from} AND turn_id IN (${doomedTurns})`.execute(
     db,
   );
-  await sql`DELETE FROM context_items WHERE block_id IN (${doomedBlocks})`.execute(db);
+  // Items created in the tail (incl. a re-parsed compaction's `kept` items) go; items a doomed
+  // compaction dropped become live again (the re-parsed compaction drops them again).
+  await sql`DELETE FROM context_items WHERE block_id IN (${doomedBlocks})
+              OR (raw_file_id = ${fileId} AND raw_offset >= ${from})`.execute(db);
+  await sql`UPDATE context_items SET dropped_step_seq = NULL, dropped_by_compaction_id = NULL
+    WHERE dropped_by_compaction_id IN (SELECT id FROM compactions WHERE ${at})`.execute(db);
   for (const t of ['hook_runs', 'tool_calls', 'compactions', 'content_blocks', 'steps', 'turns']) {
     await sql`DELETE FROM ${sql.table(t)} WHERE ${at}`.execute(db);
   }

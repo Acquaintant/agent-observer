@@ -82,6 +82,10 @@ export class MemoryIngestRepo implements IngestRepository {
 
   async truncateDerived(): Promise<void> {}
 
+  async readRawArchive(): Promise<Uint8Array | null> {
+    return null;
+  }
+
   async rebuildSession(sessionId: SessionId): Promise<void> {
     this.rebuilt.push(sessionId);
     for (const f of this.files.values()) {

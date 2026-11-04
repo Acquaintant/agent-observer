@@ -12,6 +12,10 @@ Layout mirrors the agents' own directories so the source layer can be pointed at
 - `codex/<fixture>/sessions/YYYY/MM/DD/rollout-*.jsonl`
 
 Each fixture has a `README.md` (what it covers) and a `fixture.json` (the same, machine-readable).
+`--only claude-code/compaction-full` (comma-separated) selects and writes just the named fixtures and
+leaves the others untouched. `claude-code/compaction-full` is a whole session (every record except
+`api-request-blob`, inline base64 media shortened), so the context before its compaction is complete;
+`claude-code/compaction` is a window around the same compaction.
 
 ## Redaction
 

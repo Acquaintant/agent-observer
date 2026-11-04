@@ -154,7 +154,7 @@ const MODES: Mode[] = [
 ];
 
 describe('random mid-line appends equal a single pass', () => {
-  for (const fx of ['subagent', 'compaction']) {
+  for (const fx of ['subagent', 'compaction', 'compaction-full']) {
     it(fx, async () => {
       const single = await run(fx, { cuts: 1, cache: false });
       for (const mode of MODES) {

@@ -27,7 +27,7 @@ export function assistantRecord({ st, j, at, raw, out }: RecordCtx): void {
     );
   }
   // One line carries one content block (apiBlockIndex); lines of a message arrive in order.
-  const blocks = assistantBlocks(msg.content, flags);
+  const blocks = assistantBlocks(msg.content, flags, str(j.uuid));
   if (blocks.length > 0) {
     out.push({ type: 'step/output', time: at, raw, nativeRequestId: id, blocks });
   }

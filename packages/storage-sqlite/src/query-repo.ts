@@ -6,7 +6,12 @@ import {
   type ChangeKind,
   type CompactionDetail,
   type CompactionId,
+  type CompactionTrigger,
+  type ContentBlock,
+  type ContextCurve,
+  type ContextItem,
   type ContextSnapshot,
+  type CurveCompaction,
   type CurvePoint,
   type HeaderDiff,
   type PageRequest,
@@ -31,7 +36,6 @@ import {
   type QueryRepository,
   RESYNC,
   type Resync,
-  StorageError,
 } from '@agent-observer/storage';
 import { type Kysely, sql } from 'kysely';
 import { bytesToHex, decode, hexToBytes } from './codec';
@@ -41,6 +45,7 @@ import {
   blobRef,
   blockFromRow,
   compactionFromRow,
+  contextItemFromRow,
   headerFromRow,
   hookFromRow,
   parseJson,
@@ -85,6 +90,46 @@ async function readSlice(path: string, offset: number, len: number): Promise<Uin
   }
 }
 
+interface ItemFilter {
+  epoch: number;
+  droppedByCompactionId?: number;
+  addedAtOrBefore?: number;
+  /** Only items still in the context at this step (not dropped at or before it). */
+  liveAt?: number;
+}
+
+interface ItemsAndBlocks {
+  items: ContextItem[];
+  blocks: ContentBlock[];
+}
+
+/** A step and its request header's token estimate. */
+interface StepHeaderRow {
+  seq: number;
+  epoch: number;
+  contextTokens: number | null;
+  hash: string | null;
+  headerTokensEst: number;
+}
+
+/** JSON with sorted object keys, so equal definitions compare equal. */
+function canonical(v: unknown): string {
+  if (Array.isArray(v)) return `[${v.map(canonical).join(',')}]`;
+  if (v !== null && typeof v === 'object') {
+    const o = v as Record<string, unknown>;
+    return `{${Object.keys(o)
+      .sort()
+      .map((k) => `${JSON.stringify(k)}:${canonical(o[k])}`)
+      .join(',')}}`;
+  }
+  return JSON.stringify(v) ?? 'null';
+}
+
+/** Lowest adapter version over a session's (non-superseded) files; see `summaryFromRow`. */
+const MIN_FILE_VERSION = sql<number | null>`(SELECT MIN(f.adapter_version) FROM session_files sf
+  JOIN files f ON f.id = sf.file_id
+  WHERE sf.session_id = sessions.id AND f.status != 'superseded')`.as('min_file_version');
+
 export class SqliteQueryRepository implements QueryRepository {
   readonly #db: Db;
 
@@ -108,7 +153,11 @@ export class SqliteQueryRepository implements QueryRepository {
   }
 
   async listSessions(filter: SessionFilter, page: PageRequest): Promise<SessionSummary[]> {
-    let q = this.#db.selectFrom('sessions').selectAll().where('adapter_version', '>', 0);
+    let q = this.#db
+      .selectFrom('sessions')
+      .selectAll()
+      .select(MIN_FILE_VERSION)
+      .where('adapter_version', '>', 0);
     if (filter.rootsOnly !== false)
       q = q.where('parent_session_id', 'is', null).where('depth', '=', 0);
     if (filter.agent) q = q.where('agent', '=', filter.agent);
@@ -172,6 +221,7 @@ export class SqliteQueryRepository implements QueryRepository {
     const rows = await this.#db
       .selectFrom('sessions')
       .selectAll()
+      .select(MIN_FILE_VERSION)
       .where((eb) =>
         eb.or([eb('id', '=', rootSessionId), eb('root_session_id', '=', rootSessionId)]),
       )
@@ -360,7 +410,7 @@ export class SqliteQueryRepository implements QueryRepository {
     };
   }
 
-  async getContextCurve(sessionId: SessionId): Promise<CurvePoint[]> {
+  async getContextCurve(sessionId: SessionId): Promise<ContextCurve> {
     const steps = await this.#db
       .selectFrom('steps as s')
       .innerJoin('turns as t', 't.id', 's.turn_id')
@@ -377,32 +427,165 @@ export class SqliteQueryRepository implements QueryRepository {
       .execute();
     const marks = await this.#db
       .selectFrom('compactions')
-      .select(['seq', 'before_step_seq'])
+      .select([
+        'seq',
+        'trigger',
+        'at',
+        'epoch_before',
+        'epoch_after',
+        'after_step_seq',
+        'before_step_seq',
+        'pre_tokens',
+        'post_tokens',
+      ])
       .where('session_id', '=', sessionId)
-      .where('before_step_seq', 'is not', null)
+      .orderBy('seq')
       .execute();
-    const byStep = new Map(marks.map((m) => [m.before_step_seq as number, m.seq]));
-    return steps.map((s) => ({
+    if (steps.length === 0 && marks.length === 0) {
+      const known = await this.#db
+        .selectFrom('sessions')
+        .select('id')
+        .where('id', '=', sessionId)
+        .where('adapter_version', '>', 0)
+        .executeTakeFirst();
+      if (!known) throw new NotFoundError('session', sessionId);
+    }
+    // Every compaction right before a step (back-to-back compactions share one).
+    const byStep = new Map<number, number[]>();
+    for (const m of marks) {
+      if (m.before_step_seq === null) continue;
+      byStep.set(m.before_step_seq, [...(byStep.get(m.before_step_seq) ?? []), m.seq]);
+    }
+    const points: CurvePoint[] = steps.map((s) => ({
       stepSeq: s.seq,
       turnSeq: s.turn_seq,
       contextTokens: s.context_tokens,
       outputTokens: s.output_tokens ?? 0,
       epoch: s.context_epoch,
       at: s.started_at,
-      ...(byStep.has(s.seq) ? { compactionSeq: byStep.get(s.seq) as number } : {}),
+      ...(byStep.has(s.seq) ? { compactionSeqs: byStep.get(s.seq) as number[] } : {}),
     }));
+    const compactions: CurveCompaction[] = marks.map((m) => ({
+      seq: m.seq,
+      trigger: (m.trigger ?? 'unknown') as CompactionTrigger,
+      at: m.at,
+      epochBefore: m.epoch_before,
+      epochAfter: m.epoch_after,
+      ...(m.after_step_seq !== null ? { afterStepSeq: m.after_step_seq } : {}),
+      ...(m.before_step_seq !== null ? { beforeStepSeq: m.before_step_seq } : {}),
+      ...(m.pre_tokens !== null ? { preTokens: m.pre_tokens } : {}),
+      ...(m.post_tokens !== null ? { postTokens: m.post_tokens } : {}),
+    }));
+    const n = await this.#db
+      .selectFrom('context_items')
+      .select((eb) => eb.fn.countAll<number>().as('n'))
+      .where('session_id', '=', sessionId)
+      .executeTakeFirst();
+    return { points, compactions, contextItemCount: Number(n?.n ?? 0) };
   }
 
-  /** M1: the compaction row and its summary block; context items arrive with M2. */
+  /** Context items of one epoch matching `f`, in seq order, with their block previews. */
+  async #items(sessionId: SessionId, f: ItemFilter): Promise<ItemsAndBlocks> {
+    let q = this.#db
+      .selectFrom('context_items as i')
+      .leftJoin('content_blocks as cb', 'cb.id', 'i.block_id')
+      .leftJoin('compactions as k', 'k.id', 'i.dropped_by_compaction_id')
+      .selectAll('i')
+      .select(['cb.seq as block_seq', 'k.seq as compaction_seq'])
+      .where('i.session_id', '=', sessionId)
+      .where('i.epoch', '=', f.epoch);
+    if (f.droppedByCompactionId !== undefined)
+      q = q.where('i.dropped_by_compaction_id', '=', f.droppedByCompactionId);
+    if (f.addedAtOrBefore !== undefined) q = q.where('i.added_step_seq', '<=', f.addedAtOrBefore);
+    const live = f.liveAt;
+    if (live !== undefined)
+      q = q.where((eb) =>
+        eb.or([eb('i.dropped_step_seq', 'is', null), eb('i.dropped_step_seq', '>', live)]),
+      );
+    const rows = await q.orderBy('i.seq').execute();
+    const items = rows.map((r) => contextItemFromRow(r, r.block_seq, r.compaction_seq));
+    const ids = [...new Set(rows.map((r) => r.block_id).filter((x): x is number => x !== null))];
+    const blocks: ContentBlock[] = [];
+    for (let i = 0; i < ids.length; i += 500) {
+      const b = await this.#db
+        .selectFrom('content_blocks as b')
+        .leftJoin('turns as t', 't.id', 'b.turn_id')
+        .leftJoin('steps as s', 's.id', 'b.step_id')
+        .selectAll('b')
+        .select(['t.seq as turn_seq', 's.seq as step_seq'])
+        .where('b.id', 'in', ids.slice(i, i + 500))
+        .execute();
+      const blob = await this.#blobs(b.map((x) => x.blob_id));
+      for (const x of b) blocks.push(blockFromRow(x, x.turn_seq, x.step_seq, blob));
+    }
+    blocks.sort((a, b) => a.seq - b.seq);
+    return { items, blocks };
+  }
+
+  /** Step row with its request header's token estimates. */
+  async #stepHeader(
+    sessionId: SessionId,
+    stepSeq: number | null,
+  ): Promise<StepHeaderRow | undefined> {
+    if (stepSeq === null) return undefined;
+    const r = await this.#db
+      .selectFrom('steps as s')
+      .leftJoin('request_headers as h', 'h.id', 's.request_header_id')
+      .select([
+        's.seq',
+        's.context_epoch',
+        's.context_tokens',
+        'h.hash',
+        'h.system_tokens_est',
+        'h.tools_tokens_est',
+      ])
+      .where('s.session_id', '=', sessionId)
+      .where('s.seq', '=', stepSeq)
+      .executeTakeFirst();
+    return r
+      ? {
+          seq: r.seq,
+          epoch: r.context_epoch,
+          contextTokens: r.context_tokens,
+          hash: bytesToHex(r.hash ?? null),
+          headerTokensEst: (r.system_tokens_est ?? 0) + (r.tools_tokens_est ?? 0),
+        }
+      : undefined;
+  }
+
+  #snapshot(
+    sessionId: SessionId,
+    stepSeq: number,
+    epoch: number,
+    step: StepHeaderRow | undefined,
+    reported: number | null,
+    { items, blocks }: ItemsAndBlocks,
+  ): ContextSnapshot {
+    const headerTokensEst = step?.headerTokensEst ?? 0;
+    const hash = step?.hash ?? null;
+    return {
+      sessionId,
+      stepSeq,
+      epoch,
+      ...(hash !== null ? { requestHeaderHash: hash } : {}),
+      items,
+      blocks,
+      headerTokensEst,
+      tokensEst: headerTokensEst + items.reduce((n, i) => n + (i.tokensEst ?? 0), 0),
+      reportedTokens: reported,
+    };
+  }
+
   async getCompaction(compactionId: CompactionId): Promise<CompactionDetail> {
     const id = parseEntityIdOf(compactionId, 'compaction');
     if (!id) throw new NotFoundError('compaction', compactionId);
+    const sid = id.sessionId;
     const k = await this.#db
       .selectFrom('compactions as k')
       .leftJoin('content_blocks as b', 'b.id', 'k.summary_block_id')
       .selectAll('k')
       .select('b.seq as summary_seq')
-      .where('k.session_id', '=', id.sessionId)
+      .where('k.session_id', '=', sid)
       .where('k.seq', '=', id.seq)
       .executeTakeFirst();
     if (!k) throw new NotFoundError('compaction', compactionId);
@@ -419,43 +602,64 @@ export class SqliteQueryRepository implements QueryRepository {
         .executeTakeFirst();
       if (b) summary = blockFromRow(b, b.turn_seq, b.step_seq, await this.#blobs([b.blob_id]));
     }
-    const snap = async (stepSeq: number | null, epoch: number): Promise<ContextSnapshot> => {
-      const s =
-        stepSeq === null
-          ? undefined
-          : await this.#db
-              .selectFrom('steps as s')
-              .leftJoin('request_headers as h', 'h.id', 's.request_header_id')
-              .select(['s.context_tokens', 'h.hash'])
-              .where('s.session_id', '=', id.sessionId)
-              .where('s.seq', '=', stepSeq)
-              .executeTakeFirst();
-      const hash = bytesToHex(s?.hash ?? null);
-      return {
-        sessionId: id.sessionId,
-        stepSeq: stepSeq ?? -1,
-        epoch,
-        items: [],
-        tokensEst: s?.context_tokens ?? 0,
-        ...(hash !== null ? { requestHeaderHash: hash } : {}),
-      };
-    };
+    // Before: everything of the old epoch this compaction dropped (the window at that moment).
+    const before = await this.#items(sid, { epoch: k.epoch_before, droppedByCompactionId: k.id });
+    // After: the new epoch as the first request after it saw it (or will see it).
+    const next =
+      k.before_step_seq ??
+      before.items.find((i) => i.droppedStepSeq !== undefined)?.droppedStepSeq ??
+      null;
+    // Everything the compaction put into the new epoch (kept items included), whether or not a
+    // request saw it: a back-to-back compaction can drop it again before the next request.
+    const produced = await this.#items(sid, {
+      epoch: k.epoch_after,
+      ...(next !== null ? { addedAtOrBefore: next } : {}),
+    });
+    const after =
+      next === null
+        ? produced
+        : await this.#items(sid, { epoch: k.epoch_after, addedAtOrBefore: next, liveAt: next });
+    const keptItems = produced.items.filter((i) => i.kind === 'kept');
+    const keptBlocks = new Set(keptItems.map((i) => i.blockSeq));
+    const prevStep = await this.#stepHeader(sid, k.after_step_seq);
+    const nextStep = await this.#stepHeader(sid, k.before_step_seq);
+    // The reported size belongs to this epoch only if the next request was sent in it.
+    const nextReported =
+      nextStep && nextStep.epoch === k.epoch_after ? nextStep.contextTokens : null;
     return {
       compaction,
       ...(summary ? { summary } : {}),
-      shadowedItems: [],
-      keptItems: [],
-      before: await snap(k.after_step_seq, k.epoch_before),
-      after: await snap(k.before_step_seq, k.epoch_after),
+      shadowedItems: before.items.filter((i) => !keptBlocks.has(i.blockSeq)),
+      keptItems,
+      before: this.#snapshot(
+        sid,
+        k.after_step_seq ?? -1,
+        k.epoch_before,
+        prevStep,
+        prevStep?.contextTokens ?? null,
+        before,
+      ),
+      after: this.#snapshot(
+        sid,
+        next ?? (k.after_step_seq ?? -1) + 1,
+        k.epoch_after,
+        // No request yet: the system prompt and tools are assumed unchanged.
+        nextStep ?? prevStep,
+        nextReported,
+        after,
+      ),
     };
   }
 
-  getContextAt(_sessionId: SessionId, _stepSeq: number): Promise<ContextSnapshot> {
-    return Promise.reject(
-      new StorageError(
-        'getContextAt is not implemented yet (the context-window model lands in M2)',
-      ),
-    );
+  async getContextAt(sessionId: SessionId, stepSeq: number): Promise<ContextSnapshot> {
+    const step = await this.#stepHeader(sessionId, stepSeq);
+    if (!step) throw new NotFoundError('step', `${sessionId}#s${stepSeq}`);
+    const got = await this.#items(sessionId, {
+      epoch: step.epoch,
+      addedAtOrBefore: stepSeq,
+      liveAt: stepSeq,
+    });
+    return this.#snapshot(sessionId, stepSeq, step.epoch, step, step.contextTokens, got);
   }
 
   async getRequestHeader(hash: string): Promise<RequestHeader> {
@@ -474,16 +678,44 @@ export class SqliteQueryRepository implements QueryRepository {
     const ta = new Set(ha.toolNames);
     const tb = new Set(hb.toolNames);
     const keys = new Set([...Object.keys(ha.params), ...Object.keys(hb.params)]);
+    const [da, dbs] = [await this.#toolDefs(a), await this.#toolDefs(b)];
     return {
       a: ha,
       b: hb,
       toolsAdded: hb.toolNames.filter((n) => !ta.has(n)),
       toolsRemoved: ha.toolNames.filter((n) => !tb.has(n)),
+      toolsChanged: ha.toolNames.filter(
+        (n) => tb.has(n) && da.has(n) && dbs.has(n) && da.get(n) !== dbs.get(n),
+      ),
       systemChanged: ha.system?.hash !== hb.system?.hash,
       paramsChanged: [...keys]
         .filter((k) => JSON.stringify(ha.params[k]) !== JSON.stringify(hb.params[k]))
         .sort(),
     };
+  }
+
+  /** Tool name → canonical JSON of its definition, from the header's tools blob. */
+  async #toolDefs(hash: string): Promise<Map<string, string>> {
+    const r = await this.#db
+      .selectFrom('request_headers as h')
+      .innerJoin('blobs as b', 'b.id', 'h.tools_blob_id')
+      .select(['b.codec', 'b.data'])
+      .where('h.hash', '=', hexToBytes(hash))
+      .executeTakeFirst();
+    const out = new Map<string, string>();
+    if (!r) return out;
+    try {
+      const tools = JSON.parse(new TextDecoder().decode(decode(r.codec, r.data))) as unknown;
+      if (Array.isArray(tools)) {
+        for (const t of tools) {
+          const name = (t as { name?: unknown } | null)?.name;
+          if (typeof name === 'string') out.set(name, canonical(t));
+        }
+      }
+    } catch {
+      // not JSON: no per-tool comparison
+    }
+    return out;
   }
 
   async getRaw(ref: RawRef): Promise<string | null> {

@@ -5,6 +5,7 @@
  */
 export {
   containsPrivateValue,
+  isIdValue,
   PRIVATE_KEYS,
   redactValues,
   scrubPrivate,

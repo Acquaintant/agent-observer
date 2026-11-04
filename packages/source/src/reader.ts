@@ -85,31 +85,61 @@ export async function* readLines(path: string, opts: ReadOptions): AsyncGenerato
       }
       const complete = data.subarray(0, lastNl + 1);
       carry = data.slice(lastNl + 1);
-      const records: RawRecord[] = [];
-      const startLine = line;
-      let start = 0;
-      while (start < complete.length) {
-        const nl = complete.indexOf(NL, start);
-        const end = nl < 0 ? complete.length : nl;
-        if (end > start && !(end === start + 1 && complete[start] === 0x0d)) {
-          records.push(
-            parseLine(complete.subarray(start, end), opts.fileId, line, dataStart + start),
-          );
-        }
-        line++;
-        start = end + 1;
-      }
-      yield {
-        records,
-        startOffset: dataStart,
-        endOffset: dataStart + complete.length,
-        startLine,
-        endLine: line,
-        bytes: complete.slice(),
-      };
+      const chunk = chunkOf(complete, dataStart, line, opts.fileId);
+      line = chunk.endLine;
+      yield chunk;
     }
   } finally {
     await fh.close();
+  }
+}
+
+/** Parses complete lines (ending in `\n`) that start at `offset` / `line`. */
+function chunkOf(complete: Uint8Array, offset: number, line: number, fileId: number): LineChunk {
+  const records: RawRecord[] = [];
+  const startLine = line;
+  let start = 0;
+  while (start < complete.length) {
+    const nl = complete.indexOf(NL, start);
+    const end = nl < 0 ? complete.length : nl;
+    if (end > start && !(end === start + 1 && complete[start] === 0x0d)) {
+      records.push(parseLine(complete.subarray(start, end), fileId, line, offset + start));
+    }
+    line++;
+    start = end + 1;
+  }
+  return {
+    records,
+    startOffset: offset,
+    endOffset: offset + complete.length,
+    startLine,
+    endLine: line,
+    bytes: complete.slice(),
+  };
+}
+
+/**
+ * Like `readLines`, over bytes already in memory that start at file offset 0 (the raw archive):
+ * complete lines from `opts.offset` up to `opts.end` (default: the end of `bytes`).
+ */
+export function* linesFromBytes(bytes: Uint8Array, opts: ReadOptions): Generator<LineChunk> {
+  const chunkSize = opts.chunkSize ?? 1024 * 1024;
+  const limit = Math.min(opts.end ?? bytes.length, bytes.length);
+  let pos = opts.offset;
+  let line = opts.line;
+  while (pos < limit) {
+    const window = bytes.subarray(pos, Math.min(limit, pos + chunkSize));
+    let lastNl = window.lastIndexOf(NL);
+    if (lastNl < 0) {
+      // A line longer than the chunk: extend to its end.
+      const nl = bytes.subarray(0, limit).indexOf(NL, pos + window.length);
+      if (nl < 0) return;
+      lastNl = nl - pos;
+    }
+    const chunk = chunkOf(bytes.subarray(pos, pos + lastNl + 1), pos, line, opts.fileId);
+    line = chunk.endLine;
+    pos = chunk.endOffset;
+    yield chunk;
   }
 }
 

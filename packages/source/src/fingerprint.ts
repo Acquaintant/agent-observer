@@ -48,3 +48,16 @@ export async function tailFingerprint(path: string, offset: number): Promise<str
   const bytes = await readRange(path, offset - n, n);
   return bytes ? sha256(bytes) : null;
 }
+
+/** `headHash` of bytes in memory that start at file offset 0. */
+export function headHashOf(bytes: Uint8Array, size: number): string | null {
+  const n = Math.min(size, FINGERPRINT_BYTES, bytes.length);
+  return n === 0 ? null : sha256(bytes.subarray(0, n));
+}
+
+/** `tailFingerprint` of bytes in memory that start at file offset 0. */
+export function tailFingerprintOf(bytes: Uint8Array, offset: number): string | null {
+  if (offset <= 0 || offset > bytes.length) return null;
+  const n = Math.min(offset, FINGERPRINT_BYTES);
+  return sha256(bytes.subarray(offset - n, offset));
+}

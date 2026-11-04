@@ -1,92 +1,14 @@
 /** Inspector (design.md §7): content, usage, request header and raw JSON of the selected item. */
-import {
-  type ContentBlock,
-  decodeContentFlags,
-  type RawRef,
-  type TextOrBlob,
-  type TurnDetail,
-  type Usage,
-} from '@agent-observer/model';
+import type { TurnDetail } from '@agent-observer/model';
 import { useQuery } from '@tanstack/react-query';
 import { type ReactNode, useState } from 'react';
-import { turnDetailQuery, useBlobText, useHeader, useRaw } from '../api/client';
+import { turnDetailQuery, useBlobText, useHeader } from '../api/client';
 import { sessionHref } from '../router';
 import { type Selection, useUi } from '../state/selection';
+import { BlockView, FullText, RawView, UsageView } from './blocks';
+import { CompactionDetail, ContextAtStep, HeaderDiffView } from './ContextView';
 import { KV, NotRecorded, Pre, Section, ToolStatus } from './common';
 import { duration, tokens, turnIdOf, when } from './format';
-
-function FullText({ content }: { content: TextOrBlob }) {
-  const [load, setLoad] = useState(false);
-  const blob = useBlobText(content.blob?.hash, load);
-  if (!content.blob) return <Pre>{content.text ?? ''}</Pre>;
-  if (blob.data) {
-    return <Pre>{blob.data.binary ? `(binary, ${blob.data.size} bytes)` : blob.data.text}</Pre>;
-  }
-  return (
-    <div>
-      <Pre>{`${content.text ?? ''}…`}</Pre>
-      <button type="button" className="mt-1 text-xs text-sky-600" onClick={() => setLoad(true)}>
-        {blob.isFetching ? 'loading…' : `load full content (${tokens(content.byteLen)} bytes)`}
-      </button>
-    </div>
-  );
-}
-
-function BlockView({ b }: { b: ContentBlock }) {
-  const flags = decodeContentFlags(b.flags);
-  return (
-    <div className="mb-2">
-      <div className="mb-0.5 text-xs text-zinc-500">
-        {b.role} · {b.kind}
-        {flags.length > 0 ? ` · ${flags.join(', ')}` : ''}
-        {b.tokensEst !== undefined ? ` · ~${tokens(b.tokensEst)} tok` : ''}
-      </div>
-      {flags.includes('encrypted') && !b.content.text ? (
-        <NotRecorded />
-      ) : (
-        <FullText content={b.content} />
-      )}
-    </div>
-  );
-}
-
-function UsageView({ u, context }: { u: Usage; context?: number | null }) {
-  return (
-    <KV
-      rows={[
-        ['input (uncached)', tokens(u.input)],
-        ['cache read', tokens(u.cacheRead)],
-        ['cache write', tokens(u.cacheWrite)],
-        ['output', tokens(u.output)],
-        ...(u.reasoning > 0 ? ([['reasoning', tokens(u.reasoning)]] as [string, string][]) : []),
-        ...(context !== undefined ? ([['context', tokens(context)]] as [string, string][]) : []),
-      ]}
-    />
-  );
-}
-
-function RawView({ raw, label = 'Raw JSON' }: { raw: RawRef | undefined; label?: string }) {
-  const [show, setShow] = useState(false);
-  const q = useRaw(raw, show);
-  if (!raw) return null;
-  return (
-    <Section title={label}>
-      {!show ? (
-        <button type="button" className="text-xs text-sky-600" onClick={() => setShow(true)}>
-          show line {raw.line + 1} ({tokens(raw.len)} bytes)
-        </button>
-      ) : q.data ? (
-        <Pre>
-          {q.data.unparsable ? '(line is not valid JSON)' : JSON.stringify(q.data.json, null, 2)}
-        </Pre>
-      ) : (
-        <span className="text-xs text-zinc-400">
-          {q.error ? (q.error as Error).message : 'loading…'}
-        </span>
-      )}
-    </Section>
-  );
-}
 
 function HeaderView({ hash }: { hash: string }) {
   const h = useHeader(hash);
@@ -216,8 +138,22 @@ function Body({ sel, d }: { sel: Selection; d: TurnDetail }) {
             <HeaderView hash={s.requestHeaderHash} />
           </Section>
         ) : null}
+        <Section title="Context at this step">
+          <ContextAtStep
+            key={`${sel.sessionId}:${s.seq}`}
+            sessionId={sel.sessionId}
+            stepSeq={s.seq}
+          />
+        </Section>
         <RawView raw={s.raw} />
       </>
+    );
+  }
+  if (sel.kind === 'header') {
+    return (
+      <Section title={sel.from ? 'Request header change' : 'Request header'}>
+        {sel.from ? <HeaderDiffView from={sel.from} to={sel.to} /> : <HeaderView hash={sel.to} />}
+      </Section>
     );
   }
   if (sel.kind === 'tool') {
@@ -279,29 +215,8 @@ function Body({ sel, d }: { sel: Selection; d: TurnDetail }) {
       </>
     );
   }
-  const k = d.compactions.find((x) => x.seq === sel.seq);
-  if (!k) return <p className="text-sm text-zinc-500">Compaction not found.</p>;
-  const summary = d.blocks.find((b) => b.seq === k.summaryBlockSeq);
   return (
-    <>
-      <Section title="Compaction">
-        <KV
-          rows={[
-            ['trigger', k.trigger],
-            ['tokens', `${tokens(k.preTokens)} → ${tokens(k.postTokens)}`],
-            ['duration', duration(k.durationMs) || '–'],
-            ['epoch', `${k.epochBefore} → ${k.epochAfter}`],
-            ['kept messages', String(k.keptRefs.length)],
-            ['not recorded', k.missing.length > 0 ? k.missing.join(', ') : '–'],
-          ]}
-        />
-      </Section>
-      <Section title="Summary">{summary ? <BlockView b={summary} /> : <NotRecorded />}</Section>
-      <p className="text-xs text-zinc-500">
-        Shadowed content and before/after comparison arrive in M2.
-      </p>
-      <RawView raw={k.raw} />
-    </>
+    <CompactionDetail key={`${sel.sessionId}:${sel.seq}`} sessionId={sel.sessionId} seq={sel.seq} />
   );
 }
 

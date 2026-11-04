@@ -17,7 +17,15 @@ export type LedgerRow =
       step: Step;
       text: string;
     }
-  | { kind: 'header'; key: string; depth: number; from?: string; to: string }
+  | {
+      kind: 'header';
+      key: string;
+      depth: number;
+      sessionId: string;
+      turn: Turn;
+      from?: string;
+      to: string;
+    }
   | {
       kind: 'tool';
       key: string;
@@ -99,6 +107,8 @@ export function buildRows(rootId: string, src: RowSources): LedgerRow[] {
             kind: 'header',
             key: `${id}:h${step.seq}`,
             depth: depth + 1,
+            sessionId,
+            turn,
             to: step.requestHeaderHash,
             ...(lastHeader ? { from: lastHeader } : {}),
           });
