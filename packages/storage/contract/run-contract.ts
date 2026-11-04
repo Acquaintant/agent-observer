@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe } from 'vitest';
 import type { Storage, StorageFactory } from '../src/storage';
 import { blobSpecs } from './blobs.spec';
+import { codexSpecs } from './codex.spec';
 import type { ContractContext } from './context';
 import { ingestSpecs } from './ingest.spec';
 import { lifecycleSpecs } from './lifecycle.spec';
@@ -70,6 +71,8 @@ export function runStorageContract(
     describe('ingest', () => ingestSpecs(ctx, fixtures));
     describe('query', () => querySpecs(ctx, fixtures));
     describe('blobs', () => blobSpecs(ctx, fixtures));
+    // Codex specs all replay golden data; the empty test double has none to run.
+    if (fixtures) describe('codex', () => codexSpecs(ctx));
   });
 }
 export { dump, sessionsOf } from './golden-data';

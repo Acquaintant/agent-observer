@@ -67,6 +67,9 @@ describe('sqlite storage', () => {
       ALTER TABLE context_items DROP COLUMN raw_line;
       ALTER TABLE context_items DROP COLUMN raw_offset;
       ALTER TABLE context_items DROP COLUMN raw_len;
+      ALTER TABLE tool_calls DROP COLUMN extra_preview;
+      ALTER TABLE tool_calls DROP COLUMN extra_blob_id;
+      ALTER TABLE tool_calls DROP COLUMN extra_bytes;
       DELETE FROM schema_migrations WHERE version > 4;
       INSERT INTO sessions(id, agent, native_id, root_session_id, adapter_version)
         VALUES ('claude:00000000-0000-4000-8000-000000000001', 'claude-code', 'n', 'claude:00000000-0000-4000-8000-000000000001', 1);
@@ -86,6 +89,43 @@ describe('sqlite storage', () => {
     ).map((c) => c.name);
     expect(cols).toEqual(expect.arrayContaining(['raw_file_id', 'raw_offset']));
     expect(check.prepare('SELECT count(*) AS n FROM context_items').get()).toEqual({ n: 1 });
+    check.close();
+  });
+
+  it('upgrades a v5 database (M2) to the current schema, keeping its tool calls', async () => {
+    const path = join(tmp(), 'v5.db');
+    const s = await createSqliteStorage({ path });
+    await s.migrate();
+    await s.close();
+    const db = new DatabaseSync(path);
+    db.exec(`ALTER TABLE tool_calls DROP COLUMN extra_preview;
+      ALTER TABLE tool_calls DROP COLUMN extra_blob_id;
+      ALTER TABLE tool_calls DROP COLUMN extra_bytes;
+      DELETE FROM schema_migrations WHERE version > 5;
+      INSERT INTO sessions(id, agent, native_id, root_session_id, adapter_version)
+        VALUES ('codex:00000000-0000-4000-8000-000000000001', 'codex', 'n', 'codex:00000000-0000-4000-8000-000000000001', 1);
+      INSERT INTO turns(session_id, seq, trigger, status) VALUES ('codex:00000000-0000-4000-8000-000000000001', 0, 'human', 'completed');
+      INSERT INTO steps(session_id, turn_id, seq, seq_in_turn, context_epoch, usage_source)
+        VALUES ('codex:00000000-0000-4000-8000-000000000001', 1, 0, 0, 0, 'reported');
+      INSERT INTO tool_calls(session_id, turn_id, step_id, seq, native_call_id, name, status)
+        VALUES ('codex:00000000-0000-4000-8000-000000000001', 1, 1, 0, 'call_1', 'exec', 'ok');`);
+    db.close();
+    const up = await createSqliteStorage({ path });
+    await up.migrate();
+    await up.close();
+    const check = new DatabaseSync(path, { readOnly: true });
+    const v = check.prepare('SELECT max(version) AS v FROM schema_migrations').get() as {
+      v: number;
+    };
+    expect(v.v).toBe(SCHEMA_VERSION);
+    const cols = (check.prepare('PRAGMA table_info(tool_calls)').all() as { name: string }[]).map(
+      (c) => c.name,
+    );
+    expect(cols).toEqual(expect.arrayContaining(['extra_preview', 'extra_blob_id', 'extra_bytes']));
+    expect(check.prepare('SELECT name, extra_preview FROM tool_calls').get()).toEqual({
+      name: 'exec',
+      extra_preview: null,
+    });
     check.close();
   });
 

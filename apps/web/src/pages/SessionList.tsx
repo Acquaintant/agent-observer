@@ -38,7 +38,7 @@ function Row({ s }: { s: SessionSummary }) {
           <span title="compactions">◆ {s.stats.compactionCount}</span>
         ) : null}
         {s.stats.subagentCount > 0 ? (
-          <span title="subagents">⑂ {s.stats.subagentCount}</span>
+          <span title="subagent spawn calls">⑂ {s.stats.subagentCount}</span>
         ) : null}
       </div>
     </a>
@@ -47,8 +47,9 @@ function Row({ s }: { s: SessionSummary }) {
 
 export function SessionList() {
   const [status, setStatus] = useState('');
+  const [agent, setAgent] = useState('');
   const [text, setText] = useState('');
-  const q = useSessions(status ? { status } : {});
+  const q = useSessions({ ...(status ? { status } : {}), ...(agent ? { agent } : {}) });
   const sessions = useMemo(() => q.data?.pages.flatMap((p) => p.sessions) ?? [], [q.data]);
   const groups = useMemo(() => {
     const needle = text.trim().toLowerCase();
@@ -74,6 +75,17 @@ export function SessionList() {
           onChange={(e) => setText(e.target.value)}
         />
         <select
+          aria-label="agent"
+          className="rounded border border-zinc-300 bg-transparent px-2 py-1 text-sm dark:border-zinc-700"
+          value={agent}
+          onChange={(e) => setAgent(e.target.value)}
+        >
+          <option value="">all agents</option>
+          <option value="claude-code">Claude Code</option>
+          <option value="codex">Codex</option>
+        </select>
+        <select
+          aria-label="status"
           className="rounded border border-zinc-300 bg-transparent px-2 py-1 text-sm dark:border-zinc-700"
           value={status}
           onChange={(e) => setStatus(e.target.value)}
@@ -112,7 +124,8 @@ export function SessionList() {
       ) : null}
       {!q.isLoading && sessions.length === 0 ? (
         <p className="p-6 text-sm text-zinc-500">
-          No sessions yet. The ingest worker imports ~/.claude/projects in the background.
+          No sessions yet. The ingest worker imports ~/.claude/projects and ~/.codex/sessions in the
+          background.
         </p>
       ) : null}
     </div>

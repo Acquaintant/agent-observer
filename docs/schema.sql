@@ -266,6 +266,11 @@ CREATE TABLE tool_calls(
   result_raw_line     INTEGER,
   result_raw_offset   INTEGER,
   result_raw_len      INTEGER,
+  -- 0006（M3）：结构化执行详情的 JSON（Codex 执行的命令、退出码、耗时、文件改动 diff），
+  -- 与 output 相同：≤ 2 KiB 内联，否则 512 字符预览 + blob
+  extra_preview       TEXT,
+  extra_blob_id       INTEGER,  -- 引用 blobs(id)；ALTER 加列不带 REFERENCES，清扫靠 BLOB_REFS
+  extra_bytes         INTEGER,
   UNIQUE (session_id, native_call_id)
 ) STRICT;
 CREATE INDEX tool_calls_step    ON tool_calls(step_id, seq);

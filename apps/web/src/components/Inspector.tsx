@@ -1,5 +1,5 @@
 /** Inspector (design.md §7): content, usage, request header and raw JSON of the selected item. */
-import type { TurnDetail } from '@agent-observer/model';
+import type { TextOrBlob, TurnDetail } from '@agent-observer/model';
 import { useQuery } from '@tanstack/react-query';
 import { type ReactNode, useState } from 'react';
 import { turnDetailQuery, useBlobText, useHeader } from '../api/client';
@@ -9,6 +9,25 @@ import { BlockView, FullText, RawView, UsageView } from './blocks';
 import { CompactionDetail, ContextAtStep, HeaderDiffView } from './ContextView';
 import { KV, NotRecorded, Pre, Section, ToolStatus } from './common';
 import { duration, tokens, turnIdOf, when } from './format';
+
+/** Request-shaping settings worth surfacing (Codex turn_context: approval / sandbox policy). */
+const PARAM_KEYS = [
+  'effort',
+  'summary',
+  'approval_policy',
+  'approvals_reviewer',
+  'sandbox_policy',
+  'file_system_sandbox_policy',
+  'permission_profile',
+  'collaboration_mode',
+];
+
+function paramText(v: unknown): string {
+  if (typeof v === 'string') return v;
+  if (v && typeof v === 'object' && 'type' in v && Object.keys(v).length === 1)
+    return String((v as { type: unknown }).type);
+  return JSON.stringify(v);
+}
 
 function HeaderView({ hash }: { hash: string }) {
   const h = useHeader(hash);
@@ -29,6 +48,15 @@ function HeaderView({ hash }: { hash: string }) {
           ['system prompt', `~${tokens(h.data.systemTokensEst)} tok`],
           ['tools', `${h.data.toolNames.length} (~${tokens(h.data.toolsTokensEst)} tok)`],
           ['first seen', when(h.data.firstSeenAt)],
+          ...PARAM_KEYS.filter((k) => h.data.params[k] !== undefined).map(
+            (k) =>
+              [
+                k.replace(/_/g, ' '),
+                <span key={k} className="font-mono text-xs">
+                  {paramText(h.data.params[k])}
+                </span>,
+              ] as [string, ReactNode],
+          ),
         ]}
       />
       <details className="mt-1 text-xs">
@@ -57,6 +85,110 @@ function HeaderView({ hash }: { hash: string }) {
         </div>
       ) : null}
     </div>
+  );
+}
+
+interface ExtraCommand {
+  command?: string[];
+  cwd?: string;
+  parsed?: string[];
+  status?: string;
+  exitCode?: number;
+  durationMs?: number;
+  output?: string;
+  outputTruncated?: boolean;
+}
+interface ExtraChange {
+  path: string;
+  type?: string;
+  diff?: string;
+  content?: string;
+  movePath?: string;
+}
+interface Extra {
+  commands?: ExtraCommand[];
+  changes?: ExtraChange[];
+}
+
+/** Commands run and files changed by a tool call (Codex exec / apply_patch; `ToolCall.extra`). */
+function ExtraView({ extra }: { extra: TextOrBlob }) {
+  const [load, setLoad] = useState(false);
+  const blob = useBlobText(extra.blob?.hash, load);
+  const text = extra.blob ? (blob.data && !blob.data.binary ? blob.data.text : null) : extra.text;
+  if (text === null || text === undefined) {
+    return (
+      <button type="button" className="text-xs text-sky-600" onClick={() => setLoad(true)}>
+        {blob.isFetching
+          ? 'loading…'
+          : `load commands and file changes (${extra.byteLen.toLocaleString()} bytes)`}
+      </button>
+    );
+  }
+  let x: Extra;
+  try {
+    x = JSON.parse(text) as Extra;
+  } catch {
+    return <Pre>{text}</Pre>;
+  }
+  return (
+    <>
+      {(x.commands ?? []).length > 0 ? (
+        <Section title={`Commands (${x.commands?.length})`}>
+          {(x.commands ?? []).map((c, i) => (
+            <div key={`${i}:${c.command?.join(' ')}`} className="mb-2">
+              <div className="flex flex-wrap gap-2 text-xs text-zinc-500">
+                <span className="font-mono text-zinc-800 dark:text-zinc-200">
+                  {(c.parsed?.join(' && ') || c.command?.join(' ')) ?? ''}
+                </span>
+                {c.exitCode !== undefined ? <span>exit {c.exitCode}</span> : null}
+                {c.durationMs !== undefined ? <span>{duration(c.durationMs) || '0ms'}</span> : null}
+                {c.status && c.status !== 'completed' ? <span>{c.status}</span> : null}
+              </div>
+              {c.output ? (
+                <Pre>{`${c.output}${c.outputTruncated ? '\n… (truncated; full output in the tool result)' : ''}`}</Pre>
+              ) : null}
+            </div>
+          ))}
+        </Section>
+      ) : null}
+      {(x.changes ?? []).length > 0 ? (
+        <Section title={`File changes (${x.changes?.length})`}>
+          {(x.changes ?? []).map((c, i) => (
+            <div key={`${i}:${c.path}`} className="mb-2">
+              <div className="text-xs text-zinc-500">
+                <span className="font-mono text-zinc-800 dark:text-zinc-200">{c.path}</span>{' '}
+                {c.type ?? ''}
+                {c.movePath ? ` → ${c.movePath}` : ''}
+              </div>
+              {c.diff || c.content ? <DiffText text={c.diff ?? c.content ?? ''} /> : null}
+            </div>
+          ))}
+        </Section>
+      ) : null}
+    </>
+  );
+}
+
+function DiffText({ text }: { text: string }) {
+  return (
+    <pre className="max-h-[50vh] overflow-auto whitespace-pre-wrap break-words rounded bg-zinc-50 p-2 text-xs dark:bg-zinc-900">
+      {text.split('\n').map((l, i) => (
+        <div
+          key={i}
+          className={
+            l.startsWith('+') && !l.startsWith('+++')
+              ? 'text-emerald-700 dark:text-emerald-400'
+              : l.startsWith('-') && !l.startsWith('---')
+                ? 'text-rose-700 dark:text-rose-400'
+                : l.startsWith('@@')
+                  ? 'text-sky-700 dark:text-sky-400'
+                  : ''
+          }
+        >
+          {l || ' '}
+        </div>
+      ))}
+    </pre>
   );
 }
 
@@ -200,6 +332,7 @@ function Body({ sel, d }: { sel: Selection; d: TurnDetail }) {
         <Section title="Output">
           {c.output ? <FullText content={c.output} /> : <NotRecorded />}
         </Section>
+        {c.extra ? <ExtraView extra={c.extra} /> : null}
         {hooks.length > 0 ? (
           <Section title="Hooks">
             {hooks.map((h) => (

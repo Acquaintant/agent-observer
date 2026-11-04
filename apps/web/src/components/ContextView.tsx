@@ -21,7 +21,7 @@ import {
 } from '../api/client';
 import { jumpToStep, jumpToTurn, useUi } from '../state/selection';
 import { BlockView, RawView } from './blocks';
-import { Badge, KV, NotRecorded, Section } from './common';
+import { Badge, ENCRYPTED_LABEL, KV, NotRecorded, Section } from './common';
 import { stepLabel, stepNumbers } from './curve-geometry';
 import { duration, tokens, when } from './format';
 import { diffLines, systemLines } from './line-diff';
@@ -35,7 +35,7 @@ const KIND_STYLE: Record<string, string> = {
 
 function preview(b: ContentBlock | undefined): string {
   if (!b) return '';
-  if (decodeContentFlags(b.flags).includes('encrypted') && !b.content.text) return '(encrypted)';
+  if (decodeContentFlags(b.flags).includes('encrypted') && !b.content.text) return ENCRYPTED_LABEL;
   return (b.content.text ?? '').replace(/\s+/g, ' ').slice(0, 140);
 }
 
@@ -306,7 +306,14 @@ function TriggerTab({ d }: { d: Detail }) {
         ) : (
           <ul className="text-xs text-zinc-500">
             {k.missing.map((m) => (
-              <li key={m}>{MISSING_LABEL[m] ?? m}: 未记录（v2 可补）</li>
+              <li key={m}>
+                {MISSING_LABEL[m] ?? m}:{' '}
+                {m === 'summary' &&
+                d.summary &&
+                decodeContentFlags(d.summary.flags).includes('encrypted')
+                  ? ENCRYPTED_LABEL
+                  : '未记录（v2 可补）'}
+              </li>
             ))}
           </ul>
         )}
@@ -543,7 +550,9 @@ export function HeaderDiffView({ from, to }: { from: string; to: string }) {
           ],
           [
             'tools',
-            `${d.a.toolNames.length} → ${d.b.toolNames.length} (~${tokens(d.a.toolsTokensEst)} → ~${tokens(d.b.toolsTokensEst)} tok)`,
+            d.a.toolNames.length === 0 && d.b.toolNames.length > 0
+              ? `earlier tools not recorded → ${d.b.toolNames.length} (~${tokens(d.b.toolsTokensEst)} tok)`
+              : `${d.a.toolNames.length} → ${d.b.toolNames.length} (~${tokens(d.a.toolsTokensEst)} → ~${tokens(d.b.toolsTokensEst)} tok)`,
           ],
           ['parameters', d.paramsChanged.length > 0 ? d.paramsChanged.join(', ') : 'unchanged'],
         ]}

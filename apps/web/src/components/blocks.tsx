@@ -8,7 +8,7 @@ import {
 } from '@agent-observer/model';
 import { useState } from 'react';
 import { useBlobText, useRaw } from '../api/client';
-import { KV, NotRecorded, Pre, Section } from './common';
+import { Encrypted, KV, Pre, Section } from './common';
 import { tokens } from './format';
 
 export function FullText({ content }: { content: TextOrBlob }) {
@@ -38,7 +38,7 @@ export function BlockView({ b }: { b: ContentBlock }) {
         {b.tokensEst !== undefined ? ` · ~${tokens(b.tokensEst)} tok` : ''}
       </div>
       {flags.includes('encrypted') && !b.content.text ? (
-        <NotRecorded />
+        <Encrypted />
       ) : (
         <FullText content={b.content} />
       )}

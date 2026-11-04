@@ -81,10 +81,12 @@ src/
   watcher.ts        fs.watch 加定时 stat 兜底，发出 FileChanged 事件，带防抖
   reader.ts         从给定偏移读取，按换行切分，保留半行；返回 RawRecord[] 和新的偏移；
                     linesFromBytes 对内存里的存档原文做同样的切分
-  zstd.ts           .zst 流式解压；解压后的偏移映射
+  zstd.ts           .zst：帧头里的解压后大小（zstdContentSize）；流式解码（zstdPieces）、按行流式读并记下
+                    head hash / 各块末尾的尾部指纹（ZstdLines）、前缀探测（zstdProbe）、完整校验（zstdValidate）
   fingerprint.ts    head_hash、tail_fp 的计算（文件和内存字节两种）
-  identity.ts       判断文件是被追加、被改写，还是迁移成了 .zst / 挪进了 archived_sessions
-  liveness.ts       live 判断：Claude 看 ~/.claude/sessions/<pid>.json 和进程是否存在，Codex 看修改时间和 task_complete
+  identity.ts       判断文件是被追加还是被改写；Codex 同一线程的多份副本（.jsonl / .zst / archived）排序选主副本
+                    （pickCodexPrimaries：最长优先，live 且更新的 .jsonl 最先；candidates 是解码失败时的后备顺序）
+  liveness.ts       live 判断：Claude 看 ~/.claude/sessions/<pid>.json 和进程是否存在，Codex 看修改时间（.jsonl 5 分钟内；.zst 已结束）
 ```
 
 ### 3.3 `packages/adapter-claude-code`、`packages/adapter-codex`
@@ -124,7 +126,22 @@ test/
   *.test.ts             用 fixtures/claude-code/* 做快照测试
 ```
 
-Codex 适配器结构相同，多一个 `compacted.ts`（`replacement_history`、`compaction_response_id` 关联），以及按 `response_id` 切分 Step 的 `step-boundary.ts`。
+Codex 适配器（M3 的实际布局）：
+
+```
+src/
+  index.ts              导出 Adapter（ADAPTER_VERSION）
+  parser.ts             CodexParser：session_meta / turn_context / response_item / event_msg / compacted 分发，维护 safePoint
+  step-boundary.ts      按 response_id（或 token_count）切分 Step，输出项先缓存、usage 到达时发出：两种格式（token_usage_record / token_count）；挂起的 usage 记录；排队的工具输出
+  compacted.ts          replacement_history、compaction_response_id 关联压缩调用的 usage
+  items.ts              Responses API 条目 → 内容块（消息、推理、继承历史的 replayed 块）
+  header.ts             request/header：base_instructions、工具定义、turn_context 参数，sha256 去重
+  rules.ts              忽略的记录类型、工具名和分类、usage 换算、轮触发方式
+  json.ts               JSON 取值小工具、canonicalJson
+test/
+  fixtures.test.ts      fixtures/codex/* 快照测试
+  records.test.ts       每种记录格式的小用例（旧格式 token_count、孤立 usage、fork 历史……）
+```
 
 ### 3.4 `packages/storage`（接口和契约测试）
 
@@ -161,6 +178,7 @@ src/
     0003_search.ts      FTS5 虚拟表（SQLite 独有，用 sql`` 原样写）
     0004_ctime.ts       files.ctime_ms
     0005_context_items.ts  context_items 的 raw_* 列（截断时删除尾部产生的条目）+ ctx_dropped、ctx_raw 索引
+    0006_tool_extra.ts     tool_calls 的 extra_preview / extra_blob_id / extra_bytes（ToolCall.extra：Codex 命令输出、文件 diff）
   schema.ts             Kysely 的数据库类型定义（表 → 列类型）
   ingest-repo.ts        IngestRepository 实现：commitBatch 在 BEGIN IMMEDIATE 事务里执行；raw_chunks 写入；
                         readRawArchive（从 0 连续覆盖时按存档本身的范围拼出原文）
@@ -201,12 +219,15 @@ src/
   serve.ts          startServer：迁移、只读连接、写锁、起 ingest-host、只监听 127.0.0.1
   config.ts         读取 ~/.agent-observer/config.json（用 zod 校验），合并命令行参数
   storage.ts        根据配置创建存储实现（v1 只有 sqlite）
-  ingest-host.ts    启动 ingest worker（或在主线程内运行），崩溃后带退避重启，转发 ChangeSet
+  ingest-host.ts    启动 ingest worker（或在主线程内运行；堆上限 384/32 MB），崩溃后带退避重启，转发 ChangeSet；
+                    内存不足或连续两次崩在同一文件时隔离该文件（design.md §5.4）
   ingest-worker.ts  worker_thread 入口（构建为 dist/ingest-worker.mjs）
   writer-lock.ts    单写者锁文件（见 §4）
   once.ts           ingest --once、rebuild
   doctor.ts         doctor 检查（含无法从存档重建的会话）
   privacy.ts        输出前去掉账号字段（规则在 model 的 privacy.ts）
+  account-sources.ts 账号来源（AccountSource）：config 的 privacy.extraValues，以及 ~/.claude.json 的 oauthAccount（mtime 变了才重读；刻意不读 ~/.codex/auth.json）；
+                    并入内存中的掩码集合（每个轮询周期刷新）
   static.ts         生产模式下托管 web 的构建产物
   routes/           （预留；M1 的路由都在 app.ts）
 ```
@@ -302,9 +323,14 @@ src/
     "codex": { "enabled": true, "roots": ["~/.codex/sessions", "~/.codex/archived_sessions"] }
   },
   "retention": { "pruneAfterDays": 180, "maxDbBytes": 2147483648 },
-  "ingest": { "pollIntervalMs": 3000 }
+  "ingest": { "pollIntervalMs": 3000 },
+  "privacy": { "extraValues": [], "claudeJsonPath": "~/.claude.json" }
 }
 ```
+
+`privacy.extraValues`：额外要在所有 API 输出里替换的账号值（例如在提示词里写过的邮箱），只在 server 内存里用，不入库、不经 API 返回，`doctor` 只显示条数（design.md §6）。Codex 的登录邮箱不会被自动识别，需要时写在这里。
+
+`privacy.claudeJsonPath`：Claude 账号来源读取的文件，默认 `~/.claude.json`；只取 `oauthAccount` 的邮箱、账号 uuid 和组织 uuid，只在内存里用。`~/.codex/auth.json` 存的是 token，任何代码都不读它。
 
 以后加远端时，配置写成 `"storage": { "kind": "postgres", "url": "postgres://…", "redact": true }`。
 

@@ -122,7 +122,7 @@ Step {                                  // 一步 = 一次模型请求和它的�
 }
 
 ContentBlock {                          // 消息内容：text / thinking / reasoning / tool_use / tool_result / image / attachment / summary / meta
-  seq; role; kind; text | preview + blobRef; flags;   // flags：meta、synthetic、encrypted、compact_summary、sidechain
+  seq; role; kind; text | preview + blobRef; flags;   // flags：meta、synthetic、encrypted、compact_summary、sidechain、replayed（只进上下文模型的历史：Codex fork 子线程继承的父历史、replacement_history）
 }
 
 ToolCall {
@@ -130,6 +130,7 @@ ToolCall {
   input; output: preview + blobRef;
   status: 'pending' | 'ok' | 'error' | 'denied' | 'interrupted';
   exitCode?; durationMs?; subagentSessionId?;
+  extra?: preview + blobRef;             // 结构化补充（Codex：exec 的命令 / 退出码 / 耗时 / 输出，apply_patch 的文件改动和 diff），JSON
 }
 
 HookRun { event; command; decision?; exitCode; durationMs; stdout/stderr: blobRef; toolCallId? }
@@ -188,7 +189,7 @@ RawRef { fileId; line; offset; len }    // 每个实体都带，界面可以一�
 | `system/turn_duration` | `turn/end`（带 durationMs） |
 | `assistant`，按 `message.id` 分组，内容块按到达顺序（同一消息的行按 `apiBlockIndex` 依次写出；块的 seq 一经提交就不再改，所以不按 `apiBlockIndex` 重排） | 一个 Step 的 `step/output`、`step/usage` |
 | `assistant.requestRef` → `api-request` + `api-request-shape` | `request/header`（系统提示词、工具定义、参数）。消息链 base/keep/tail 和 `api-request-blob` 不使用：上下文按记录本身重建（§3.1） |
-| `tool_use` 块 / `user.tool_result` + `toolUseResult` | `tool/call` / `tool/result` |
+| `tool_use` 块 / `user.tool_result` + `toolUseResult` | `tool/call` / `tool/result`（Claude 不填 `tool/result.extra`；该字段是适配器给的结构化补充，存进 `ToolCall.extra`，见 4.2） |
 | `attachment.hook_success` | `hook/run` |
 | `<session>/subagents/agent-*.jsonl` + `.meta.json.toolUseId` | 子会话 + `subagent/link` |
 | `system/compact_boundary` | `compaction/start`，带 trigger、preTokens、postTokens、durationMs、保留的消息 |
@@ -203,16 +204,18 @@ RawRef { fileId; line; offset; len }    // 每个实体都带，界面可以一�
 
 | 原始记录 | 统一事件 |
 |---|---|
-| `session_meta` | `session/start`；`base_instructions` 和 `additional_tools` 组成首个 `request/header` |
+| `session_meta` | `session/start`；`base_instructions` 和 `dynamic_tools` / `compacted.replacement_history` 里的 `additional_tools` 组成 `request/header`。只认 `payload.id` 等于文件线程 ID 的那条（fork 会把父线程的 session_meta 一起拷进来） |
+| `turn_context` | 请求参数：model、effort、approval_policy、sandbox_policy、permission_profile、collaboration_mode 等进 `request/header.params`，按 sha256 去重 |
 | `event_msg.task_started` / `task_complete` / `turn_aborted` | `turn/start` / `turn/end`（带 duration_ms、time_to_first_token_ms） |
-| 按 `token_usage_record.response_id` 切分 | Step 边界和 usage |
+| 按 `token_usage_record.response_id` 切分（旧格式用 `token_count.last_token_usage`，没有 id） | Step 边界和 usage：输出项先缓存，usage 到达时发出 Step；`input = input_tokens − cached_input_tokens − cache_write`，`cacheRead = cached_input_tokens`（`cache_write` 在现有数据里都是 0，按"计入 input、不计入 cached"处理）。**token_usage_record 时代**（文件里出现过一条 token_usage_record）：Codex 在响应还在流式输出时就执行工具，所以工具输出、子 agent 消息（agent_message）、注入的上下文、web 搜索结果会夹在同一请求的输出项和它的 usage 之间——这些先排队，Step 发出后紧跟着发出；只有 usage 记录、轮结束、`compacted`、新的用户提示词会结束一个 Step。之后的 `token_count` 只是重复（或压缩后的估算），忽略。**token_count 时代**（旧文件、或续接的会话在第一条 token_usage_record 之前）：工具输出和输入消息也结束 Step，下一条 usage 补给它；与上一条相同的 usage 视为重复忽略。时代还没确定时，缓存里工具输出 / 输入消息的位置会记下来：第一条 usage 是 `token_count` 时（旧文件里前几个请求没有 token_count），缓存按这些位置切开，和 token_count 时代一样，前面几段是没有 usage 的 Step，这条 usage 给最后一段有输出项的。轮结束之后才到、而当时没有打开的 Step 也没有等待 usage 的 Step 的 `token_count` 被忽略。token_usage_record 先挂起一条记录：紧跟的 `compacted` 的 `compaction_response_id` 与之相同时它只属于压缩调用（作为 `callUsage`，不产生 Step、不计入会话总量），否则随缓存的输出项发出（没有输出项时是空 Step）。还没确定时代就被结束的 Step，之后到达的 token_usage_record 把 response_id 补给它 |
 | `response_item.message` / `reasoning` | `step/output`（推理没有 summary 时标为 encrypted） |
-| `function_call`、`custom_tool_call` 及其 `*_output`；`item_completed` 补充耗时和退出码 | `tool/call` / `tool/result`（两处重复的输出靠 blob 去重） |
-| `parent_thread_id`、`forked_from_*`；`collaboration.spawn_agent` | 子会话 + `subagent/link` |
+| `function_call`、`custom_tool_call`、`local_shell_call`、`tool_search_call`、`web_search_call`、`image_generation_call` 及其 `*_output`；托管 web 搜索只出现在 `item_completed` WebSearch 里时也作为 `web_search` 调用（同一 id 只记一次）；`item_completed` 的 CommandExecution / FileChange（旧格式 `exec_command_end` / `patch_apply_end` 带 call_id）补充耗时、退出码、命令输出和 diff | `tool/call` / `tool/result`，补充内容进 `tool/result.extra` → `ToolCall.extra`（命令输出每条截到 64 KiB，截断时 `outputTruncated`；两处重复的输出靠 blob 去重）。item_completed 的 item id 不是 call_id，所以只在能确定归属时挂上：输入里包含该命令（FileChange：改动的文件名）的唯一一个未完成调用，否则唯一一个未完成的 exec 类调用（exec、exec_command、shell、apply_patch…）；有歧义或没有未完成调用时丢弃（例如后台 `unified_exec_startup` 的完成通知） |
+| `parent_thread_id`、`forked_from_*`；`collaboration.spawn_agent` + `item_completed` SubAgentActivity | 子会话 + `subagent/link`（父、子两侧都会发；子线程的 root / depth 在存储层沿 parent 链推出，父子任一先导入都对）。fork 子线程开头拷贝的父历史（`ordinal` 小于 `subagent_history_start_ordinal`）只进上下文模型，标 `replayed`，不产生轮和步；继承历史里的 `compacted` 不产生压缩，而是替换掉它之前继承的上下文（只留 `replacement_history`），继承部分整体读完才发出。子线程的第一轮记为 `subagent`（不论 turn_attribution） |
 | `compacted` | `compaction/*`：`replacement_history` 作为压缩后的上下文；用 `compaction_response_id` 关联到对应的 token_usage_record，得到压缩调用的 usage |
-| `*.jsonl.zst`（`sessions/` 和 `archived_sessions/`） | 流式解压后走同一个适配器 |
+| `*.jsonl.zst`（`sessions/` 和 `archived_sessions/`） | 流式解压（`node:zlib` 的 `createZstdDecompress`）后按行走同一个适配器，解码缓冲只有一个读块加最长的一行（最大的样本解压后 53.8 MB）；整个进程的实测峰值另算：1.4 GB rollout 的首次全量导入约 560–650 MB RSS（导入 worker 的堆上限见 §5.4）；有已提交前缀时，先单独走一遍探测（流式读过前缀算 head hash / 尾部指纹），再走一遍解析；大小取帧头的 Frame_Content_Size，head hash 和尾部指纹在同一遍里算出；`.zst` 读完即结束，未收尾的 Step 在 `flush()` 发出。创建解析器时已不 live 的 `.jsonl`（`ParseContext.final`）也一样 |
+| `event_msg.task_complete` 等镜像记录、`world_state`、`ghost_snapshot` 等 | 忽略；不认识的记录发 `unknown`（去掉账号字段） |
 
-缺失项：`prompt`、`summary`（加密）、`rawOutput`。
+缺失项：`prompt`、`summary`（加密，界面显示"加密，未记录"）、`rawOutput`；没有关联到压缩调用时还缺 `callUsage`、`tokens`。压缩调用的 usage 只记在压缩上，不计入会话总量。ContextCompaction 的耗时出现在 `compacted` 之后时拿不到（`durationMs` 缺省）。账号字段（`creator_account_id`、`creator_user_id` 等）不入库，它们的值进隐私掩码集合。
 
 ### 4.3 版本适配
 
@@ -347,17 +350,21 @@ interface Redactor {                                         // 写入远端前�
 
 **存档策略**：
 - **Claude Code**：存原始行（`raw_chunks`）和解析后的完整内容。源文件被删后，会话状态改为 `source_missing`，数据全部保留，原始 JSON 从 `raw_chunks` 读。
-- **Codex**：只存解析后的完整内容，查看原始 JSON 时回源文件读。源文件不在时显示"原始记录不可用"。
+- **Codex**：只存解析后的完整内容（blob），不写 `raw_chunks`，查看原始 JSON 时回源文件读（`.zst` 流式解压到所需偏移）。源文件不在时显示"原始记录不可用"。
 
 ### 5.4 增量导入
 
 1. **发现**：用 `fs.watch` 监听两个根目录，同时每 2–5 秒轮询一次 stat 兜底（macOS 的文件事件可能被合并或漏掉）。对比每个文件的 `(dev, ino, size, mtime, ctime)` 和 `files` 表中的记录；都相同就直接跳过，不读文件、不算 hash（ctime 让只改了权限的文件也会被重试，例如修好了权限的出错文件）。导入出错的文件在每次进程启动后重试一次，之后只在 stat 变化后才重试。`.meta.json` 按 stat 缓存，不变就不重读。新增的内容里没有完整的一行（只追加了半行，或只改了 mtime）时只记下新的 stat，不重新解析。
-2. **读取**：从 `resume_offset` 读到文件末尾，每次读 1–4 MiB，只处理到最后一个换行符为止，没写完的半行留到下次再读。缓冲区按需扩容，以容纳最长 6.4 MB 的单行。`.zst` 文件不会被追加，一次性流式解压即可，RawRef 的偏移指解压后的位置。
-3. **从安全点重新解析**：一个 Step 会跨多行记录，一轮要等后面的记录出现才知道是否结束。所以检查点存两个偏移：`committed_offset` 是已读到的位置，`resume_offset` 是最早一个还没结束的轮的起点。导入进程内缓存每个文件的解析器状态：上次 `flush()` 没有产出事件（Claude Code 总是如此）时，缓存停在 `committed_offset`，追加的内容直接从那里接着解析，不删数据、不重放。没有缓存（冷启动、重启）或 `flush()` 产出过事件时，先删掉 `resume_offset` 之后的派生数据，再从那里重新解析写入。因为 ID 是确定性的，重复解析结果不变。CRLF 行尾也支持：每条记录带下一行的偏移（`nextOffset`），`resume_offset` 不会差一个字节。
+2. **读取**：从 `resume_offset` 读到文件末尾，每次读 1–4 MiB，只处理到最后一个换行符为止，没写完的半行留到下次再读。缓冲区按需扩容，以容纳最长 6.4 MB 的单行。`.zst` 文件不会被追加：stat 不变就不再解压；变了就流式重新判断：有已提交前缀时先流式读过前缀算 head hash / 尾部指纹（读到前缀后的第一个换行为止），再流式解析（RawRef 的偏移指解压后的位置）。
+3. **从安全点重新解析**：一个 Step 会跨多行记录，一轮要等后面的记录出现才知道是否结束。所以检查点存两个偏移：`committed_offset` 是已读到的位置，`resume_offset` 是最早一个还没结束的轮的起点。导入进程内缓存每个文件的解析器状态：上次 `flush()` 没有产出事件（Claude Code 总是如此；Codex：.zst 和创建解析器时已不 live 的 .jsonl（ParseContext.final）在 flush 发出缓存的 Step；live 的 .jsonl 会继续追加，所以不发）时，缓存停在 `committed_offset`，追加的内容直接从那里接着解析，不删数据、不重放。没有缓存（冷启动、重启）或 `flush()` 产出过事件时，先删掉 `resume_offset` 之后的派生数据，再从那里重新解析写入。因为 ID 是确定性的，重复解析结果不变。CRLF 行尾也支持：每条记录带下一行的偏移（`nextOffset`），`resume_offset` 不会差一个字节。
 4. **事务**：每批最多约 2000 行、8 MiB 或 50 毫秒，放在一个 `BEGIN IMMEDIATE` 事务里：写 blob → 写 raw_chunks（仅 Claude）→ 写派生数据 → 累加会话统计 → 增加会话的 `revision` → 写 `change_log` → 更新文件检查点 → `COMMIT`。进程崩溃后从上一个检查点重新读即可。
 5. **文件改写、迁移、删除**：
    - 文件变小、文件头 hash 变了、或尾部指纹对不上：说明文件被改写，删除对应会话的派生数据，从头重新导入。
-   - Codex 把 `.jsonl` 改写成 `.jsonl.zst`，或挪到 `archived_sessions/`：用会话 ID 匹配到已有记录，内容前缀一致就把旧文件标为 `superseded`，检查点转移到新文件。两份同时存在时优先用 `.zst`。
+   - Codex 把 `.jsonl` 改写成 `.jsonl.zst`，或挪到 `archived_sessions/`：按文件名里的线程 ID 归组，每个线程只导入一份——解压后最长的那份，一样长时优先 `.zst`、再优先 `archived_sessions/`；其余副本只计数（doctor 的"duplicate"），不登记。例外：修改时间在 5 分钟内（live）且比最长副本更新的 `.jsonl` 排第一——它是正在写的会话，前缀检查再决定追加还是重建；但它比最长副本短、而且字节正好是最长副本的前缀时，最长副本已经包含它的全部内容，仍以最长副本为主（否则界面会在它 live 的 5 分钟里少掉后面的 Step）。只有不是前缀（分叉了）或更长时，live 的 `.jsonl` 才排第一。同一次扫描里已按某个 stat 解码校验过的 `.zst` 不再重复解码。要被读的 `.zst`（新文件或 stat 变了）在还有别的副本时先完整解码一遍校验（解码失败、截断、长度和帧头不符都算坏），坏的标为 `error`（`last_error` 以 "not used:" 开头）并改用下一个副本，所以损坏或写了一半的 `.zst` 不会顶替健康的 `.jsonl`；stat 不变的坏文件之后直接跳过，不再解码。检查点转移前同样先校验新主副本。主副本换了文件时，把该线程已导入的旧文件（还在或已删除/挪走）标为 `superseded`，检查点转移到新文件，再按普通规则判断：内容前缀一致就当追加（例如恢复的会话写出比旧 `.zst` 更长的 `.jsonl`），不一致就重建。旧文件消失不会让会话变成 `source_missing`。
+   - Codex 的 live 判断：`.jsonl` 在 5 分钟内修改过算 live，`.zst` 一律算已结束。
+   - 文件错误的清除：`/api/status` 的 `lastError` 只在这个文件干净地导入、或以"未变"跳过且它的状态不是 `error`（确实可读）之后才清除；坏的 `.zst` 是唯一副本时，每次扫描都以"未变"跳过，错误一直保留。
+   - 同一会话里重复出现的 `response_id`（之后的轮里又出现）：写入时第二个起加 `#2`、`#3`……（按 `seq` 顺序，重新解析结果不变），不会撞唯一索引让整个文件进入 `error`。
+   - 导入 worker 的内存上限：`resourceLimits` 为 `{ maxOldGenerationSizeMb: 384, maxYoungGenerationSizeMb: 32 }`；1.4 GB rollout 的首次全量导入整个进程的实测峰值约 560–650 MB RSS。worker 内存不足（`ERR_WORKER_OUT_OF_MEMORY`），或连续两次在同一个当前文件（进度里的 `current`）上崩溃时，这个文件按当时的 stat 隔离：下一个 worker 把它标为 `error`（`last_error` 为 "too large / crashed the ingest worker"），stat 变之前都跳过，进程重启后也不再重试——而不是无限地重启、再崩溃。扫描循环结束后（标记消失的文件、存档重建、同步状态之前）进度里的 `current` 先清空，所以这些阶段崩溃时不隔离任何文件。解除隔离：文件变化，或停掉 server 后运行 `agent-observer rebuild <session>`（主线程、不受 worker 内存上限）。
    - Claude 的文件被清理：标记为 `missing`，数据保留。标记为 `missing` 的文件重新出现时，先把它改回 `active`，再按上面的规则判断（变短了就重建）；只有会话的**其他** missing 文件才会阻止重建。
    - 被改写的文件，它的 `raw_chunks` 在重建的同一事务里删掉，之后从头重新存档。
 6. **规则升级**：启动时，`adapter_version` 低于当前版本的会话逐个重建，源文件重建每个会话一个事务；存档重建按下文的崩溃恢复设计；存档层（包括 `raw_chunks`）不动。派生层的表结构有不兼容的变化时，丢弃整个派生层后从源文件和 `raw_chunks` 重新导入，存档层保持不动。
@@ -393,7 +400,7 @@ interface Redactor {                                         // 写入远端前�
 
 | 接口 | 用途 |
 |---|---|
-| `GET /api/sessions?agent=&cwd=&status=&q=` | 会话列表；带 `q` 时走全文检索 |
+| `GET /api/sessions?agent=&cwd=&status=&q=` | 会话列表；`agent` 为 `claude-code` 或 `codex`（其他值 400）；带 `q` 时走全文检索 |
 | `GET /api/sessions/:id/tree` | 主会话和所有子 agent |
 | `GET /api/sessions/:id/turns` | 轮列表 |
 | `GET /api/turns/:id` | 一轮的完整链路：步、内容块预览、工具调用、hook |
@@ -404,15 +411,19 @@ interface Redactor {                                         // 写入远端前�
 | `GET /api/blobs/:ref` | 按需加载的大块内容 |
 | `GET /api/raw?file=&offset=&len=` | 原始 JSON 记录 |
 | `GET /api/stream` | SSE：会话列表变化、会话内新增内容、导入进度 |
-| `GET /api/status` | 服务和导入状态（worker / 线程内、扫描进度、最近一次错误）、当前各适配器版本（`adapterVersions`） |
+| `GET /api/status` | 服务和导入状态 `ingest`：`mode`（worker / 线程内）、`running`、`progress`（`IngestProgress`：`phase` 为 `scan` / `idle`、`filesDone`、`filesTotal`、`current`；启动后第一次扫描前为 null）、`lastError`（出错的文件之后成功导入时清空）、`restarts`；当前各适配器版本（`adapterVersions`） |
 
-只监听 `127.0.0.1`，不向外发出任何请求；`Host` 头不是 `127.0.0.1:<port>` 或 `localhost:<port>` 的请求返回 403（防 DNS rebinding）。显示时隐藏 `creator_user_id`、`userEmail` 这类账号字段（键列表 `PRIVATE_KEYS` 在 `packages/model`）：
+只监听 `127.0.0.1`，不向外发出任何请求；`Host` 头不是 `127.0.0.1:<port>` 或 `localhost:<port>` 的请求返回 403（防 DNS rebinding）。显示时隐藏 `creator_user_id`、`creator_account_id`（Codex `session_meta`）、`userEmail` 这类账号字段（键列表 `PRIVATE_KEYS` 在 `packages/model`）：
 - 返回的 JSON 删掉这些键。
 - 从这些字段的值里提取**原子值**：其中的邮箱地址和 UUID；整个值是单个 token（不含空白）时取整个值。Claude Code 的 `session_context.userEmail` 是一整段话，只取其中的地址。
 - 导入时把学到的值随批次提交（`IngestBatch.privateValues`），存储按并集保存在 `app_state`（键 `private_values`），跨所有文件和会话（包括子 agent）有效，不经任何 API 返回。
 - server 每个请求读取这组值，在所有输出里替换：所有 JSON 响应（会话、树、轮、轮详情、工具输入输出、请求快照、搜索结果）的每个字符串、`/api/raw`、`/api/blobs`（UTF-8 文本按文本替换；其他编码和二进制按 latin1 逐字节视图替换其中的 ASCII 形式；和所有 `/api/*` 响应一样是 `no-store`）。邮箱和 UUID 不区分大小写；邮箱替换成 `[redacted:email]`，邮箱的本地部分（@ 之前，≥ 6 个字符、不是 admin/info/user/test/support/contact 这类常见词）单独出现（边界见下一条）时也替换成 `[redacted:email]`；其他值替换成 `[redacted:account]`。
 - 按值的形状而不是键名判断标识符（键名 `id`、`ref`、`cursor` 也会出现在工具输入和原始 JSON 里）：整个字符串符合标识符语法（`isIdValue`：我们的会话 / 实体 ID `claude|codex:<uuid>[/agent-x][#t3]`、列表 cursor `<ms>|<会话 ID>`、40–64 位 hex hash、UUID、按真实字母表的原生 ID：`toolu_` / `msg_` / `req_` 加 20–40 个字母数字，`agent-` 加 `a?` + 16–17 位 hex；子 agent 段同样）时不替换本地部分，但账号值整体出现时照样替换；其他字符串不论键名都照常替换。本地部分的边界：只有紧挨着的 ASCII 字母算连成一个词（`x<本地部分>`、`<本地部分>x` 不替换，以免误伤）；数字、标点、`+`、`%`、字符串首尾都是边界，前面是百分号转义（`%2F`、`%40`、`%2B`，转义里的 hex 字母不算）也是——所以 `feature-<本地部分>`、`toolu_<本地部分>`、`a+<本地部分>`、`%2FUsers%2F<本地部分>%2Fx`、`1<本地部分>`、`<本地部分>2026` 都会替换，真实 ID 靠上面的语法保留。所以本地部分恰好是 `claude`、`agent`、`codex` 这类词（这几个也在常见词表里）或出现在 ID 里时，会话 ID 和链接仍然可用。
 - 本地部分和主目录名相同时，路径里的这一段也会被替换：`cwd` 和文件路径显示为脱敏后的值；`?cwd=` 过滤在 server 端按未脱敏的原值匹配。
+- 另有**账号来源**（`packages/server/src/account-sources.ts` 的 `AccountSource`）：server 把各来源的值（同样拆出原子值，整条也保留）并入这组值，只在内存里，不入库、不写日志、不经任何 API 返回；这组值在进程生命周期内只增不减（新值并入，从不替换），所以退出登录或切换账号后，旧账号的值仍然被替换；`doctor` 只显示条数，不显示值。来源有两个：
+  - 配置 `privacy.extraValues: string[]`（`~/.agent-observer/config.json`，zod 校验：每条 4–500 个字符，最多 1000 条），用于不在任何账号字段里的值，例如在提示词里亲手写过的邮箱。
+  - Claude 账号：`~/.claude.json`（可用 `privacy.claudeJsonPath` 改路径）里 `oauthAccount` 的 `emailAddress`、`accountUuid`、`organizationUuid`，用同样的原子拆分，文件其余内容解析后立即丢弃。不论启用了哪些来源都读，所以只导入 Codex 的库也会替换 Claude 的账号值。启动时读一次，之后每个轮询周期只 stat，mtime 变了才重读。文件不存在时静默跳过（`doctor` 显示 found/missing 和条数）；读取或解析失败（例如写了一半）时保留上一次的值、不更新记下的 mtime，下个周期重试。
+  - **刻意不读 `~/.codex/auth.json`**：它存的是 OAuth / API token，为了替换一个邮箱去打开凭据文件不值得这份暴露面；任何代码路径都不打开它（有测试断言）。所以 Codex 的登录邮箱不会被自动识别——只导入 Codex 而正文里出现了这个邮箱时，要把它写进 `privacy.extraValues`，`doctor` 会提示这一点。Codex 的账号 id / user id 在记录的账号字段里，照常由导入学到。
 - 读取这组值失败、且本进程还没成功读到过时，`/api/*` 返回 500（"privacy filter unavailable"），不输出未脱敏的数据。
 - 搜索词包含某个账号值，或是某个账号值的一部分（≥ 4 个字符）时，返回空结果，避免通过命中位置泄露。
 - 解析时 Claude 适配器也会在渲染的附件文本里替换同一文件里已见到的值；无法识别的记录（含 `system/*`）先去掉账号字段、替换这些值再存成文本。
@@ -421,7 +432,9 @@ interface Redactor {                                         // 写入远端前�
 
 ## 7. 界面
 
-**会话列表**：按项目（cwd）分组，用 agent 标签区分来源，显示状态（live / 已结束 / 源文件已删除 / 已清理）、模型、轮数、总 token、压缩次数。支持全文搜索和过滤。
+**会话列表**：按项目（cwd）分组，用 agent 标签区分来源，显示状态（live / 已结束 / 源文件已删除 / 已清理）、模型、轮数、总 token、压缩次数。支持全文搜索和过滤（状态、agent）。首次导入时顶栏显示导入进度（已处理 / 总文件数）。
+
+**详情面板（Codex）**：只有 `encrypted_content` 的推理显示"加密，未记录"；工具调用下列出执行的命令（退出码、耗时、输出）和 apply_patch 的文件改动（diff 着色）；请求快照列出 turn_context 里的 approval / sandbox 策略。
 
 **会话视图**（参考 deepseek-harness 的 Trajectory 视图）
 
@@ -445,7 +458,7 @@ interface Redactor {                                         // 写入远端前�
 **压缩详情**分四个标签页：
 1. **触发**：自动还是手动，压缩前 token 数占上下文窗口的比例，耗时
 2. **被压掉的内容**：被遮蔽的那段上下文，在记录列表中淡化显示，可以跳转
-3. **摘要**：Claude Code 显示摘要原文；Codex 标注"已加密"；压缩提示词标注"未记录（v2 可补）"
+3. **摘要**：Claude Code 显示摘要原文；Codex 标注"加密，未记录"；压缩提示词标注"未记录（v2 可补）"
 4. **前后对比**：两侧并排显示压缩前后的上下文，标出原样保留的内容，以及 token 的变化
 
 **实时模式**：会话还在运行时，新的步骤会自动追加到列表末尾，可以选择是否自动滚动。

@@ -12,8 +12,8 @@ batches (they are a verbatim copy of the fixture); the raw archive is tested wit
 and `putRawChunk`.
 
 Provenance: `packages/ingest/test/golden.test.ts` produces the data by running the Claude Code
-adapter and the assembler over the redacted sample sessions in `fixtures/claude-code/`, and fails
-when the checked-in files are stale. Regenerate after changing the adapters or the assembler:
+and Codex adapters and the assembler over the redacted sample sessions in `fixtures/claude-code/`
+and `fixtures/codex/`, and fails when the checked-in files are stale. Regenerate after changing the adapters or the assembler:
 
     UPDATE_GOLDEN=1 pnpm vitest run packages/ingest/test/golden.test.ts
 

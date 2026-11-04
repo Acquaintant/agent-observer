@@ -7,13 +7,23 @@
 import type { Adapter, DiscoveredFile, SessionId, SessionStatus } from '@agent-observer/model';
 import {
   classifyClaudePath,
+  codexLive,
   discoverClaude,
   discoverCodex,
   liveClaudeSessions,
+  pickCodexPrimaries,
   SourceWatcher,
   statFile,
+  statUnchanged,
+  zstdValidate,
 } from '@agent-observer/source';
-import { type ChangeSet, type IngestRepository, SourceMissingError } from '@agent-observer/storage';
+import {
+  type ChangeSet,
+  emptyBatch,
+  type FileCheckpoint,
+  type IngestRepository,
+  SourceMissingError,
+} from '@agent-observer/storage';
 import type { BatchLimits } from './batcher';
 import {
   DEFAULT_ADAPTERS,
@@ -22,7 +32,10 @@ import {
   ingestFile,
   rebuildFromArchive,
   sessionIdForFile,
+  WORKER_CRASH_ERROR,
 } from './file-task';
+
+export { WORKER_CRASH_ERROR };
 
 export interface IngestRoots {
   claudeCode: string[];
@@ -37,6 +50,16 @@ export interface IngestProgress {
   current?: string;
 }
 
+/**
+ * A file the ingest host saw crash the worker (out of memory, or twice in a row), at the stat
+ * it had then. It is marked `error` and skipped until its stat changes.
+ */
+export interface QuarantinedFile {
+  path: string;
+  size: number;
+  mtimeMs: number;
+}
+
 export interface CoordinatorOptions {
   repo: IngestRepository;
   roots: IngestRoots;
@@ -47,7 +70,12 @@ export interface CoordinatorOptions {
   limits?: Partial<BatchLimits>;
   onChanges?: (changes: ChangeSet) => void;
   onProgress?: (progress: IngestProgress) => void;
-  onError?: (message: string) => void;
+  /** `path` is set for a per-file error (cleared through `onErrorCleared`). */
+  onError?: (message: string, path?: string) => void;
+  /** A file that failed before ingested cleanly (or was skipped as unchanged after a fix). */
+  onErrorCleared?: (path: string) => void;
+  /** Files that crashed an earlier worker (set by the ingest host). */
+  quarantine?: readonly QuarantinedFile[];
 }
 
 export interface ScanReport {
@@ -61,11 +89,21 @@ export class Coordinator {
   readonly #opts: CoordinatorOptions;
   readonly #adapters: readonly Adapter[];
   readonly #cache = new Map<string, FileState>();
+  /** `.zst` paths decoded successfully in this scan, with the stat they had (`#zstdUsable`). */
+  #validated = new Map<string, string>();
   /** Errored files already retried by this process (each is retried once at start). */
   readonly #retried = new Set<string>();
   readonly #known = new Map<string, DiscoveredFile>();
   readonly #status = new Map<SessionId, SessionStatus>();
   #live = new Set<string>();
+  /** Last seen mtime per Codex file (Codex liveness is by modification time). */
+  readonly #mtimes = new Map<string, number>();
+  /** Codex duplicates seen by the last scan (doctor / status). */
+  #codexDuplicates = 0;
+  /** Registered Codex files by thread id, loaded lazily once per scan. */
+  #codexFiles: Map<string, FileCheckpoint[]> | null = null;
+  /** Files whose last ingest reported an error to `onError`. */
+  readonly #failed = new Set<string>();
   #queue: Promise<unknown> = Promise.resolve();
   #watcher: SourceWatcher | undefined;
   #stopped = false;
@@ -88,6 +126,10 @@ export class Coordinator {
   }
 
   #statusFor = (file: DiscoveredFile): SessionStatus => {
+    if (file.agent === 'codex') {
+      const m = this.#mtimes.get(file.path);
+      return m !== undefined && codexLive(file.codec, m, Date.now()) ? 'live' : 'ended';
+    }
     const native = file.nativeSessionId?.toLowerCase() ?? '';
     const meta = file.meta as { finished?: unknown } | undefined;
     if (file.role === 'subagent' && meta?.finished === true) return 'ended';
@@ -102,14 +144,177 @@ export class Coordinator {
     this.#live = live;
   }
 
+  /**
+   * Claude files, plus one primary file per Codex thread (design.md §5.4): the same thread can
+   * exist as `.jsonl`, `.jsonl.zst` and a copy in archived_sessions; only the longest copy is
+   * ingested; the others are counted (`codexDuplicates`) and never registered.
+   */
   async #discover(): Promise<DiscoveredFile[]> {
     const out: DiscoveredFile[] = [];
     for (const r of this.#opts.roots.claudeCode) out.push(...(await discoverClaude(r)));
-    for (const r of this.#opts.roots.codex) out.push(...(await discoverCodex(r)));
+    const codex: DiscoveredFile[] = [];
+    for (const r of this.#opts.roots.codex) codex.push(...(await discoverCodex(r)));
+    let dupes = 0;
+    for (const g of await pickCodexPrimaries(codex)) {
+      out.push(await this.#chooseCodex(g.candidates));
+      dupes += g.others.length;
+    }
+    this.#codexDuplicates = dupes;
     return out.filter((f) => this.#adapters.some((a) => a.matches(f)));
   }
 
+  /**
+   * The first copy of a thread that decodes (design.md §5.4 step 5): a `.zst` that is about to
+   * be read (new, or its stat changed) while other copies exist is decoded first; a corrupt or
+   * truncated one is marked `error` and the next copy is used, so it never replaces a healthy
+   * `.jsonl`. A `.zst` already marked `error` with the same stat is skipped without decoding.
+   * The last candidate is always returned (its ingest reports the error).
+   */
+  async #chooseCodex(candidates: DiscoveredFile[]): Promise<DiscoveredFile> {
+    for (let i = 0; i < candidates.length - 1; i++) {
+      const c = candidates[i] as DiscoveredFile;
+      if (c.codec !== 'zstd') return c;
+      if (await this.#zstdUsable(c)) return c;
+    }
+    return candidates[candidates.length - 1] as DiscoveredFile;
+  }
+
+  /** Decodes a `.zst` unless its checkpoint already vouches for this stat; marks failures. */
+  async #zstdUsable(f: DiscoveredFile): Promise<boolean> {
+    const repo = this.#opts.repo;
+    const st = await statFile(f.path);
+    if (!st) return false;
+    const cp = await repo.getFileCheckpoint(f.path);
+    if (cp && statUnchanged(cp, st)) {
+      if (cp.status === 'error') return false;
+      if (cp.status === 'active') return true;
+    }
+    // Decoded once per scan at this stat (discovery and `#supersedeCopies` both ask).
+    const key = `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}`;
+    if (this.#validated.get(f.path) === key) return true;
+    try {
+      await zstdValidate(f.path);
+      this.#validated.set(f.path, key);
+      return true;
+    } catch (e) {
+      await this.#markError(f, cp, st, `not used: ${e instanceof Error ? e.message : String(e)}`);
+      return false;
+    }
+  }
+
+  /** Marks `f` `error` at stat `st` (it is skipped until the stat changes) and reports it. */
+  async #markError(
+    f: DiscoveredFile,
+    cp: FileCheckpoint | null,
+    st: NonNullable<Awaited<ReturnType<typeof statFile>>>,
+    message: string,
+  ): Promise<number> {
+    const repo = this.#opts.repo;
+    const target =
+      cp ??
+      (await repo.ensureFile({
+        agent: f.agent,
+        rootPath: f.rootPath,
+        path: f.path,
+        role: f.role,
+        codec: f.codec,
+        ...(f.nativeSessionId !== undefined ? { nativeSessionId: f.nativeSessionId } : {}),
+      }));
+    await repo.commitBatch(
+      emptyBatch({
+        fileId: target.fileId,
+        dev: st.dev,
+        ino: st.ino,
+        size: st.size,
+        mtimeMs: st.mtimeMs,
+        ctimeMs: st.ctimeMs,
+        status: 'error',
+        lastError: message.slice(0, 2000),
+        lastIngestAt: Date.now(),
+      }),
+    );
+    this.#opts.onError?.(`${f.path}: ${message}`, f.path);
+    this.#failed.add(f.path);
+    return target.fileId;
+  }
+
+  /**
+   * A quarantined file (it crashed an earlier worker) at the same stat: marked `error` instead
+   * of being read again. Later scans skip it through the file task (error + same stat).
+   */
+  async #quarantined(file: DiscoveredFile): Promise<FileTaskResult | null> {
+    const q = this.#opts.quarantine?.find((x) => x.path === file.path);
+    if (!q || this.#retried.has(file.path)) return null;
+    const st = await statFile(file.path);
+    if (!st || st.size !== q.size || st.mtimeMs !== Math.trunc(q.mtimeMs)) return null;
+    this.#retried.add(file.path);
+    const cp = await this.#opts.repo.getFileCheckpoint(file.path);
+    const fileId = await this.#markError(file, cp, st, WORKER_CRASH_ERROR);
+    return { outcome: 'error', fileId, batches: 0, lines: 0, error: WORKER_CRASH_ERROR };
+  }
+
+  /** Number of Codex files that were copies of another file of the same thread (last scan). */
+  get codexDuplicates(): number {
+    return this.#codexDuplicates;
+  }
+
+  /**
+   * The primary copy of a Codex thread changed (a `.jsonl` was compressed to `.jsonl.zst`, moved
+   * into archived_sessions, or a resumed `.jsonl` outgrew its `.zst`): the ingested copy is
+   * superseded by the primary, which inherits its checkpoint. The file task then appends when
+   * the primary extends the committed prefix, or rebuilds the session when it does not.
+   */
+  async #supersedeCopies(primary: DiscoveredFile): Promise<void> {
+    const repo = this.#opts.repo;
+    const cur = await repo.getFileCheckpoint(primary.path);
+    if (cur && cur.status !== 'superseded' && cur.committedOffset > 0) return;
+    // Every other registered copy of the thread: still on disk next to the primary, or moved
+    // away (renamed into archived_sessions, or the `.jsonl` deleted after compression).
+    if (!this.#codexFiles) {
+      this.#codexFiles = new Map();
+      for (const cp of await repo.listFiles({ agent: 'codex' })) {
+        if (!cp.nativeSessionId) continue;
+        const list = this.#codexFiles.get(cp.nativeSessionId) ?? [];
+        list.push(cp);
+        this.#codexFiles.set(cp.nativeSessionId, list);
+      }
+    }
+    const ingested = (this.#codexFiles.get(primary.nativeSessionId ?? '') ?? []).filter(
+      (cp) => cp.path !== primary.path && cp.status !== 'superseded' && cp.committedOffset > 0,
+    );
+    if (ingested.length === 0) return;
+    // Never move the checkpoint onto a copy that does not decode.
+    if (primary.codec === 'zstd' && !(await this.#zstdUsable(primary))) return;
+    this.#codexFiles = null;
+    const target =
+      cur ??
+      (await repo.ensureFile({
+        agent: primary.agent,
+        rootPath: primary.rootPath,
+        path: primary.path,
+        role: primary.role,
+        codec: primary.codec,
+        ...(primary.nativeSessionId !== undefined
+          ? { nativeSessionId: primary.nativeSessionId }
+          : {}),
+      }));
+    // The copy with the most progress last, so its checkpoint is the one that stays.
+    ingested.sort((a, b) => a.committedOffset - b.committedOffset);
+    for (const cp of ingested) {
+      await repo.markFileSuperseded(cp.fileId, target.fileId);
+      this.#cache.delete(cp.path);
+      this.#known.delete(cp.path);
+    }
+  }
+
   async #ingest(file: DiscoveredFile): Promise<FileTaskResult> {
+    const q = await this.#quarantined(file);
+    if (q) return q;
+    if (file.agent === 'codex') {
+      await this.#supersedeCopies(file);
+      const st = await statFile(file.path);
+      if (st) this.#mtimes.set(file.path, st.mtimeMs);
+    }
     const r = await ingestFile(
       {
         repo: this.#opts.repo,
@@ -122,7 +327,20 @@ export class Coordinator {
       },
       file,
     );
-    if (r.error && r.outcome === 'error') this.#opts.onError?.(`${file.path}: ${r.error}`);
+    if (r.error && r.outcome === 'error') {
+      this.#failed.add(file.path);
+      this.#opts.onError?.(`${file.path}: ${r.error}`, file.path);
+    } else if (r.outcome !== 'error' && this.#failed.has(file.path)) {
+      // Cleared only once the file is readable: an unchanged result for a file still marked
+      // `error` (e.g. a corrupt `.zst` that is the only copy left) keeps the error.
+      const readable =
+        r.outcome !== 'unchanged' ||
+        (await this.#opts.repo.getFileCheckpoint(file.path))?.status !== 'error';
+      if (readable) {
+        this.#failed.delete(file.path);
+        this.#opts.onErrorCleared?.(file.path);
+      }
+    }
     // A written batch carried the current status; unchanged files are reconciled afterwards.
     if (r.sessionId && (r.outcome === 'ingested' || r.outcome === 'rebuilt')) {
       this.#status.set(r.sessionId, this.#statusFor(file));
@@ -160,6 +378,8 @@ export class Coordinator {
     const p = this.#enqueue(async () => {
       this.#queuedScan = null;
       await this.#refreshLive();
+      this.#codexFiles = null;
+      this.#validated = new Map();
       const files = await this.#discover();
       const withTime = await Promise.all(
         files.map(async (f) => ({ f, mtime: (await statFile(f.path))?.mtimeMs ?? 0 })),
@@ -168,8 +388,9 @@ export class Coordinator {
       const results: FileTaskResult[] = [];
       const total = withTime.length;
       let done = 0;
-      for (const { f } of withTime) {
+      for (const { f, mtime } of withTime) {
         if (this.#stopped) break;
+        if (f.agent === 'codex') this.#mtimes.set(f.path, mtime);
         this.#known.set(f.path, f);
         this.#opts.onProgress?.({
           phase: 'scan',
@@ -180,6 +401,9 @@ export class Coordinator {
         results.push(await this.#ingest(f));
         done++;
       }
+      // No file is current any more: a crash in the phases below must not quarantine the last
+      // file read (the ingest host quarantines `current`).
+      this.#opts.onProgress?.({ phase: 'scan', filesDone: done, filesTotal: total });
       await this.#markVanished(new Set(files.map((f) => f.path)));
       // At startup only (the first scan of this process); `rebuild` covers explicit requests.
       const archiveRebuilt = this.#archiveChecked ? 0 : await this.#rebuildStaleMissing();
@@ -205,7 +429,9 @@ export class Coordinator {
 
   /** Re-ingests the given paths (fs.watch events); new session files trigger a full scan. */
   ingestPaths(paths: string[]): Promise<void> {
-    const relevant = [...new Set(paths)].filter((p) => /\.jsonl$|\.meta\.json$/.test(p));
+    const relevant = [...new Set(paths)].filter((p) =>
+      /\.jsonl$|\.jsonl\.zst$|\.meta\.json$/.test(p),
+    );
     const unknown = relevant.some((p) => !this.#known.has(p));
     if (unknown) return this.scanOnce().then(() => undefined);
     return this.#enqueue(async () => {

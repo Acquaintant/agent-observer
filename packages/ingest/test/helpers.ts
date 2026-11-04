@@ -2,9 +2,8 @@
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
-import { claudeCodeAdapter } from '@agent-observer/adapter-claude-code';
-import type { DiscoveredFile } from '@agent-observer/model';
-import { discoverClaude } from '@agent-observer/source';
+import type { AgentKind, DiscoveredFile } from '@agent-observer/model';
+import { discoverClaude, discoverCodex } from '@agent-observer/source';
 import {
   GOLDEN_FORMAT_VERSION,
   type GoldenData,
@@ -17,12 +16,20 @@ import { MemoryIngestRepo } from './memory-repo';
 
 export const REPO_ROOT = join(import.meta.dirname, '../../..');
 export const FIXTURES = join(REPO_ROOT, 'fixtures/claude-code');
+export const CODEX_FIXTURES = join(REPO_ROOT, 'fixtures/codex');
+
+function fixturesOf(agent: AgentKind): string {
+  return agent === 'codex' ? CODEX_FIXTURES : FIXTURES;
+}
 export const GOLDEN_DIR = join(REPO_ROOT, 'packages/storage/contract/data');
 /** Fixed clock so batches are reproducible. */
 export const FIXED_NOW = 1_800_000_000_000;
 
-export async function fixtureFiles(root: string): Promise<DiscoveredFile[]> {
-  const files = await discoverClaude(root);
+export async function fixtureFiles(
+  root: string,
+  agent: AgentKind = 'claude-code',
+): Promise<DiscoveredFile[]> {
+  const files = agent === 'codex' ? await discoverCodex(root) : await discoverClaude(root);
   return files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 }
 
@@ -31,9 +38,9 @@ export function tempDir(prefix = 'ao-ingest-'): string {
 }
 
 /** Copies a fixture's project directories into a fresh temp root. */
-export function copyFixture(name: string): string {
+export function copyFixture(name: string, agent: AgentKind = 'claude-code'): string {
   const root = tempDir();
-  const src = join(FIXTURES, name);
+  const src = join(fixturesOf(agent), name);
   const files = readFixtureList(src);
   for (const f of files) {
     const to = join(root, f);
@@ -62,7 +69,7 @@ export interface RunOptions {
 
 export async function ingestAll(repo: IngestRepository, files: DiscoveredFile[]): Promise<void> {
   for (const f of files) {
-    const r = await ingestFile({ repo, adapters: [claudeCodeAdapter], now: () => FIXED_NOW }, f);
+    const r = await ingestFile({ repo, now: () => FIXED_NOW }, f);
     if (r.outcome === 'error') throw new Error(r.error);
   }
 }
@@ -75,10 +82,11 @@ export async function ingestChunked(
   repo: IngestRepository,
   fixture: string,
   parts = 3,
+  agent: AgentKind = 'claude-code',
 ): Promise<{ root: string; files: DiscoveredFile[] }> {
-  const src = join(FIXTURES, fixture);
+  const src = join(fixturesOf(agent), fixture);
   const root = tempDir();
-  const full = await fixtureFiles(src);
+  const full = await fixtureFiles(src, agent);
   // Meta files first, so discovery attaches them as in the single pass.
   for (const f of readFixtureList(src).filter((x) => x.endsWith('.meta.json'))) {
     mkdirSync(dirname(join(root, f)), { recursive: true });
@@ -97,10 +105,7 @@ export async function ingestChunked(
       const cut = i === parts ? bytes.length : Math.floor((bytes.length * i) / parts) + 7;
       writeFileSync(to, bytes.subarray(0, cut));
       written = cut;
-      const r = await ingestFile(
-        { repo, adapters: [claudeCodeAdapter], now: () => FIXED_NOW },
-        target,
-      );
+      const r = await ingestFile({ repo, now: () => FIXED_NOW }, target);
       if (r.outcome === 'error') throw new Error(r.error);
     }
     if (written !== bytes.length) throw new Error('incomplete copy');
@@ -142,13 +147,16 @@ function rawSamples(files: DiscoveredFile[], batches: IngestBatch[]): GoldenRawS
 }
 
 /** Builds the golden data of one fixture: single-pass and chunked batches. */
-export async function buildGolden(fixture: string): Promise<GoldenData> {
-  const src = join(FIXTURES, fixture);
-  const files = await fixtureFiles(src);
+export async function buildGolden(
+  fixture: string,
+  agent: AgentKind = 'claude-code',
+): Promise<GoldenData> {
+  const src = join(fixturesOf(agent), fixture);
+  const files = await fixtureFiles(src, agent);
   const single = new MemoryIngestRepo();
   await ingestAll(single, files);
   const chunked = new MemoryIngestRepo();
-  await ingestChunked(chunked, fixture);
+  await ingestChunked(chunked, fixture, 3, agent);
   return {
     format: GOLDEN_FORMAT_VERSION,
     fixture: relative(REPO_ROOT, src),

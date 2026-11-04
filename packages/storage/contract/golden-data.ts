@@ -23,6 +23,7 @@ export const GOLDEN_FIXTURES = [
   'claude-code-subagent',
   'claude-code-compaction',
   'claude-code-compaction-full',
+  'codex-subagent-compaction',
 ] as const;
 export type GoldenName = (typeof GOLDEN_FIXTURES)[number];
 

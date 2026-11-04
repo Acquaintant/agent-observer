@@ -19,7 +19,9 @@ export {
   type CoordinatorOptions,
   type IngestProgress,
   type IngestRoots,
+  type QuarantinedFile,
   type ScanReport,
+  WORKER_CRASH_ERROR,
 } from './coordinator';
 export {
   DEFAULT_ADAPTERS,

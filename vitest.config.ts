@@ -21,5 +21,9 @@ export default defineConfig({
     ],
     environment: 'node',
     passWithNoTests: false,
+    // The idempotency matrix and fixture ingests are CPU-bound; leave headroom when the machine
+    // is busy (parallel files, other work) so a slow run is not a failure.
+    testTimeout: 60_000,
+    hookTimeout: 60_000,
   },
 });

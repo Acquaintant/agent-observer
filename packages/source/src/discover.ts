@@ -125,7 +125,43 @@ export async function discoverClaude(rootPath: string): Promise<DiscoveredFile[]
   return out;
 }
 
-/** Codex discovery lands in M3; until then no Codex files are reported. */
-export async function discoverCodex(_rootPath: string): Promise<DiscoveredFile[]> {
-  return [];
+const CODEX_RE = new RegExp(`^rollout-.*-(${UUID})\\.jsonl(\\.zst)?$`, 'i');
+
+/**
+ * Classifies a Codex rollout file (architecture.md §3.2): `rollout-<time>-<uuid>.jsonl` or
+ * `.jsonl.zst`, anywhere below the root (`sessions/YYYY/MM/DD/` or flat `archived_sessions/`).
+ * The uuid is the thread id; the same thread can exist as several files (`.jsonl` and `.zst`,
+ * or a copy in archived_sessions), which `pickCodexPrimaries` (identity.ts) resolves.
+ */
+export function classifyCodexPath(rootPath: string, path: string): DiscoveredFile | null {
+  const rel = relative(rootPath, path);
+  if (rel.startsWith('..') || rel === '') return null;
+  const m = CODEX_RE.exec(basename(path));
+  if (!m) return null;
+  return {
+    agent: 'codex',
+    path,
+    rootPath,
+    role: 'main',
+    codec: m[2] ? 'zstd' : 'none',
+    nativeSessionId: (m[1] as string).toLowerCase(),
+  };
+}
+
+/** Finds Codex rollout files below one root, up to four directory levels deep. */
+export async function discoverCodex(rootPath: string): Promise<DiscoveredFile[]> {
+  const out: DiscoveredFile[] = [];
+  const walk = async (dir: string, depth: number): Promise<void> => {
+    for (const e of await list(dir)) {
+      const path = join(dir, e.name);
+      if (e.dir) {
+        if (depth < 4) await walk(path, depth + 1);
+        continue;
+      }
+      const f = classifyCodexPath(rootPath, path);
+      if (f) out.push(f);
+    }
+  };
+  await walk(rootPath, 0);
+  return out.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 }

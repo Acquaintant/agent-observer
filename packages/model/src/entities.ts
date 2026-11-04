@@ -173,6 +173,12 @@ export const ContentFlags = {
   synthetic: 4,
   encrypted: 8,
   compactSummary: 16,
+  /**
+   * Content the agent placed into the context without a request of this session producing it:
+   * a forked Codex thread's inherited history, or a compaction's replacement history. Assistant
+   * blocks with this flag do not open a step.
+   */
+  replayed: 32,
 } as const;
 export type ContentFlag = keyof typeof ContentFlags;
 
@@ -234,6 +240,8 @@ export interface ToolCall {
   endedAt?: EpochMs;
   durationMs?: number;
   subagentSessionId?: SessionId;
+  /** Structured execution detail as JSON text (`ToolResultEvent.extra`; Codex only). */
+  extra?: TextOrBlob;
   raw?: RawRef;
   resultRaw?: RawRef;
 }

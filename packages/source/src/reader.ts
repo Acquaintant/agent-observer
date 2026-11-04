@@ -95,7 +95,12 @@ export async function* readLines(path: string, opts: ReadOptions): AsyncGenerato
 }
 
 /** Parses complete lines (ending in `\n`) that start at `offset` / `line`. */
-function chunkOf(complete: Uint8Array, offset: number, line: number, fileId: number): LineChunk {
+export function chunkOf(
+  complete: Uint8Array,
+  offset: number,
+  line: number,
+  fileId: number,
+): LineChunk {
   const records: RawRecord[] = [];
   const startLine = line;
   let start = 0;
@@ -143,7 +148,7 @@ export function* linesFromBytes(bytes: Uint8Array, opts: ReadOptions): Generator
   }
 }
 
-function concat(a: Uint8Array, b: Uint8Array): Uint8Array {
+export function concat(a: Uint8Array, b: Uint8Array): Uint8Array {
   const out = new Uint8Array(a.length + b.length);
   out.set(a, 0);
   out.set(b, a.length);

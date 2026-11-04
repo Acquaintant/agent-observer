@@ -1,9 +1,20 @@
-/** `agent-observer doctor`: checks roots, database, Node version and Claude's cleanup period. */
+/**
+ * `agent-observer doctor`: checks roots (Claude Code transcripts; Codex rollouts, `.jsonl` vs
+ * `.jsonl.zst`, copies of the same thread), database, Node version and Claude's cleanup period.
+ */
+
 import { existsSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, join } from 'node:path';
 import { DEFAULT_ADAPTERS, sessionIdForFile } from '@agent-observer/ingest';
-import { classifyClaudePath, discoverClaude } from '@agent-observer/source';
+import type { DiscoveredFile } from '@agent-observer/model';
+import {
+  classifyClaudePath,
+  discoverClaude,
+  discoverCodex,
+  pickCodexPrimaries,
+} from '@agent-observer/source';
+import { accountSources, learnAccountValues } from './account-sources';
 import { LISTEN_HOST, type ResolvedConfig } from './config';
 import { openStorage } from './storage';
 
@@ -61,13 +72,51 @@ export async function runDoctor(config: ResolvedConfig): Promise<DoctorCheck[]> 
       detail: `Claude Code deletes transcripts after ${days} days (cleanupPeriodDays); agent-observer keeps raw lines it has archived`,
     });
   }
+  const codex: DiscoveredFile[] = [];
   for (const root of config.codexRoots) {
+    if (!existsSync(root)) {
+      out.push({ name: 'codex root', status: 'warn', detail: `${root} does not exist` });
+      continue;
+    }
+    const files = await discoverCodex(root);
+    codex.push(...files);
+    const zst = files.filter((f) => f.codec === 'zstd').length;
     out.push({
       name: 'codex root',
       status: 'ok',
-      detail: `${root}${existsSync(root) ? '' : ' (missing)'}: Codex ingest lands in M3`,
+      detail: `${root}: ${files.length} rollouts (${files.length - zst} .jsonl, ${zst} .jsonl.zst)`,
     });
   }
+  if (codex.length > 0) {
+    const groups = await pickCodexPrimaries(codex);
+    const copies = groups.reduce((n, g) => n + g.others.length, 0);
+    out.push({
+      name: 'codex threads',
+      status: 'ok',
+      detail: `${groups.length} threads; ${copies} duplicate file(s) (.jsonl + .zst or archived copies) are merged into their thread`,
+    });
+  }
+
+  // Only counts: the values themselves are never printed (design.md §6).
+  const sources = accountSources(config);
+  const { counts } = await learnAccountValues(sources);
+  out.push({
+    name: 'privacy',
+    status: 'ok',
+    detail: `config privacy.extraValues: ${counts['config privacy.extraValues'] ?? 0} value(s)`,
+  });
+  const claude = sources.find((s) => s.name === 'claude account source');
+  out.push({
+    name: 'claude account source',
+    status: 'ok',
+    detail: `${(await claude?.found?.()) ? 'found' : 'missing'}, ${counts['claude account source'] ?? 0} values`,
+  });
+  out.push({
+    name: 'codex account',
+    status: 'ok',
+    detail:
+      'Codex account email is not auto-detected (the Codex auth file holds tokens and is never read); add it to privacy.extraValues',
+  });
 
   if (!existsSync(config.dbPath)) {
     out.push({

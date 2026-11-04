@@ -27,6 +27,7 @@ export async function truncateRows(db: Db, fileId: number, from: number): Promis
   // Results that arrived in the truncated tail for calls made before it: back to pending.
   await sql`UPDATE tool_calls SET status = 'pending', output_preview = NULL, output_blob_id = NULL,
       output_bytes = NULL, output_block_id = NULL, exit_code = NULL, ended_at = NULL,
+      extra_preview = NULL, extra_blob_id = NULL, extra_bytes = NULL,
       duration_ms = NULL, result_raw_line = NULL, result_raw_offset = NULL, result_raw_len = NULL
     WHERE raw_file_id = ${fileId} AND raw_offset < ${from} AND result_raw_offset >= ${from}`.execute(
     db,

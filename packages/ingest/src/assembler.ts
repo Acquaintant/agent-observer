@@ -18,6 +18,7 @@ import {
   fileRootSessionId,
   type HookRun,
   mergeUsage,
+  normalizeUsage,
   type ObsEvent,
   type ObsEventOf,
   type RawRef,
@@ -226,8 +227,7 @@ export class Assembler {
         this.#compactionSummary(e);
         return;
       case 'compaction/end':
-        this.#openCompaction = null;
-        this.#context.settle(this.#nextStep);
+        this.#compactionEnd(e);
         return;
       case 'subagent/link':
         this.#subagentLink(e);
@@ -382,7 +382,10 @@ export class Assembler {
   }
 
   #stepOutput(e: ObsEventOf<'step/output'>): void {
-    const assistant = e.blocks.some((b) => b.role === 'assistant');
+    // Replayed assistant content (a fork's inherited history) is context, not a model response.
+    const assistant = e.blocks.some(
+      (b) => b.role === 'assistant' && !b.flags?.includes('replayed'),
+    );
     if (e.nativeRequestId === undefined && !assistant) {
       this.#addBlocks(e.blocks, e.raw, undefined);
       return;
@@ -405,14 +408,18 @@ export class Assembler {
   }
 
   /**
-   * Thinking text is not in the transcript (only its signature), so its size is what the step's
-   * reported output tokens leave after the visible output: max(0, output − visible estimate),
-   * split over the step's thinking blocks. Recomputed whenever output or usage changes.
+   * Thinking text is not in the transcript (only its signature; Codex reasoning is encrypted),
+   * so its size is the step's reported reasoning tokens for Codex `reasoning` blocks, otherwise what the reported output tokens leave after the visible output:
+   * max(0, output − visible estimate). Split over the step's thinking / reasoning blocks and
+   * recomputed whenever output or usage changes.
    */
   #attributeThinking(step: Step): void {
     const o = this.#stepOut.get(step.seq);
     if (!o || o.thinking.length === 0 || step.usageSource !== 'reported') return;
-    const rest = Math.max(0, step.usage.output - o.visible);
+    const rest =
+      step.usage.reasoning > 0 && o.thinking.every((b) => b.kind === 'reasoning')
+        ? step.usage.reasoning
+        : Math.max(0, step.usage.output - o.visible);
     const n = o.thinking.length;
     o.thinking.forEach((b, i) => {
       const tokens = Math.floor(rest / n) + (i < rest % n ? 1 : 0);
@@ -426,6 +433,20 @@ export class Assembler {
   }
 
   #stepUsage(e: ObsEventOf<'step/usage'>): void {
+    // A usage report for the step that ended without one (Codex: the request's last item came
+    // before its usage record): the step takes the request id instead of a new step opening.
+    const last = this.#lastStep;
+    if (
+      e.nativeRequestId !== undefined &&
+      !this.#steps.has(e.nativeRequestId) &&
+      last &&
+      last.nativeRequestId === undefined &&
+      last.usageSource === 'missing' &&
+      this.#turn?.seq === last.turnSeq
+    ) {
+      last.nativeRequestId = e.nativeRequestId;
+      this.#steps.set(e.nativeRequestId, last);
+    }
     const step = this.#stepFor(e.nativeRequestId, e.time, e.raw);
     const before = step.usage;
     const after = mergeUsage(before, e.usage);
@@ -520,6 +541,8 @@ export class Assembler {
     else if (ended !== undefined && tc.startedAt !== undefined)
       tc.durationMs = Math.max(0, ended - tc.startedAt);
     tc.resultRaw = e.raw;
+    if (e.extra !== undefined)
+      tc.extra = this.#blobs.textOrBlob(JSON.stringify(e.extra), 'application/json');
     this.#dirtyTools.set(tc.seq, tc);
   }
 
@@ -622,6 +645,37 @@ export class Assembler {
     this.#dirtyCompactions.set(c.seq, c);
   }
 
+  /**
+   * End of a compaction. Codex reports the new context (`replacement`) and the compaction call's
+   * usage: the call's output tokens size the (encrypted) summary, and replacement items that are
+   * not already kept blocks of the old epoch become new context blocks after the summary.
+   */
+  #compactionEnd(e: ObsEventOf<'compaction/end'>): void {
+    const c = this.#openCompaction;
+    if (c && e.callUsage) {
+      c.callUsage = normalizeUsage(e.callUsage);
+      c.missing = c.missing.filter((m) => m !== 'callUsage');
+      const seq = c.summaryBlockSeq;
+      const summary = seq !== undefined ? this.#dirtyBlocks.get(seq) : undefined;
+      if (summary && c.callUsage.output > 0) {
+        summary.tokensEst = c.callUsage.output;
+        this.#context.setTokens(summary.seq, c.callUsage.output);
+      }
+      this.#dirtyCompactions.set(c.seq, c);
+    }
+    this.#context.settle(this.#nextStep);
+    if (e.replacement && e.replacement.length > 0) {
+      const unresolved = new Set(
+        (c?.keptRefs ?? []).filter((k) => k.kind === 'native').map((k) => String(k.ref)),
+      );
+      const add = e.replacement.filter(
+        (b) => b.nativeId === undefined || unresolved.has(b.nativeId),
+      );
+      this.#addBlocks(add, e.raw, undefined);
+    }
+    this.#openCompaction = null;
+  }
+
   #subagentLink(e: ObsEventOf<'subagent/link'>): void {
     const parent = e.parentSessionId ?? this.sessionId;
     const child = e.childSessionId;
@@ -703,7 +757,7 @@ export class Assembler {
           // Only recent steps get more output or usage.
           for (const k of this.#stepOut.keys()) if (k < step.seq - 8) this.#stepOut.delete(k);
         }
-        if (input.kind === 'thinking') o.thinking.push(b);
+        if (input.kind === 'thinking' || input.kind === 'reasoning') o.thinking.push(b);
         else o.visible += b.tokensEst ?? 0;
       }
       if (ts === undefined) this.#prelude.push(b);

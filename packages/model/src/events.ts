@@ -131,8 +131,13 @@ export interface ToolResultEvent extends EventBase<'tool/result'> {
   status: ToolStatus;
   /** Result text (serialised JSON for structured output). */
   output?: string;
-  /** Agent-specific structured result (e.g. Claude `toolUseResult`). */
+  /** Agent-specific structured result (e.g. Claude `toolUseResult`); not persisted. */
   detail?: unknown;
+  /**
+   * Structured execution detail that is persisted with the call (`ToolCall.extra`) and shown by
+   * the inspector: Codex commands run (exit code, duration, output) and file changes (diffs).
+   */
+  extra?: unknown;
   exitCode?: number;
   durationMs?: number;
   endedAt?: EpochMs;

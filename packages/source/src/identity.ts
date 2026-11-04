@@ -1,4 +1,10 @@
-import type { FileStat } from './fingerprint';
+import { createReadStream } from 'node:fs';
+import { open } from 'node:fs/promises';
+import { basename, sep } from 'node:path';
+import type { DiscoveredFile } from '@agent-observer/model';
+import { type FileStat, statFile } from './fingerprint';
+import { codexLive } from './liveness';
+import { zstdContentSize, zstdPieces, zstdValidate } from './zstd';
 
 /** What the ingest checkpoint remembers about a file. */
 export interface KnownFile {
@@ -52,4 +58,161 @@ export function classifyFileChange(
   if (known.headHash !== null && current.headHash !== known.headHash) return 'rewritten';
   if (known.tailFp !== null && current.tailFp !== known.tailFp) return 'rewritten';
   return statUnchanged(known, stat) ? 'unchanged' : 'appended';
+}
+
+/** One logical Codex thread and the files that hold copies of it. */
+export interface CodexGroup {
+  nativeSessionId: string;
+  /** The copy to ingest (`candidates[0]`). */
+  primary: DiscoveredFile;
+  /** The other copies (prefixes or duplicates of the primary); not ingested. */
+  others: DiscoveredFile[];
+  /** Every copy, best first: the fallback order when the primary cannot be decoded. */
+  candidates: DiscoveredFile[];
+  /** Decompressed length of the primary, when known. */
+  length: number;
+}
+
+function isArchived(f: DiscoveredFile): boolean {
+  return (
+    basename(f.rootPath) === 'archived_sessions' || f.path.includes(`${sep}archived_sessions${sep}`)
+  );
+}
+
+/**
+ * Decompressed length of a Codex file: the zstd header's content size (decoding the file when
+ * the header does not declare it), or the stat size. -1 when unreadable or corrupt.
+ */
+export async function codexLength(f: DiscoveredFile): Promise<number> {
+  if (f.codec === 'zstd') {
+    const n = await zstdContentSize(f.path);
+    if (n !== null) return n;
+    return zstdValidate(f.path).catch(() => -1);
+  }
+  return (await statFile(f.path))?.size ?? -1;
+}
+
+/** Decompressed bytes of a Codex file, streamed. */
+async function* codexBytes(f: DiscoveredFile): AsyncGenerator<Uint8Array> {
+  if (f.codec === 'zstd') {
+    yield* zstdPieces(f.path);
+    return;
+  }
+  for await (const b of createReadStream(f.path) as AsyncIterable<Buffer>) {
+    yield new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+  }
+}
+
+/**
+ * Whether the (shorter) file `short`, of `len` bytes, is a byte prefix of `long`'s decompressed
+ * content. Streams both; stops at the first difference. Unreadable: false.
+ */
+export async function isCodexPrefix(
+  short: DiscoveredFile,
+  len: number,
+  long: DiscoveredFile,
+): Promise<boolean> {
+  if (short.codec !== 'none') return false;
+  let fh: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    fh = await open(short.path, 'r');
+    let pos = 0;
+    for await (const piece of codexBytes(long)) {
+      const n = Math.min(piece.length, len - pos);
+      if (n <= 0) break;
+      const buf = new Uint8Array(n);
+      const { bytesRead } = await fh.read(buf, 0, n, pos);
+      if (bytesRead !== n) return false;
+      for (let i = 0; i < n; i++) if (buf[i] !== piece[i]) return false;
+      pos += n;
+    }
+    return pos === len;
+  } catch {
+    return false;
+  } finally {
+    await fh?.close();
+  }
+}
+
+/**
+ * `isCodexPrefix` results by both files' path, size and mtime: a live `.jsonl` next to a
+ * longer copy is checked again only when one of them changed (not on every scan).
+ */
+const prefixCache = new Map<string, boolean>();
+const PREFIX_CACHE_MAX = 1000;
+
+async function cachedPrefix(
+  short: { f: DiscoveredFile; len: number; mtime: number },
+  long: { f: DiscoveredFile; len: number; mtime: number },
+): Promise<boolean> {
+  const key = JSON.stringify([
+    short.f.path,
+    short.len,
+    short.mtime,
+    long.f.path,
+    long.len,
+    long.mtime,
+  ]);
+  const hit = prefixCache.get(key);
+  if (hit !== undefined) return hit;
+  const r = await isCodexPrefix(short.f, short.len, long.f);
+  if (prefixCache.size >= PREFIX_CACHE_MAX) prefixCache.clear();
+  prefixCache.set(key, r);
+  return r;
+}
+
+/**
+ * Groups Codex files by thread id (design.md §5.4 step 5): the same session can be a live
+ * `.jsonl`, its compressed `.jsonl.zst`, and a copy moved into archived_sessions. Copies are
+ * ranked longest first (a resumed session's `.jsonl` extends its older `.zst`); ties prefer
+ * `.zst` (immutable), then archived_sessions, then the path. A `.jsonl` that is being written
+ * (modified within `CODEX_LIVE_MS`) and is newer than the longest copy goes first even when it
+ * is shorter and is *not* a byte prefix of it (it diverged: the live session, and the prefix
+ * check then decides append or rebuild). A shorter live `.jsonl` that is a prefix adds nothing
+ * the longest copy lacks, so the longest stays primary (otherwise the view would shrink until the
+ * `.jsonl` stops being live).
+ */
+export async function pickCodexPrimaries(
+  files: DiscoveredFile[],
+  now: number = Date.now(),
+): Promise<CodexGroup[]> {
+  const byId = new Map<string, { f: DiscoveredFile; len: number; mtime: number }[]>();
+  for (const f of files) {
+    if (f.agent !== 'codex' || !f.nativeSessionId) continue;
+    const list = byId.get(f.nativeSessionId) ?? [];
+    list.push({ f, len: await codexLength(f), mtime: (await statFile(f.path))?.mtimeMs ?? 0 });
+    byId.set(f.nativeSessionId, list);
+  }
+  const out: CodexGroup[] = [];
+  for (const [id, list] of byId) {
+    list.sort(
+      (a, b) =>
+        b.len - a.len ||
+        Number(b.f.codec === 'zstd') - Number(a.f.codec === 'zstd') ||
+        Number(isArchived(b.f)) - Number(isArchived(a.f)) ||
+        (a.f.path < b.f.path ? -1 : a.f.path > b.f.path ? 1 : 0),
+    );
+    const longest = list[0];
+    if (!longest) continue;
+    let live = list
+      .filter(
+        (x) =>
+          x !== longest &&
+          x.f.codec === 'none' &&
+          codexLive('none', x.mtime, now) &&
+          x.mtime > longest.mtime,
+      )
+      .sort((a, b) => b.mtime - a.mtime)[0];
+    if (live && live.len < longest.len && (await cachedPrefix(live, longest))) live = undefined;
+    const ranked = live ? [live, ...list.filter((x) => x !== live)] : list;
+    const [first, ...rest] = ranked as [(typeof list)[0], ...typeof list];
+    out.push({
+      nativeSessionId: id,
+      primary: first.f,
+      others: rest.map((x) => x.f),
+      candidates: ranked.map((x) => x.f),
+      length: first.len,
+    });
+  }
+  return out;
 }

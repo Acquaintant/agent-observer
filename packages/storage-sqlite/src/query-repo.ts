@@ -1,5 +1,7 @@
 /** Read side (design.md §5.1, §6). Returns previews only; blob bodies go through BlobStore. */
+import { createReadStream } from 'node:fs';
 import { open } from 'node:fs/promises';
+import { createZstdDecompress } from 'node:zlib';
 import {
   type BlobRef,
   type Change,
@@ -88,6 +90,42 @@ async function readSlice(path: string, offset: number, len: number): Promise<Uin
   } catch {
     return null;
   }
+}
+
+/**
+ * `len` bytes at decompressed `offset` of a `.zst` source file (Codex). Streams and stops once
+ * the range is decoded, so only the prefix up to the line is decompressed.
+ */
+async function readZstdSlice(
+  path: string,
+  offset: number,
+  len: number,
+): Promise<Uint8Array | null> {
+  const end = offset + len;
+  const out = new Uint8Array(len);
+  let pos = 0;
+  let got = 0;
+  const input = createReadStream(path);
+  const z = createZstdDecompress();
+  try {
+    input.pipe(z);
+    for await (const chunk of z as AsyncIterable<Buffer>) {
+      const from = Math.max(offset, pos);
+      const to = Math.min(end, pos + chunk.length);
+      if (to > from) {
+        out.set(chunk.subarray(from - pos, to - pos), from - offset);
+        got += to - from;
+      }
+      pos += chunk.length;
+      if (pos >= end) break;
+    }
+  } catch {
+    return null;
+  } finally {
+    input.destroy();
+    z.destroy();
+  }
+  return got === len ? out : null;
 }
 
 interface ItemFilter {
@@ -377,7 +415,7 @@ export class SqliteQueryRepository implements QueryRepository {
             .execute();
     const blob = await this.#blobs([
       ...blocks.map((b) => b.blob_id),
-      ...tools.flatMap((c) => [c.input_blob_id, c.output_blob_id]),
+      ...tools.flatMap((c) => [c.input_blob_id, c.output_blob_id, c.extra_blob_id]),
       ...hooks.flatMap((h) => [h.stdout_blob_id, h.stderr_blob_id]),
     ]);
     const turnSeqOf = () => t.seq;
@@ -726,8 +764,11 @@ export class SqliteQueryRepository implements QueryRepository {
       .where('id', '=', ref.fileId)
       .executeTakeFirst();
     if (!file) return null;
-    if (file.codec === 'none') {
-      const bytes = await readSlice(file.path, ref.offset, ref.len);
+    if (file.codec === 'none' || file.codec === 'zstd') {
+      const bytes =
+        file.codec === 'zstd'
+          ? await readZstdSlice(file.path, ref.offset, ref.len)
+          : await readSlice(file.path, ref.offset, ref.len);
       if (bytes) {
         const text = lineText(bytes);
         if (isJsonLine(text)) return text;

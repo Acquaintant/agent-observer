@@ -6,14 +6,16 @@
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
+import { zstdCompressSync } from 'node:zlib';
 import { type FileState, ingestFile } from '@agent-observer/ingest';
-import { discoverClaude } from '@agent-observer/source';
+import { discoverClaude, discoverCodex } from '@agent-observer/source';
 import type { IngestBatch, IngestRepository } from '@agent-observer/storage';
 import { dump } from '@agent-observer/storage/contract';
 import { createSqliteStorage } from '@agent-observer/storage-sqlite';
 import { afterAll, describe, expect, it } from 'vitest';
 
 const FIX = join(import.meta.dirname, '../../../fixtures/claude-code');
+const CODEX_FIX = join(import.meta.dirname, '../../../fixtures/codex');
 
 const dirs: string[] = [];
 afterAll(() => {
@@ -29,6 +31,8 @@ interface Mode {
   chunk?: number;
   /** Rewrite the fixture with CRLF line endings. */
   crlf?: boolean;
+  /** Codex: write every state of the file as `.jsonl.zst` (compressed prefix). */
+  zst?: boolean;
 }
 
 function fixtureFiles(dir: string): string[] {
@@ -61,7 +65,8 @@ function counting(repo: IngestRepository, stats: { batches: number; truncates: n
 }
 
 async function run(fixture: string, mode: Mode) {
-  const src = join(FIX, fixture);
+  const codex = fixture.startsWith('codex/');
+  const src = codex ? join(CODEX_FIX, fixture.slice('codex/'.length)) : join(FIX, fixture);
   const root = mkdtempSync(join(tmpdir(), 'ao-idem-'));
   dirs.push(root);
   const files = fixtureFiles(src);
@@ -77,7 +82,8 @@ async function run(fixture: string, mode: Mode) {
   const bytes = new Map(jsonl.map((f) => [f, read(f)]));
   for (const f of jsonl) {
     mkdirSync(dirname(join(root, f)), { recursive: true });
-    writeFileSync(join(root, f), '');
+    if (mode.zst) writeFileSync(join(root, `${f}.zst`), zstdCompressSync(Buffer.alloc(0)));
+    else writeFileSync(join(root, f), '');
   }
   const storage = await createSqliteStorage({ path: ':memory:', now: () => 1 });
   await storage.migrate();
@@ -95,14 +101,28 @@ async function run(fixture: string, mode: Mode) {
     return [...c].sort((a, b) => a - b).concat([n]);
   };
   const plan = jsonl.map((f) => ({ f, cuts: cutsFor(bytes.get(f)?.length ?? 0) }));
+  const target = (f: string) => (mode.zst ? `${f}.zst` : f);
+  const write = (f: string, b: Buffer) =>
+    writeFileSync(join(root, target(f)), mode.zst ? zstdCompressSync(b) : b);
   const step = async (f: string, cut: number) => {
-    if (cut >= 0) writeFileSync(join(root, f), (bytes.get(f) ?? Buffer.alloc(0)).subarray(0, cut));
-    const d = (await discoverClaude(root)).find((x) => relative(root, x.path) === f);
+    if (cut >= 0) write(f, (bytes.get(f) ?? Buffer.alloc(0)).subarray(0, cut));
+    const found = codex ? await discoverCodex(root) : await discoverClaude(root);
+    const d = found.find((x) => relative(root, x.path) === target(f));
     if (!d) throw new Error(`not discovered: ${f}`);
     const r = await ingestFile(
       {
         repo,
         now: () => 1,
+        // A Codex `.jsonl` being appended to is live (its parser keeps the last step for the
+        // usage record); once complete it has ended.
+        ...(codex
+          ? {
+              statusFor: () =>
+                cut >= 0 && cut < (bytes.get(f)?.length ?? 0)
+                  ? ('live' as const)
+                  : ('ended' as const),
+            }
+          : {}),
         ...(mode.chunk ? { chunkSize: mode.chunk } : {}),
         ...(mode.cache ? { cache } : {}),
         ...(mode.lines ? { limits: { lines: mode.lines } } : {}),
@@ -126,11 +146,7 @@ async function run(fixture: string, mode: Mode) {
   // A half line and an mtime-only touch are not changes: revisions must stay put.
   const main = plan[0];
   if (main) {
-    const path = join(root, main.f);
-    writeFileSync(
-      path,
-      Buffer.concat([bytes.get(main.f) ?? Buffer.alloc(0), Buffer.from('{"type":')]),
-    );
+    write(main.f, Buffer.concat([bytes.get(main.f) ?? Buffer.alloc(0), Buffer.from('{"type":')]));
     await step(main.f, -1);
   }
   const after = await storage.query.listSessions({ rootsOnly: false }, { limit: 500 });
@@ -180,6 +196,53 @@ describe('random mid-line appends equal a single pass', () => {
       }
     }, 60_000);
   }
+});
+
+describe('Codex: random mid-line appends equal a single pass (.jsonl and .jsonl.zst)', () => {
+  const fx = 'codex/subagent-compaction';
+  it('plain .jsonl, with and without the parser cache', async () => {
+    const single = await run(fx, { cuts: 1, cache: false });
+    for (const mode of MODES) {
+      const got = await run(fx, mode);
+      expect(got.dump, JSON.stringify(mode)).toEqual(single.dump);
+      // Buffered output items stay in the cached parser: appends continue without a replay.
+      if (mode.cache) expect(got.stats.truncates, JSON.stringify(mode)).toBe(0);
+      else expect(got.stats.truncates, JSON.stringify(mode)).toBeGreaterThan(0);
+      expect(got.revisionsStable, JSON.stringify(mode)).toBe(true);
+    }
+  }, 180_000);
+
+  it('CRLF line endings', async () => {
+    const single = await run(fx, { cuts: 1, cache: false, crlf: true });
+    expect(single.revisionsStable).toBe(true);
+    for (const mode of [
+      { cuts: 30, cache: false, crlf: true, lines: 3 },
+      { cuts: 30, cache: true, crlf: true, chunk: 4096, seed: 11 },
+    ]) {
+      const got = await run(fx, mode);
+      expect(got.dump, JSON.stringify(mode)).toEqual(single.dump);
+    }
+  }, 60_000);
+
+  it('.jsonl.zst: decompressed offsets resume exactly and match the plain file', async () => {
+    const plain = await run(fx, { cuts: 1, cache: false });
+    const single = await run(fx, { cuts: 1, cache: false, zst: true });
+    for (const mode of [
+      { cuts: 12, cache: false, zst: true, lines: 5 },
+      { cuts: 12, cache: true, zst: true, chunk: 4096, seed: 13 },
+      { cuts: 12, cache: false, zst: true, crlf: true, seed: 17 },
+    ]) {
+      const got = await run(fx, mode);
+      const base = mode.crlf
+        ? await run(fx, { cuts: 1, cache: false, zst: true, crlf: true })
+        : single;
+      expect(got.dump, JSON.stringify(mode)).toEqual(base.dump);
+      expect(got.revisionsStable, JSON.stringify(mode)).toBe(true);
+    }
+    // Same rows as the plain .jsonl, except that what is buffered at the end of a finished
+    // (.zst) rollout is emitted: this fixture ends with task_complete, so nothing is.
+    expect(single.dump).toEqual(plain.dump);
+  }, 120_000);
 });
 
 describe('a deleted file that comes back shorter', () => {

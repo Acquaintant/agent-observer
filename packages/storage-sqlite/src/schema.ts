@@ -223,6 +223,9 @@ export interface ToolCallsTable extends RawCols {
   ended_at: NInt;
   duration_ms: NInt;
   subagent_session_id: NText;
+  extra_preview: NText;
+  extra_blob_id: NInt;
+  extra_bytes: NInt;
   result_raw_line: NInt;
   result_raw_offset: NInt;
   result_raw_len: NInt;

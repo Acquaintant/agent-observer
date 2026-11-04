@@ -40,3 +40,14 @@ export async function liveClaudeSessions(sessionsDir: string): Promise<Set<strin
   }
   return out;
 }
+
+/** A Codex `.jsonl` modified within this window counts as live (design.md §5.4). */
+export const CODEX_LIVE_MS: number = 5 * 60_000;
+
+/**
+ * Codex has no pid registry: a rollout is live while its plain `.jsonl` is still being written
+ * (modified within `CODEX_LIVE_MS`). `.zst` files are finished rollouts.
+ */
+export function codexLive(codec: 'none' | 'zstd', mtimeMs: number, now: number): boolean {
+  return codec === 'none' && now - mtimeMs < CODEX_LIVE_MS;
+}

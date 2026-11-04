@@ -56,6 +56,17 @@ export function NotRecorded() {
   return <span className="text-xs italic text-zinc-400">not recorded</span>;
 }
 
+/** Content the agent only kept encrypted (Codex reasoning, compaction summaries; design.md §7). */
+export const ENCRYPTED_LABEL = '加密，未记录';
+
+export function Encrypted() {
+  return (
+    <span className="text-xs italic text-zinc-400" title="only encrypted_content was recorded">
+      {ENCRYPTED_LABEL}
+    </span>
+  );
+}
+
 export function Section({ title, children }: { title: string; children: ReactNode }) {
   return (
     <section className="mb-4">

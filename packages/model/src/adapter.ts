@@ -17,6 +17,12 @@ export interface ParseContext {
   /** Byte offset / line the parser starts at (a previous `safePoint()`, or 0). */
   startOffset: number;
   startLine: number;
+  /**
+   * The file is not expected to grow (its session is not live when the parser is created), so
+   * `flush()` may emit what it holds back for a possible append (Codex: the last step of a
+   * `.jsonl` that never got its usage record).
+   */
+  final?: boolean;
 }
 
 export interface Adapter {

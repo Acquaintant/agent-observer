@@ -9,12 +9,19 @@
 import { parentPort } from 'node:worker_threads';
 import type { SessionId } from '@agent-observer/model';
 import type { ChangeSet, Storage } from '@agent-observer/storage';
-import { Coordinator, type IngestProgress, type IngestRoots } from './coordinator';
+import {
+  Coordinator,
+  type IngestProgress,
+  type IngestRoots,
+  type QuarantinedFile,
+} from './coordinator';
 
 export interface IngestWorkerConfig {
   roots: IngestRoots;
   claudeSessionsDirs?: string[];
   pollIntervalMs?: number;
+  /** Files that crashed an earlier worker (`CoordinatorOptions.quarantine`). */
+  quarantine?: QuarantinedFile[];
 }
 
 export type HostToWorker =
@@ -27,7 +34,8 @@ export type WorkerToHost =
   | { type: 'ready' }
   | { type: 'changes'; changes: ChangeSet }
   | { type: 'progress'; progress: IngestProgress }
-  | { type: 'error'; message: string }
+  | { type: 'error'; message: string; path?: string }
+  | { type: 'error-cleared'; path: string }
   | { type: 'stopped' };
 
 /** Runs the coordinator against `storage`, driven by messages on `port`. */
@@ -50,9 +58,11 @@ export async function serveIngest(
       ? { claudeSessionsDirs: config.claudeSessionsDirs }
       : {}),
     ...(config.pollIntervalMs !== undefined ? { pollIntervalMs: config.pollIntervalMs } : {}),
+    ...(config.quarantine !== undefined ? { quarantine: config.quarantine } : {}),
     onChanges: (changes) => send({ type: 'changes', changes }),
     onProgress: (progress) => send({ type: 'progress', progress }),
-    onError: (message) => send({ type: 'error', message }),
+    onError: (message, path) => send({ type: 'error', message, ...(path ? { path } : {}) }),
+    onErrorCleared: (path) => send({ type: 'error-cleared', path }),
   });
   const fail = (e: unknown) =>
     send({ type: 'error', message: e instanceof Error ? e.message : String(e) });

@@ -297,6 +297,46 @@ async function upsertSession(db: Db, s: SessionUpsert): Promise<void> {
     .execute();
 }
 
+/**
+ * Codex sub-threads are sessions of their own (`codex:<uuid>`), so their root and depth cannot
+ * be read from the id (ids.ts `fileRootSessionId`): they follow the `parent_session_id` chain.
+ * Recomputes `root_session_id` / `depth` for `ids` and every descendant (cycles are cut at a
+ * depth of 64). Returns the sessions whose root or depth changed.
+ */
+async function fixCodexRoots(db: Db, ids: Iterable<string>): Promise<string[]> {
+  const changed: string[] = [];
+  for (const id of new Set(ids)) {
+    if (!id.startsWith('codex:')) continue;
+    const top = await sql<{ id: string; d: number }>`
+      WITH RECURSIVE up(id, parent, d) AS (
+        SELECT id, parent_session_id, 0 FROM sessions WHERE id = ${id}
+        UNION ALL
+        SELECT s.id, s.parent_session_id, up.d + 1 FROM sessions s JOIN up ON s.id = up.parent
+        WHERE up.d < 64 AND s.id != ${id})
+      SELECT id, d FROM up ORDER BY d DESC LIMIT 1`.execute(db);
+    const root = top.rows[0];
+    if (!root) continue;
+    const rows = await sql<{ id: string; d: number }>`
+      WITH RECURSIVE down(id, d) AS (
+        SELECT ${id}, ${root.d}
+        UNION
+        SELECT s.id, down.d + 1 FROM sessions s JOIN down ON s.parent_session_id = down.id
+        WHERE down.d < 64)
+      SELECT down.id AS id, min(down.d) AS d FROM down JOIN sessions s ON s.id = down.id
+      WHERE s.root_session_id != ${root.id} OR s.depth != down.d
+      GROUP BY down.id`.execute(db);
+    for (const r of rows.rows) {
+      await db
+        .updateTable('sessions')
+        .set({ root_session_id: root.id, depth: r.d })
+        .where('id', '=', r.id)
+        .execute();
+      changed.push(r.id);
+    }
+  }
+  return changed;
+}
+
 /** Session row without its revision, to tell whether an upsert changed anything. */
 function sessionFingerprint(row: { revision: number }): string {
   const { revision: _r, ...rest } = row;
@@ -426,7 +466,10 @@ async function writeRows(db: Db, b: IngestBatch, now: number): Promise<void> {
         turn_id: turnId,
         seq: s.seq,
         seq_in_turn: s.seqInTurn,
-        native_request_id: s.nativeRequestId ?? null,
+        native_request_id:
+          s.nativeRequestId === undefined
+            ? null
+            : await uniqueRequestId(db, s.sessionId, s.seq, s.nativeRequestId),
         model: s.model,
         effort: s.effort ?? null,
         request_header_id: await keys.header(s.requestHeaderHash),
@@ -563,6 +606,9 @@ async function writeRows(db: Db, b: IngestBatch, now: number): Promise<void> {
         ended_at: t.endedAt ?? null,
         duration_ms: t.durationMs ?? null,
         subagent_session_id: t.subagentSessionId ?? null,
+        extra_preview: t.extra?.text ?? null,
+        extra_blob_id: await keys.blob(t.extra?.blob?.hash),
+        extra_bytes: t.extra?.byteLen ?? null,
         ...rawCols(t.raw),
         result_raw_line: t.resultRaw?.line ?? null,
         result_raw_offset: t.resultRaw?.offset ?? null,
@@ -591,6 +637,9 @@ async function writeRows(db: Db, b: IngestBatch, now: number): Promise<void> {
               'ended_at',
               'duration_ms',
               'subagent_session_id',
+              'extra_preview',
+              'extra_blob_id',
+              'extra_bytes',
               'raw_file_id',
               'raw_line',
               'raw_offset',
@@ -778,6 +827,30 @@ const RAW_CHUNK_TARGET = 512 * 1024;
  * Archives `c`, skipping bytes below the file's archived end (re-imports after a rebuild must
  * not duplicate the archive) and merging it into a small last chunk that it directly follows.
  */
+/**
+ * A request id another step of the session already has (a rollout that repeats a
+ * `response_id` in a later turn) gets `#2`, `#3`, … so the unique index holds instead of the
+ * whole file failing. Deterministic: steps are written in `seq` order, also on a re-parse.
+ */
+async function uniqueRequestId(
+  db: Db,
+  sessionId: string,
+  seq: number,
+  id: string,
+): Promise<string> {
+  for (let n = 1; ; n++) {
+    const candidate = n === 1 ? id : `${id}#${n}`;
+    const taken = await db
+      .selectFrom('steps')
+      .select('seq')
+      .where('session_id', '=', sessionId)
+      .where('native_request_id', '=', candidate)
+      .where('seq', '!=', seq)
+      .executeTakeFirst();
+    if (!taken) return candidate;
+  }
+}
+
 async function insertRawChunk(db: Db, c: RawChunk): Promise<void> {
   const last = await db
     .selectFrom('raw_chunks')
@@ -1059,6 +1132,21 @@ export class SqliteIngestRepository implements IngestRepository {
         if (row) before.set(s.id, sessionFingerprint(row));
       }
       await writeRows(db, batch, now);
+      const own = new Set(batch.sessions.map((x) => x.id as string));
+      const rerooted = await fixCodexRoots(db, [
+        ...own,
+        ...batch.sessionLinks.map((l) => l.childSessionId as string),
+      ]);
+      // Descendants that moved to another root (their parent was ingested later) changed too.
+      for (const id of rerooted) {
+        if (own.has(id)) continue;
+        await db
+          .updateTable('sessions')
+          .set({ revision: sql`revision + 1` })
+          .where('id', '=', id)
+          .execute();
+        touched.add(id);
+      }
       // Bump the revision / log only sessions whose rows actually changed: a checkpoint-only
       // batch (half a line appended, mtime touched) is not a change (design.md §5.4).
       const withRows = new Set<string>();
@@ -1326,6 +1414,9 @@ export class SqliteIngestRepository implements IngestRepository {
         .set({
           native_session_id: sql`coalesce(native_session_id, ${old.native_session_id})`,
           size: old.size,
+          // The new file's own stat was never recorded against this checkpoint.
+          mtime_ms: null,
+          ctime_ms: null,
           head_hash: old.head_hash,
           committed_offset: old.committed_offset,
           committed_line: old.committed_line,
@@ -1347,6 +1438,23 @@ export class SqliteIngestRepository implements IngestRepository {
       await sql`INSERT INTO session_files(session_id, file_id, ord)
         SELECT session_id, ${newFileId}, ord FROM session_files WHERE file_id = ${oldFileId}
         ON CONFLICT DO NOTHING`.execute(db);
+      // The new file holds the same bytes at the same (decompressed) offsets: derived rows now
+      // point at it, so `getRaw` reads the surviving copy and a later truncate of the new file
+      // finds them. The old file leaves the session (a rebuild must not reactivate it).
+      for (const t of [
+        'sessions',
+        'turns',
+        'steps',
+        'content_blocks',
+        'tool_calls',
+        'hook_runs',
+        'compactions',
+        'context_items',
+      ] as const) {
+        await sql`UPDATE ${sql.table(t)} SET raw_file_id = ${newFileId}
+          WHERE raw_file_id = ${oldFileId}`.execute(db);
+      }
+      await db.deleteFrom('session_files').where('file_id', '=', oldFileId).execute();
     });
   }
 

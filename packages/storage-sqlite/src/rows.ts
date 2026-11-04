@@ -264,6 +264,7 @@ export function toolFromRow(
   linkedSubagent: string | null,
 ): ToolCall {
   const outBlob = blob(r.output_blob_id);
+  const extraBlob = blob(r.extra_blob_id);
   const resultRaw =
     r.result_raw_offset !== null && r.raw_file_id !== null
       ? {
@@ -295,6 +296,15 @@ export function toolFromRow(
     ...opt('endedAt', r.ended_at),
     ...opt('durationMs', r.duration_ms),
     ...opt('subagentSessionId', (r.subagent_session_id ?? linkedSubagent) as SessionId | null),
+    ...(r.extra_preview !== null || extraBlob !== undefined
+      ? {
+          extra: {
+            text: r.extra_preview,
+            byteLen: r.extra_bytes ?? 0,
+            ...opt('blob', extraBlob),
+          },
+        }
+      : {}),
     ...opt('raw', rawOf(r)),
     ...opt('resultRaw', resultRaw),
   };

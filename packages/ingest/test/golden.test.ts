@@ -10,16 +10,21 @@ import { encodeGolden } from '@agent-observer/storage';
 import { describe, expect, it } from 'vitest';
 import { buildGolden, GOLDEN_DIR } from './helpers';
 
-const FIXTURES = ['subagent', 'compaction', 'compaction-full'];
+const FIXTURES = [
+  ['claude-code', 'subagent'],
+  ['claude-code', 'compaction'],
+  ['claude-code', 'compaction-full'],
+  ['codex', 'subagent-compaction'],
+] as const;
 
 describe('golden contract data', () => {
-  for (const name of FIXTURES) {
-    it(`claude-code/${name} is up to date`, async () => {
-      const data = await buildGolden(name);
+  for (const [agent, name] of FIXTURES) {
+    it(`${agent}/${name} is up to date`, async () => {
+      const data = await buildGolden(name, agent);
       expect(data.single.length).toBeGreaterThan(0);
       expect(data.chunked.some((b) => b.truncateFrom !== undefined)).toBe(true);
       const text = encodeGolden(data);
-      const path = join(GOLDEN_DIR, `claude-code-${name}.json.gz`);
+      const path = join(GOLDEN_DIR, `${agent}-${name}.json.gz`);
       if (process.env.UPDATE_GOLDEN === '1') {
         writeFileSync(path, gzipSync(text, { level: 9 }));
       }

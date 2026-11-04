@@ -10,6 +10,7 @@ const BLOB_REFS: ReadonlyArray<readonly [string, string]> = [
   ['content_blocks', 'blob_id'],
   ['tool_calls', 'input_blob_id'],
   ['tool_calls', 'output_blob_id'],
+  ['tool_calls', 'extra_blob_id'],
   ['hook_runs', 'stdout_blob_id'],
   ['hook_runs', 'stderr_blob_id'],
   ['request_headers', 'system_blob_id'],

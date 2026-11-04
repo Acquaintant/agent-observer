@@ -8,6 +8,8 @@
 export const PRIVATE_KEYS: ReadonlySet<string> = new Set([
   'creator_user_id',
   'creatorUserId',
+  'creator_account_id',
+  'creatorAccountId',
   'organizationUuid',
   'organization_uuid',
   'organizationId',

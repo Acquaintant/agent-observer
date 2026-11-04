@@ -11,8 +11,14 @@
  *    before `committed_offset`, the first batch carries `truncateFrom`, so the re-parsed tail
  *    replaces the old one in the same transaction; deterministic keys make the result identical
  *    to a single pass.
+ *
+ * `.jsonl.zst` files (Codex) are decoded as a stream once their stat changes (a probe pass over
+ * the committed prefix when there is one, then the parse pass); offsets, fingerprints and line
+ * numbers are those of the decompressed bytes (design.md §5.4). A `.zst` is immutable once
+ * written, so an unchanged stat never decodes it again.
  */
 import { claudeCodeAdapter } from '@agent-observer/adapter-claude-code';
+import { codexAdapter } from '@agent-observer/adapter-codex';
 import {
   type Adapter,
   claudeSessionId,
@@ -40,6 +46,9 @@ import {
   statUnchanged,
   tailFingerprint,
   tailFingerprintOf,
+  ZstdLines,
+  zstdContentSize,
+  zstdProbe,
 } from '@agent-observer/source';
 import {
   type ChangeSet,
@@ -55,8 +64,8 @@ import { Batcher, type BatchLimits } from './batcher';
 
 export const RAW_CHUNK_BYTES: number = 512 * 1024;
 
-/** Adapters used when none are given (Codex joins in M3). */
-export const DEFAULT_ADAPTERS: readonly Adapter[] = [claudeCodeAdapter];
+/** Adapters used when none are given. */
+export const DEFAULT_ADAPTERS: readonly Adapter[] = [claudeCodeAdapter, codexAdapter];
 
 /** Session a file belongs to, derived from its name (Claude) or id (Codex). */
 export function sessionIdForFile(file: DiscoveredFile): SessionId {
@@ -109,6 +118,12 @@ export type FileTaskOutcome =
   | 'skipped'
   | 'error';
 
+/**
+ * `lastError` of a file that crashed the ingest worker (design.md §5.4). Such a file is not
+ * retried at process start, only once its stat changes.
+ */
+export const WORKER_CRASH_ERROR = 'too large / crashed the ingest worker';
+
 export interface FileTaskResult {
   outcome: FileTaskOutcome;
   fileId?: number;
@@ -130,8 +145,16 @@ function newState(
   adapter: Adapter,
   fileId: number,
   sessionId: SessionId,
+  final: boolean,
 ): FileState {
-  const parser = adapter.createParser({ file, fileId, sessionId, startOffset: 0, startLine: 0 });
+  const parser = adapter.createParser({
+    file,
+    fileId,
+    sessionId,
+    startOffset: 0,
+    startLine: 0,
+    ...(final ? { final } : {}),
+  });
   const assembler = new Assembler({
     sessionId,
     agent: adapter.agent,
@@ -248,7 +271,10 @@ export async function ingestFile(
   // An errored file is also retried once per process (the coordinator passes `retried`), so a
   // file of a finished session that failed is not stuck forever.
   const retryError =
-    cp.status === 'error' && deps.retried !== undefined && !deps.retried.has(file.path);
+    cp.status === 'error' &&
+    cp.lastError !== WORKER_CRASH_ERROR &&
+    deps.retried !== undefined &&
+    !deps.retried.has(file.path);
   if (cp.status === 'error') deps.retried?.add(file.path);
   if (
     !stale &&
@@ -261,11 +287,33 @@ export async function ingestFile(
     return { outcome: 'unchanged', fileId, sessionId, batches: 0, lines: 0 };
   }
   try {
+    // `.zst`: the decompressed stream stands in for the file; `size` is the decompressed
+    // length for classification, while the checkpoint keeps the on-disk stat for
+    // `statUnchanged`. With a committed prefix, a probe pass streams it for the fingerprints.
+    const zst = file.codec === 'zstd';
+    const probe = !zst
+      ? undefined
+      : cp.committedOffset > 0
+        ? await zstdProbe(file.path, cp.committedOffset)
+        : {
+            size: (await zstdContentSize(file.path)) ?? 0,
+            headHash: null,
+            tailFp: null,
+            lineAfter: true,
+          };
+    const size = probe ? probe.size : stat.size;
     // Hash the same prefix the checkpoint hashed (≤ 4 KiB of the committed bytes), so appends
     // to a short file do not look like a rewrite.
-    const head = await headHash(file.path, Math.min(stat.size, cp.committedOffset));
-    const tail = await tailFingerprint(file.path, cp.committedOffset);
-    const change = classifyFileChange(cp, stat, { headHash: head, tailFp: tail });
+    const head = probe
+      ? probe.headHash
+      : await headHash(file.path, Math.min(stat.size, cp.committedOffset));
+    const tail = probe ? probe.tailFp : await tailFingerprint(file.path, cp.committedOffset);
+    const change = classifyFileChange(
+      // A compressed file's stored size is its on-disk size; compare prefixes only.
+      probe ? { ...cp, size: -1, mtimeMs: null } : cp,
+      { ...stat, size },
+      { headHash: head, tailFp: tail },
+    );
     if (change === 'unchanged' && !stale && !reappeared && cp.status !== 'error') {
       await recordMissingCtime(repo, cp, stat);
       return { outcome: 'unchanged', fileId, sessionId, batches: 0, lines: 0 };
@@ -274,7 +322,7 @@ export async function ingestFile(
       change === 'appended' &&
       !stale &&
       cp.status === 'active' &&
-      !(await hasCompleteLine(file.path, cp.committedOffset, stat.size))
+      !(probe ? probe.lineAfter : await hasCompleteLine(file.path, cp.committedOffset, stat.size))
     ) {
       // Only a partial line was added (or the file was merely touched): record the stat, so
       // the next poll is cheap, without re-parsing or touching any rows.
@@ -307,7 +355,17 @@ export async function ingestFile(
       cp = (await repo.getFileCheckpoint(file.path)) ?? cp;
       rebuilt = true;
     }
-    const r = await run(deps, adapter, file, cp, sessionId, stat, now);
+    const r = await run(
+      deps,
+      adapter,
+      file,
+      cp,
+      sessionId,
+      stat,
+      now,
+      undefined,
+      zst ? new ZstdLines(file.path) : undefined,
+    );
     return { ...r, outcome: rebuilt ? 'rebuilt' : 'ingested', fileId, sessionId };
   } catch (e) {
     deps.cache?.delete(file.path);
@@ -344,16 +402,20 @@ async function run(
   now: () => number,
   /** Re-import from the raw archive (the source file is gone) instead of reading the file. */
   archive?: Uint8Array,
+  /** A `.zst` file, decoded as a stream (one pass per read). */
+  zst?: ZstdLines,
 ): Promise<{ batches: number; lines: number }> {
   const repo = deps.repo;
   const fileId = cp.fileId;
+  // design.md §5.3: only Claude Code sources keep a raw archive (Codex keeps blobs only).
   const archiveRaw = adapter.agent === 'claude-code' && archive === undefined;
+  const mem = archive;
   const lines$ = (o: ReadOptions): AsyncIterable<LineChunk> | Iterable<LineChunk> =>
-    archive ? linesFromBytes(archive, o) : readLines(file.path, o);
+    mem ? linesFromBytes(mem, o) : zst ? zst.lines(o) : readLines(file.path, o);
   const head = async (end: number) =>
-    archive ? headHashOf(archive, end) : headHash(file.path, end);
+    mem ? headHashOf(mem, end) : zst ? zst.headHash(end) : headHash(file.path, end);
   const tail = async (end: number) =>
-    archive ? tailFingerprintOf(archive, end) : tailFingerprint(file.path, end);
+    mem ? tailFingerprintOf(mem, end) : zst ? zst.tailFp(end) : tailFingerprint(file.path, end);
   // An archive replay keeps the session `source_missing` from its first batch on.
   const status: SessionStatus = archive
     ? 'source_missing'
@@ -368,7 +430,7 @@ async function run(
     state.adapterVersion === adapter.version &&
     (state.offset === cp.committedOffset || state.offset === cp.resumeOffset);
   if (!state || !cached) {
-    state = newState(file, adapter, fileId, sessionId);
+    state = newState(file, adapter, fileId, sessionId, status !== 'live');
     if (cp.resumeOffset > 0) {
       for await (const chunk of lines$({
         fileId,

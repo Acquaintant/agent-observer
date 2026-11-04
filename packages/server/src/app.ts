@@ -43,6 +43,11 @@ export interface AppDeps {
    * after listening. Omitted → no check (tests calling `app.request`).
    */
   allowedHosts?: () => readonly string[];
+  /**
+   * Account values masked in addition to the store's (`privacy.extraValues`, account sources;
+   * design.md §6). Read per request; never served.
+   */
+  extraPrivateValues?: () => readonly string[];
 }
 
 /** `Host` values a server listening on `port` accepts. */
@@ -161,7 +166,9 @@ export function createApp(deps: AppDeps): Hono {
   let cachedValues: readonly string[] | null = null;
   app.use('/api/*', async (c, next) => {
     try {
-      cachedValues = await query.privateValues();
+      const learned = await query.privateValues();
+      const extra = deps.extraPrivateValues?.() ?? [];
+      cachedValues = extra.length > 0 ? [...new Set([...learned, ...extra])] : learned;
     } catch {
       // Keep the last known set; with none loaded yet, fail closed rather than serve unmasked.
       if (cachedValues === null) {

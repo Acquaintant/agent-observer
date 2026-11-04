@@ -180,6 +180,10 @@ export function useHeaderDiff(a: string | undefined, b: string | undefined) {
 export interface StatusResponse {
   ok: boolean;
   adapterVersions?: Record<string, number>;
+  ingest?: {
+    running?: boolean;
+    progress?: { phase: 'scan' | 'idle'; filesDone: number; filesTotal: number } | null;
+  } | null;
 }
 
 export function useStatus() {
@@ -187,5 +191,21 @@ export function useStatus() {
     queryKey: ['status'],
     queryFn: () => getJson<StatusResponse>('/api/status'),
     staleTime: 60_000,
+  });
+}
+
+/**
+ * Ingest progress: polled every 2 s until the worker reports its first idle state (at startup
+ * the progress is still null for a moment) and while a scan runs; every 30 s afterwards.
+ */
+export function useIngestProgress() {
+  return useQuery({
+    queryKey: ['status', 'progress'],
+    queryFn: () => getJson<StatusResponse>('/api/status'),
+    refetchInterval: (q) => {
+      const ingest = q.state.data?.ingest;
+      if (ingest === null) return 30_000; // no ingest in this server (--no-ingest)
+      return ingest?.progress?.phase === 'idle' ? 30_000 : 2_000;
+    },
   });
 }

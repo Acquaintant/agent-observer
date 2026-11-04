@@ -82,7 +82,13 @@ export interface IngestRepository {
    * actually changed and returns those changes.
    */
   setSessionStatus(sessionIds: SessionId[], status: SessionStatus): Promise<ChangeSet>;
-  /** `.jsonl` → `.jsonl.zst`, or moved into archived_sessions: move the checkpoint over. */
+  /**
+   * `.jsonl` → `.jsonl.zst`, or moved into archived_sessions (design.md §5.4): the new file holds
+   * the old one's bytes (decompressed) as a prefix. Moves the checkpoint (offsets, fingerprints,
+   * adapter version) to the new file, marks the old one `superseded` (`superseded_by`), moves its
+   * session_files rows to the new file and re-points every derived row's `raw_file_id`, so raw
+   * lines are read from the surviving copy and the new file's checkpoint governs re-imports.
+   */
   markFileSuperseded(oldFileId: number, newFileId: number): Promise<void>;
   /**
    * Archives raw lines; only Claude Code sources call this. Bytes below the file's archived end

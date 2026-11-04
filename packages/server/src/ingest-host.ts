@@ -2,15 +2,21 @@
  * Hosts the ingest coordinator (architecture.md §4): in a worker_thread when the built worker
  * entry is available (production), otherwise in the main thread (running from TypeScript
  * sources, e.g. tests). Restarts a crashed worker; checkpoints make that safe.
+ *
+ * The worker's heap is bounded (`resourceLimits`). A file that crashes it (out of memory, or two
+ * crashes in a row while it was the current file) is quarantined: the next worker marks it
+ * `error` ("too large / crashed the ingest worker") and skips it until its stat changes, instead
+ * of restarting into the same crash forever.
  */
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { Worker } from 'node:worker_threads';
+import { type ResourceLimits, Worker } from 'node:worker_threads';
 import {
   Coordinator,
   type HostToWorker,
   type IngestProgress,
   type IngestWorkerConfig,
+  type QuarantinedFile,
   type WorkerToHost,
 } from '@agent-observer/ingest';
 import type { SessionId } from '@agent-observer/model';
@@ -30,7 +36,18 @@ export interface IngestHostOptions {
   restartBaseMs?: number;
   /** A worker that ran this long before exiting counts as healthy: the backoff resets. */
   healthyMs?: number;
+  /** Worker heap bounds; default `WORKER_RESOURCE_LIMITS`. */
+  resourceLimits?: ResourceLimits;
 }
+
+/**
+ * Worker heap bounds. A full first ingest of 1.4 GB of Codex rollouts peaks at about
+ * 560–650 MB process RSS (design.md §5.4); the old generation stays well below this.
+ */
+export const WORKER_RESOURCE_LIMITS: ResourceLimits = {
+  maxOldGenerationSizeMb: 384,
+  maxYoungGenerationSizeMb: 32,
+};
 
 export interface IngestStatus {
   mode: 'worker' | 'thread';
@@ -55,6 +72,12 @@ export class IngestHost {
   #stopping = false;
   /** Consecutive crashes without a healthy run in between (drives the backoff). */
   #failures = 0;
+  /** File the worker was ingesting (from its progress messages). */
+  #current: string | null = null;
+  /** The file of the last crash and how many crashes in a row it was current for. */
+  #crash: { path: string; count: number } | null = null;
+  #outOfMemory = false;
+  readonly #quarantine: QuarantinedFile[] = [];
 
   constructor(opts: IngestHostOptions) {
     this.#opts = opts;
@@ -62,9 +85,19 @@ export class IngestHost {
     this.status = { mode, running: false, progress: null, lastError: null, restarts: 0 };
   }
 
-  #error(message: string): void {
+  /** File the current `lastError` is about (cleared once that file ingests cleanly). */
+  #errorPath: string | null = null;
+
+  #error(message: string, path?: string): void {
     this.status.lastError = message;
+    this.#errorPath = path ?? null;
     this.#opts.onError?.(message);
+  }
+
+  #errorCleared(path: string): void {
+    if (this.#errorPath !== path) return;
+    this.status.lastError = null;
+    this.#errorPath = null;
   }
 
   #onMessage = (m: WorkerToHost): void => {
@@ -74,9 +107,13 @@ export class IngestHost {
         break;
       case 'progress':
         this.status.progress = m.progress;
+        this.#current = m.progress.current ?? null;
         break;
       case 'error':
-        this.#error(m.message);
+        this.#error(m.message, m.path);
+        break;
+      case 'error-cleared':
+        this.#errorCleared(m.path);
         break;
       case 'ready':
         this.#post({ type: 'start' });
@@ -92,15 +129,26 @@ export class IngestHost {
 
   #spawn(): void {
     const spawnedAt = Date.now();
+    this.#current = null;
+    this.#outOfMemory = false;
+    const config: IngestWorkerConfig =
+      this.#quarantine.length > 0
+        ? { ...this.#opts.config, quarantine: [...this.#quarantine] }
+        : this.#opts.config;
     const w = new Worker(this.#opts.workerUrl ?? WORKER_URL, {
-      workerData: { dbPath: this.#opts.dbPath, config: this.#opts.config },
+      workerData: { dbPath: this.#opts.dbPath, config },
+      resourceLimits: this.#opts.resourceLimits ?? WORKER_RESOURCE_LIMITS,
     });
     w.on('message', this.#onMessage);
-    w.on('error', (e) => this.#error(`ingest worker crashed: ${e.message}`));
+    w.on('error', (e) => {
+      if ((e as { code?: unknown }).code === 'ERR_WORKER_OUT_OF_MEMORY') this.#outOfMemory = true;
+      this.#error(`ingest worker crashed: ${e.message}`);
+    });
     w.on('exit', (code) => {
       this.#worker = undefined;
       this.status.running = false;
       if (this.#stopping) return;
+      this.#noteCrash();
       if (Date.now() - spawnedAt >= (this.#opts.healthyMs ?? 60_000)) this.#failures = 0;
       this.#failures++;
       this.status.restarts++;
@@ -113,6 +161,29 @@ export class IngestHost {
     });
     this.#worker = w;
     this.status.running = true;
+  }
+
+  /** Quarantines the current file after an out-of-memory crash or a second crash on it. */
+  #noteCrash(): void {
+    const path = this.#current;
+    if (!path) {
+      this.#crash = null;
+      return;
+    }
+    const count = this.#crash?.path === path ? this.#crash.count + 1 : 1;
+    this.#crash = { path, count };
+    if (!this.#outOfMemory && count < 2) return;
+    this.#crash = null;
+    try {
+      const st = statSync(path);
+      const q = this.#quarantine.filter((x) => x.path !== path);
+      q.push({ path, size: st.size, mtimeMs: Math.trunc(st.mtimeMs) });
+      this.#quarantine.splice(0, this.#quarantine.length, ...q);
+      this.#failures = 0;
+      this.#error(`${path}: too large / crashed the ingest worker; skipped until it changes`, path);
+    } catch {
+      // gone: nothing to skip
+    }
   }
 
   async start(): Promise<void> {
@@ -133,7 +204,8 @@ export class IngestHost {
       onProgress: (p) => {
         this.status.progress = p;
       },
-      onError: (m) => this.#error(m),
+      onError: (m, path) => this.#error(m, path),
+      onErrorCleared: (path) => this.#errorCleared(path),
     });
     this.#thread = { storage, coordinator };
     this.status.running = true;
