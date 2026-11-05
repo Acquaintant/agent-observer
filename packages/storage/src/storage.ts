@@ -7,7 +7,8 @@ import type {
   PageRequest,
   RawRef,
   RequestHeader,
-  SearchHit,
+  SearchFilter,
+  SearchHits,
   SessionFilter,
   SessionId,
   SessionNode,
@@ -79,7 +80,8 @@ export interface IngestRepository {
   /**
    * Sets the liveness status (`live` / `idle` / `ended`) of sessions whose source files did not
    * change, e.g. when the agent process exits. Bumps the revision of every session whose status
-   * actually changed and returns those changes.
+   * actually changed and returns those changes. `pruned` sessions are left as they are: only new
+   * writes (a resume) or a rebuild leave that state (design.md §5.6).
    */
   setSessionStatus(sessionIds: SessionId[], status: SessionStatus): Promise<ChangeSet>;
   /**
@@ -96,13 +98,30 @@ export interface IngestRepository {
    * last chunk is merged into it, up to 512 KiB.
    */
   putRawChunk(chunk: RawChunk): Promise<void>;
+  /**
+   * Retention (design.md §5.6): for session trees older than the policy (or the oldest ones while
+   * the database is over `maxDbBytes`) drops blob references, search docs and the raw archive
+   * of their files, sets the sessions `pruned` (structure and stats stay), sweeps unreferenced
+   * blobs and releases free pages (incremental_vacuum). Source files are never touched.
+   * `policy.dryRun` only reads (it works on a read-only connection).
+   */
   prune(policy: RetentionPolicy): Promise<PruneReport>;
+  /**
+   * Indexes up to `maxRows` rows written before the search index was maintained (a database
+   * upgraded from schema 6; design.md §5.3). Idempotent; `done` once nothing is left.
+   */
+  backfillSearchIndex(maxRows: number): Promise<{ indexed: number; done: boolean }>;
 }
 
 /** Read side; used by the HTTP server over a read-only connection. */
 export interface QueryRepository {
   listSessions(filter: SessionFilter, page: PageRequest): Promise<SessionSummary[]>;
-  searchSessions(text: string, filter: SessionFilter, page: PageRequest): Promise<SearchHit[]>;
+  /**
+   * Full-text search over prompts, assistant text, summaries and tool calls (design.md §6),
+   * newest first; `page.cursor` is a hit's `cursor` (or a page's `continueCursor`).
+   * InvalidArgumentError for a bad cursor.
+   */
+  searchSessions(text: string, filter: SearchFilter, page: PageRequest): Promise<SearchHits>;
   /** The root session and all of its subagents. */
   getSessionTree(rootSessionId: SessionId): Promise<SessionNode[]>;
   getTurns(sessionId: SessionId): Promise<Turn[]>;
@@ -123,6 +142,8 @@ export interface QueryRepository {
   getRaw(ref: RawRef): Promise<string | null>;
   /** Change log entries after `changeSeq`, or `'resync'` when they were already trimmed. */
   changesSince(changeSeq: number): Promise<Change[] | Resync>;
+  /** Highest change_log seq (0 when empty); the SSE stream starts here (design.md §5.5). */
+  lastChangeSeq(): Promise<number>;
   /**
    * Every account value learned so far (`IngestBatch.privateValues`). Only for masking output;
    * never sent to clients.

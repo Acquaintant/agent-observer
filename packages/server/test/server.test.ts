@@ -483,8 +483,9 @@ describe('HTTP API', () => {
     expect((await site.request('/%E0%A4%A')).status).toBe(400);
   });
 
-  it('reports M4 endpoints as not implemented and unknown routes as 404', async () => {
+  it('reports live updates as not implemented without a hub, unknown routes as 404', async () => {
     await get('/api/stream', 501);
+    await get('/api/cleanup', 501);
     await get('/api/nope', 404);
     const st = await get<{ ok: boolean }>('/api/status');
     expect(st.ok).toBe(true);

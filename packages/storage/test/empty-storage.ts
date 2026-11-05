@@ -27,6 +27,7 @@ export function createEmptyStorage(): Storage {
       markFileSuperseded: unsupported,
       putRawChunk: unsupported,
       prune: unsupported,
+      backfillSearchIndex: () => guard({ indexed: 0, done: true }),
     },
     query: {
       listSessions: () => guard([]),
@@ -41,6 +42,7 @@ export function createEmptyStorage(): Storage {
       diffRequestHeaders: async (a) => Promise.reject(new NotFoundError('request header', a)),
       getRaw: () => guard(null),
       changesSince: (seq) => guard(seq < 0 ? RESYNC : []),
+      lastChangeSeq: () => guard(0),
       privateValues: () => guard([]),
     },
     blobs: {

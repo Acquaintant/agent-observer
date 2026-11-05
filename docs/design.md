@@ -262,13 +262,19 @@ interface IngestRepository {
   // 只有 Claude 来源会调用。低于该文件已存档末尾的字节跳过（重建后的重新导入不会重复存档）；
   // 紧接在一个小的最后块之后的块并入该块，直到约 512 KiB
   putRawChunk(chunk): Promise<void>;
+  // 保留策略（§5.6）：按会话树删掉旧会话的大块内容、raw_chunks 和全文索引，状态改为 pruned；
+  // policy.dryRun 时只读、只估计（只读连接上也能调用，doctor 用）
   prune(policy: RetentionPolicy): Promise<PruneReport>;
+  // 给迁移 0007 之前就有的行补全文索引（§5.3），每次最多 maxRows 行、一个事务；done 时不再有待补的行
+  backfillSearchIndex(maxRows): Promise<{ indexed: number; done: boolean }>;
 }
 
 interface QueryRepository {
   // 按最后事件时间倒序；page.cursor 用 model 的 sessionCursor() / parseSessionCursor()（"lastEventAt|id"），
   // 无法解析的 cursor 抛 InvalidArgumentError。只返回真正导入过的会话（见下文"占位会话"）
   listSessions(filter, page): Promise<SessionSummary[]>;
+  // 全文检索（§5.3）：filter 为 SearchFilter（会话过滤 + sessionId（含它为根的整棵树）、kind、from、to），
+  // 按时间、会话、种类、seq 倒序；page.cursor 是上一页最后一个命中的 SearchHit.cursor，无法解析时抛 InvalidArgumentError
   searchSessions(text, filter, page): Promise<SearchHit[]>;
   getSessionTree(rootSessionId): Promise<SessionNode[]>;    // 主会话 + 所有子 agent
   getTurns(sessionId): Promise<Turn[]>;
@@ -288,7 +294,8 @@ interface QueryRepository {
   getRequestHeader(id): Promise<RequestHeader>;
   diffRequestHeaders(a, b): Promise<HeaderDiff>;           // 工具增删、定义变化（toolsChanged）、系统提示词、参数
   getRaw(ref: RawRef): Promise<string | null>;               // 源文件或 raw_chunks；都没有时返回 null
-  changesSince(changeSeq): Promise<Change[] | 'resync'>;
+  changesSince(changeSeq): Promise<Change[] | 'resync'>;    // 每次最多 5000 条
+  lastChangeSeq(): Promise<number>;                         // change_log 最后的序号（SSE 的起点）
   // 导入时从账号字段学到的值（IngestBatch.privateValues 的并集，存在 app_state）；
   // 只给 server 做输出脱敏，绝不经 API 返回
   privateValues(): Promise<string[]>;
@@ -314,7 +321,7 @@ interface Redactor {                                         // 写入远端前�
 - 时间统一存毫秒级 epoch 整数。
 - `packages/storage` 提供一套契约测试：提交一组黄金 IngestBatch 数据（由 ingest 的测试从 fixture 生成，存放在 `contract/data/`）后，断言各个查询的结果。SQLite 实现必须通过；以后的 PostgreSQL 实现跑同一套测试。
   - 黄金数据的格式由 `packages/storage/src/golden.ts` 定义（`GoldenData`：文件登记、一次性导入的批次 `single`、分多次追加导入的批次 `chunked`、若干原始行样本 `rawSamples`），每个 fixture 一个 `<agent>-<fixture>.json.gz`；字节内容编码成 `{"$utf8"}` / `{"$b64"}`。批次里不带 `rawChunks`（那只是 fixture 的原样拷贝），原始行存档用 `rawSamples` + `putRawChunk` 测。`UPDATE_GOLDEN=1` 重新生成，`packages/ingest/test/golden.test.ts` 检查它和当前的适配器、组装器一致。
-- `searchSessions` 目前用 LIKE 扫描（FTS5 索引 `search_docs` 已建表，M4 开始写入）；`prune` 抛出"尚未实现"错误（M4 实现）。
+- `search_docs` 由存储实现在写入行的同一个事务里维护（截断、重建、删除会话时一并删掉对应的文档），业务代码不碰它；契约测试的幂等矩阵也比对搜索结果。
 
 ### 5.2 SQLite 实现（v1）
 
@@ -343,10 +350,16 @@ interface Redactor {                                         // 写入远端前�
 | 派生 | `turns`、`steps`、`content_blocks`、`tool_calls`、`hook_runs` | 具体的会话链路 |
 | 派生 | `request_headers` | 去重后的系统提示词和工具定义快照 |
 | 派生 | `compactions`、`context_items` | 压缩事件；上下文窗口模型（条目带产生它的原始记录位置，截断时删掉尾部产生的条目、把被删压缩移出的条目恢复为在上下文中） |
-| 派生 | `search_docs` | FTS5 全文索引（trigram，支持中文和代码片段） |
+| 派生 | `search_docs` | FTS5 全文索引（trigram，支持中文和代码片段），见下文"全文检索" |
 | 派生 | `change_log` | 变化流水，用于 SSE 断线重连后补发，只保留最近约 1 万条 |
 
 **大块内容**：不超过 2 KiB 的文本直接存在行里；更大的存进 `blobs`，行里只留 512 字符的预览。列表和树查询不会碰 `blobs`，详情面板点开时才去取。
+
+**全文检索**：`search_docs` 是 contentless 的 FTS5 表（`contentless_delete=1`，不存正文；`detail=none`，不存位置——体积约为带位置时的四分之一），rowid 为 `content_blocks.id` 或 `tool_calls.id + 2^40`；`search_bodies` 每个文档一行：正文的 48 位 hash，以及在正文不能从行本身得到时（blob 里取的开头、被截断的输入）存的正文。其余文档的正文就是行的内联列（内容块的 `text`；工具调用的名称、输入摘要、输入 JSON、输出预览，用换行连起来），查询时用 SQL 拼出来。所有查询路径都读这同一份正文。
+- 收录：除 `tool_use`、`tool_result`、`image` 之外的内容块（提示词、回复、推理摘要、附件等），带 replayed / encrypted 标记的和 `developer` 角色的（Codex 每轮注入的权限、沙箱、指令文本）不收；正文取完整文本，每个文档最多 16 Ki 个字符（blob 只取开头这么多）。工具调用收名称、输入摘要、输入 JSON（最多 2 KiB）和输出预览，只在结果（或结束状态）已知后写入，所以每个调用通常只写一次；会话还在进行时 `pending` 的调用没有文档，会话结束（`ended` / `source_missing`）时还是 `pending` 的调用也写入文档，以免永远搜不到。
+- 写入：每批的文档按 100 行一条 INSERT 批量写；hash 没变的文档（从 `resume_offset` 重新解析时再次 upsert 的行）不重写。删除只留下 tombstone（`deletemerge = 0`，删除本身不触发段重写），段在插入时照常合并；清理之后执行一次 `optimize`。
+- 查询：≥ 3 个字符的词拆成 trigram，用 FTS5 MATCH 查它们的 AND（每个词最多取 24 个）；索引没有位置，所以每个候选都在正文上按所有词（不区分大小写的子串；希腊字母词尾的 ς 和 σ 视为相同，和索引的大小写折叠一致）再核对一遍：在被收录的文本里，结果和带位置的索引一致。不收录的文本（`developer` 块、带 replayed / encrypted 标记的块、进行中会话里的 `pending` 调用）搜不到。短于 3 个字符的词（中文两字词等）同样在正文上核对；全部是短词时对 `search_bodies` 的正文做 LIKE——和索引是同一份文本（包括 blob 里超出预览的部分），所以两字词和 ≥ 3 字的词命中一致（例如某个三字词的命中都包含在它前两个字的命中里）。已知限制：SQLite 的 LIKE 只对 ASCII 不区分大小写，两字的非 ASCII 词（如西里尔字母）大小写不同时不会命中。片段也从同一份正文截取，不再读 blob。已 `pruned` 的会话两条路径都跳过。`"…"` 表示短语，最多 16 个词。片段（snippet）按命中位置从行的正文重新截取，和其他输出一样脱敏。
+- 迁移 0007 在 `app_state`（键 `search_backfill`）记下需要补索引的 id 上限（0009 重建索引表时重新记下）；ingest worker 启动后分片（每片 500 行、一个事务，片间让出写队列）补齐，已 `pruned` 的会话跳过，补完删掉这个键；某一片失败时按 1 秒起翻倍、最多 5 分钟的间隔重试。补齐之前，老数据搜不到，`/api/status` 的 `ingest.searchBackfill` 显示进度。
 
 **存档策略**：
 - **Claude Code**：存原始行（`raw_chunks`）和解析后的完整内容。源文件被删后，会话状态改为 `source_missing`，数据全部保留，原始 JSON 从 `raw_chunks` 读。
@@ -381,13 +394,26 @@ interface Redactor {                                         // 写入远端前�
 
 ### 5.5 实时推送
 
-写入事务提交后，worker 把本批的变化（涉及的会话、新的 revision、更新后的统计）发给主线程，主线程通过 SSE 推出去，不轮询数据库。SSE 的事件 ID 就是 `change_log` 的序号，断线重连时按 `Last-Event-ID` 补发；如果太旧、已被清理，就发一个 `resync` 让客户端重新加载。
+写入事务提交后，worker 把本批的变化发给主线程（50 ms 内的多批合并成一条 `changes` 消息，只带会话和最大序号，不带变化明细），主线程的 SSE hub（`packages/server/src/sse.ts`）收到后读一次 `change_log` 的新条目，按会话折叠成一个 `change` 事件推给所有客户端，不定时轮询数据库。
+- 事件：`change`（`StreamChange`：`seq`，`sessions[]` 每项为会话 ID、revision、变化种类、涉及的轮 seq），`resync`（`StreamResync`），`progress`（`IngestProgress`，最多每秒 4 次，不带 id），以及每 15 秒一行注释心跳（同时补读没有通知的写入，例如标记文件缺失、rebuild）。负载只有 ID 和计数，照样按 §6 脱敏。
+- 事件 ID 就是 `change_log` 的序号。重连时按 `Last-Event-ID`（或 `?lastEventId=`）补发；太旧、已被清理，或比日志末尾还大（换了数据库）时发 `resync`；一次折叠涉及超过 200 个会话时也发 `resync`。
+- 已知限制：Codex 的一步要等它的 usage 记录到了才发出（§4.2），所以单独的 `function_call` 在输出到达之前不会产生变化事件，运行中的工具调用不能实时看到。
+- 上限：每个客户端最多缓冲 256 帧，读得太慢、超出时清空缓冲、只发一个 `resync`；同时最多 32 个连接，再多的返回 503。重连落后超过 2 万条时直接 `resync`，不翻页补发。
+- 客户端：`change` 只让涉及会话的查询失效（列表最多每秒一次），`resync` 让所有查询失效；连接断开期间退回每 5 秒轮询，重连后刷新一次。实测从追加到事件约 0.2–0.3 秒。
 
 ### 5.6 保留与清理
 
 - 会话结构和统计永久保留。
-- 超过 180 天的会话，或者数据库超过大小上限（默认 2 GB）时，删掉旧会话的大块内容和全文索引，状态改为 `pruned`，然后回收没有被引用的 blob，执行 `incremental_vacuum`。天数和上限都在配置里。
-- 服务启动时检查最旧的 Claude transcript，离 30 天清理期限不足 7 天就在界面顶部提醒。
+- 超过 180 天的会话，或者数据库超过大小上限（默认 2 GB）时，删掉旧会话的大块内容和全文索引，状态改为 `pruned`，然后回收没有被引用的 blob，执行 `incremental_vacuum`。天数和上限都在配置里（`retention`，zod 校验：`pruneAfterDays`、按 agent 的 `agents.<agent>.pruneAfterDays`、`maxDbBytes`（≥ 16 MiB）、`auto`（默认 false）、`intervalHours`（0.25–720，默认 6））。
+- **默认不自动清理**：清理删掉的内容无法再导入（源文件没变就不会重新读，raw_chunks 也删了），所以只在 `retention.auto: true` 或手动 `prune` 时执行。没有开启而 dry run 能释放空间时，界面顶部和 `doctor` 显示一行"清理可释放 X MiB（N 个会话）— 在配置中开启 retention.auto 或运行 agent-observer prune"。
+- **`pruned` 状态**：只有新的写入（会话被续写）或 rebuild 才会离开 `pruned`；重启后第一次扫描、live / idle / ended 的状态同步都不改它（`setSessionStatus` 跳过），所以不会被反复清理，也不写 change_log。适配器升级触发的重建（§5.4.6）在源文件还在时从源文件重新导入，被清理的内容因此恢复一次（之后按策略可能再被清理）；源文件已删除的被清理会话没有存档可重放（raw_chunks 已删），保持 `pruned`。
+- 以会话树（同一个 `root_session_id`）为单位：树里最后的事件早于期限才清理；超过上限时从最旧的树开始，直到估计的占用低于上限，live / idle 的树和 1 天内有事件的树不清理；某一批释放的空间不到上限的 1% 时停下（剩下的主要是永久保留的结构，继续清理没有意义）。没有任何时间戳的树按"现在"算，不当作最旧的。每 25 棵树一个事务：删掉文档、把内容块和工具调用的 blob 引用置空（预览保留）、删掉只属于这棵树的文件的 `raw_chunks`、状态改为 `pruned`（revision 加 1，写 `change_log`），再回收没有引用的 blob。源文件从不改动。
+- `agent-observer prune [--dry-run]`：真正执行时拿写锁（`serve` 开着导入时它会拒绝，由 `serve` 按 `intervalHours` 定时在写队列里执行）；`--dry-run` 只读、不拿锁，输出条数和字节数。`doctor` 显示一次 dry run 的结果。
+- **Claude 清理提醒**：只读取 `cleanupPeriodDays` 这一个键，按 Claude Code 的优先级取第一个设置了它的文件：managed settings（macOS 为 `/Library/Application Support/ClaudeCode/managed-settings.json`）> `settings.local.json` > `settings.json`（后两个在 projects 根目录的上一级，即 `~/.claude/`）；都没有时按默认 30 天。从不写入、不修改这些设置（Q16）。按每个 Claude 会话文件的修改时间加上这个期限算出删除时间，7 天内到期（或已过期、等 Claude Code 下次启动删除）的会话和源文件已删除的会话数显示在界面顶部（`/api/cleanup`）和 `doctor` 里，并说明归档里的内容会保留。提醒和清理提示只在数据变化（`change_log` 的最新序号变了）时重新计算，最多每分钟一次，此外每小时一次（期限随时间推移）；背后的 dry run 在只读连接上执行，每棵树之间让出事件循环，不会让服务卡住。
+- 每次真正清理了文档之后，对 `search_docs` 执行一次 `optimize`（真实数据副本上约 0.8 秒），而不是让每个清理事务里的删除都去重写大段——后者在同一份数据上要 6 分钟以上。删除文档的事务同时在 `app_state` 记下 `search_optimize`，`optimize` 之后清掉；如果在两者之间崩溃，下一个打开数据库的写入方（`serve`、`ingest --once`、`prune`、`rebuild`，都先执行 `migrate`）先执行 `optimize`。
+- dry run 的字节数是估计：树引用的 blob 和 raw_chunks 的存储大小，加上按文档数分摊的全文索引大小；和别的树共用的 blob 也算在内，所以可能偏大。真正执行时按大小清理的循环每个事务后重新量 `page_count - freelist_count`。迁移 0008 给所有 blob 引用列建了部分索引（否则删除每个 blob 的外键检查都要全表扫描；本机副本上从 4 分钟以上降到约 29 秒）；`PRAGMA incremental_vacuum` 要一直 step 到结束才释放全部空闲页（SQLite 方言把它当作有结果的语句执行）。
+- 报告里的 `searchDocsRemoved` 是真正删掉的文档数（dry run 是现有文档数）。
+- 已知限制：被清理的会话之后又被续写（resume）时，新的写入把状态改回 live / ended，旧内容仍然只剩预览。
 - **预计体积**：现有数据导入后约 450–600 MB，之后每月增长约 80–100 MB。
 
 ### 5.7 远端（以后再做）
@@ -410,8 +436,10 @@ interface Redactor {                                         // 写入远端前�
 | `GET /api/headers/:id`、`GET /api/headers/diff?a=&b=` | 请求快照及其差异 |
 | `GET /api/blobs/:ref` | 按需加载的大块内容 |
 | `GET /api/raw?file=&offset=&len=` | 原始 JSON 记录 |
-| `GET /api/stream` | SSE：会话列表变化、会话内新增内容、导入进度 |
-| `GET /api/status` | 服务和导入状态 `ingest`：`mode`（worker / 线程内）、`running`、`progress`（`IngestProgress`：`phase` 为 `scan` / `idle`、`filesDone`、`filesTotal`、`current`；启动后第一次扫描前为 null）、`lastError`（出错的文件之后成功导入时清空）、`restarts`；当前各适配器版本（`adapterVersions`） |
+| `GET /api/stream`（别名 `/api/events`） | SSE（§5.5）：`change`、`resync`、`progress` 事件和心跳 |
+| `GET /api/search?q=&agent=&cwd=&session=&kind=&from=&to=&limit=&cursor=` | 全文检索，返回 `SearchResponse`（`hits`、命中所在的 `sessions`、`nextCursor`）；`kind` 为 `block` 或 `tool_call`，`limit` 1–200（默认 50） |
+| `GET /api/cleanup` | Claude 清理提醒 `CleanupReminder`（§5.6） |
+| `GET /api/status` | 服务和导入状态 `ingest`：`mode`（worker / 线程内）、`running`、`progress`（`IngestProgress`：`phase` 为 `scan` / `idle`、`filesDone`、`filesTotal`、`current`；启动后第一次扫描前为 null）、`lastError`（出错的文件之后成功导入时清空）、`restarts`、`searchBackfill`（补索引的进度）、`lastPrune`（最近一次清理的时间、会话数、释放的字节）；当前各适配器版本（`adapterVersions`） |
 
 只监听 `127.0.0.1`，不向外发出任何请求；`Host` 头不是 `127.0.0.1:<port>` 或 `localhost:<port>` 的请求返回 403（防 DNS rebinding）。显示时隐藏 `creator_user_id`、`creator_account_id`（Codex `session_meta`）、`userEmail` 这类账号字段（键列表 `PRIVATE_KEYS` 在 `packages/model`）：
 - 返回的 JSON 删掉这些键。
@@ -424,15 +452,23 @@ interface Redactor {                                         // 写入远端前�
   - 配置 `privacy.extraValues: string[]`（`~/.agent-observer/config.json`，zod 校验：每条 4–500 个字符，最多 1000 条），用于不在任何账号字段里的值，例如在提示词里亲手写过的邮箱。
   - Claude 账号：`~/.claude.json`（可用 `privacy.claudeJsonPath` 改路径）里 `oauthAccount` 的 `emailAddress`、`accountUuid`、`organizationUuid`，用同样的原子拆分，文件其余内容解析后立即丢弃。不论启用了哪些来源都读，所以只导入 Codex 的库也会替换 Claude 的账号值。启动时读一次，之后每个轮询周期只 stat，mtime 变了才重读。文件不存在时静默跳过（`doctor` 显示 found/missing 和条数）；读取或解析失败（例如写了一半）时保留上一次的值、不更新记下的 mtime，下个周期重试。
   - **刻意不读 `~/.codex/auth.json`**：它存的是 OAuth / API token，为了替换一个邮箱去打开凭据文件不值得这份暴露面；任何代码路径都不打开它（有测试断言）。所以 Codex 的登录邮箱不会被自动识别——只导入 Codex 而正文里出现了这个邮箱时，要把它写进 `privacy.extraValues`，`doctor` 会提示这一点。Codex 的账号 id / user id 在记录的账号字段里，照常由导入学到。
+- 被截断切开的值也替换：字符串以某个值的开头（≥ 8 个字符，可在结尾的 `…` / `...` 之前）结束，或以某个值的结尾开始时，这一段同样换成 `[redacted:…]`（预览、截断的正文和搜索片段都会在值的中间切开；邮箱、UUID 按同样的大小写规则，邮箱本地部分还要求开放一侧是词边界）。只看字符串两端，所以正文中间碰巧和某个值开头一样的一串字符不受影响。
 - 读取这组值失败、且本进程还没成功读到过时，`/api/*` 返回 500（"privacy filter unavailable"），不输出未脱敏的数据。
-- 搜索词包含某个账号值，或是某个账号值的一部分（≥ 4 个字符）时，返回空结果，避免通过命中位置泄露。
+- 搜索（`/api/search` 和 `/api/sessions?q=`）**按脱敏后的文本匹配**：只匹配 API 会显示的内容。server 把当前这组值（导入学到的、`privacy.extraValues`、账号来源）放进 `SearchFilter.privateValues`；store 对每个候选（trigram 候选和短词 LIKE 的候选都一样）先用 `redactValues` 替换正文，再按所有词核对，片段也从替换后的正文截取。所以账号值的任何一段（`<johndo`、`e.com>`、`jo hn do`、混合大小写、短语）都不命中——那段文字显示为 `[redacted:email]` 等；跨越值边界的部分匹配也不命中，不能逐个字符试出值。新并入的值对下一次查询立即生效（不需要重建索引）。占位符本身（`[redacted`）搜不到，因为索引里是原文。
+  - 已知限制（本机时间侧信道）：结果不会泄露值，但响应时间和一页能填多满仍取决于原文索引（候选多少），在 127.0.0.1 上用脚本反复查询可能据此推测。彻底消除要在建索引时就脱敏、值的集合变化时重建索引，留作后续工作。
+  - 预检只拒绝包含完整账号值或邮箱本地部分的查询（直接返回空结果）；`test`、`mail`、`.com`、`example` 这类普通词照常搜索，只找到它们在值以外的出现。
+  - 每页最多核对 25 × 200 个候选；候选大多落在账号值里时，这一页可能少于 `limit` 条（甚至为空），但仍带 `nextCursor`（store 返回的 `continueCursor`，指向最后核对过的候选之后），继续翻页就能找到更早的真实命中；只有 `nextCursor` 为 `null` 才表示没有更多命中。
 - 解析时 Claude 适配器也会在渲染的附件文本里替换同一文件里已见到的值；无法识别的记录（含 `system/*`）先去掉账号字段、替换这些值再存成文本。
 
-返回值即 `packages/model` 里 `api.ts` 的类型：`/api/sessions` 返回 `SessionListResponse`（`sessions`、`nextCursor`；带 `q` 时另有 `hits: SearchHit[]`），支持 `limit`、`cursor`、`roots=false`，`status` 可用逗号分隔多个值；`tree` 返回 `SessionNode[]`（传子 agent 的 ID 也返回整棵树）；`turns` 返回 `Turn[]`；`turns/:id` 返回 `TurnDetail`；`curve` 返回 `ContextCurve`（`points: CurvePoint[]`，每步一个；`compactions: CurveCompaction[]`，包括之后还没有请求的压缩；`contextItemCount`；会话不存在 404）；`compactions/:id` 返回 `CompactionDetail`（ID 是 `<sessionId>#k<seq>`，格式不对 400）；`context?step=N` 返回 `ContextSnapshot`（缺 `step` 或不是十进制非负整数——`1e1`、`0x1` 也算——400，步不存在 404）；`headers/diff` 返回 `HeaderDiff`（缺 `a` 或 `b` 400）；`headers/:id` 返回 `RequestHeader`；`blobs/:ref` 返回原始字节（能按 UTF-8 解码时为 `text/plain`）；`raw` 返回 `{ ref, json }`，`json` 经过账号字段过滤，不返回未过滤的原文。错误统一为 `ApiError`（400 参数错误，包括无效 cursor 和非法的 URL 转义；403 Host 不对；404 不存在，`/assets/` 下不存在的文件也是 404 而不回退到 index.html；501 尚未实现）。带 `q` 时最多在 1 万个（按过滤条件的）最近会话里找命中所在的会话，找不到会话的命中不返回；M1 只搜内容块文本，搜索框的界面在 M4。`/api/stream` 目前返回 501（M4 实现），界面每 5 秒轮询一次。
+返回值即 `packages/model` 里 `api.ts` 的类型：`/api/sessions` 返回 `SessionListResponse`（`sessions`、`nextCursor`；带 `q` 时另有 `hits: SearchHit[]`），支持 `limit`、`cursor`、`roots=false`，`status` 可用逗号分隔多个值；`tree` 返回 `SessionNode[]`（传子 agent 的 ID 也返回整棵树）；`turns` 返回 `Turn[]`；`turns/:id` 返回 `TurnDetail`；`curve` 返回 `ContextCurve`（`points: CurvePoint[]`，每步一个；`compactions: CurveCompaction[]`，包括之后还没有请求的压缩；`contextItemCount`；会话不存在 404）；`compactions/:id` 返回 `CompactionDetail`（ID 是 `<sessionId>#k<seq>`，格式不对 400）；`context?step=N` 返回 `ContextSnapshot`（缺 `step` 或不是十进制非负整数——`1e1`、`0x1` 也算——400，步不存在 404）；`headers/diff` 返回 `HeaderDiff`（缺 `a` 或 `b` 400）；`headers/:id` 返回 `RequestHeader`；`blobs/:ref` 返回原始字节（能按 UTF-8 解码时为 `text/plain`）；`raw` 返回 `{ ref, json }`，`json` 经过账号字段过滤，不返回未过滤的原文。错误统一为 `ApiError`（400 参数错误，包括无效 cursor 和非法的 URL 转义；403 Host 不对；404 不存在，`/assets/` 下不存在的文件也是 404 而不回退到 index.html；501 尚未实现）。带 `q` 时最多在 1 万个（按过滤条件的）最近会话里找命中所在的会话，找不到会话的命中不返回；`q=` 和 `/api/search` 用同一个全文索引。没有配置事件源或清理提醒的 app（测试）对 `/api/stream`、`/api/cleanup` 返回 501。
 
 ## 7. 界面
 
-**会话列表**：按项目（cwd）分组，用 agent 标签区分来源，显示状态（live / 已结束 / 源文件已删除 / 已清理）、模型、轮数、总 token、压缩次数。支持全文搜索和过滤（状态、agent）。首次导入时顶栏显示导入进度（已处理 / 总文件数）。
+**会话列表**：按项目（cwd）分组，用 agent 标签区分来源，显示状态（live / 已结束 / 源文件已删除 / 已清理）、模型、轮数、总 token、压缩次数。支持过滤（状态、agent）。首次导入时顶栏显示导入进度（已处理 / 总文件数），以及实时状态（● live / ○ polling）。
+
+**全文搜索**：顶栏的搜索框跳到结果页（`#/search?q=`），可按 agent 和种类（文本 / 工具调用）过滤，按会话分组显示脱敏后的片段；点一条命中打开会话并跳到那一轮、那一步或那个工具调用（`#/session/<id>?turn=&step=&call=`）。
+
+**清理提醒**：Claude 会话的源文件快到 `cleanupPeriodDays` 期限，或已被删除时，顶部显示一条横幅（可展开列出会话）；被清理（pruned）的会话在会话页显示说明。
 
 **详情面板（Codex）**：只有 `encrypted_content` 的推理显示"加密，未记录"；工具调用下列出执行的命令（退出码、耗时、输出）和 apply_patch 的文件改动（diff 着色）；请求快照列出 turn_context 里的 approval / sandbox 策略。
 

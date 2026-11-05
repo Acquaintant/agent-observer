@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { type ResourceLimits, Worker } from 'node:worker_threads';
 import {
   Coordinator,
+  coalesceChanges,
   type HostToWorker,
   type IngestProgress,
   type IngestWorkerConfig,
@@ -20,7 +21,7 @@ import {
   type WorkerToHost,
 } from '@agent-observer/ingest';
 import type { SessionId } from '@agent-observer/model';
-import type { ChangeSet, Storage } from '@agent-observer/storage';
+import type { ChangeSet, PruneReport, RetentionPolicy, Storage } from '@agent-observer/storage';
 import { openStorage } from './storage';
 
 export interface IngestHostOptions {
@@ -28,7 +29,11 @@ export interface IngestHostOptions {
   config: IngestWorkerConfig;
   /** Force a mode; default: worker when the built entry exists. */
   mode?: 'worker' | 'thread';
+  /** Coalesced change notifications (design.md §5.5). */
   onChanges?: (changes: ChangeSet) => void;
+  /** A prune (scheduled or requested) committed. */
+  onPrune?: (report: PruneReport) => void;
+  onProgress?: (progress: IngestProgress) => void;
   onError?: (message: string) => void;
   /** Worker entry; default: the built `ingest-worker.mjs` next to this module (tests override). */
   workerUrl?: URL;
@@ -56,6 +61,10 @@ export interface IngestStatus {
   lastError: string | null;
   /** Total restarts since start. */
   restarts: number;
+  /** Search index backfill of rows imported before schema 7 (null: not started yet). */
+  searchBackfill: { indexed: number; done: boolean } | null;
+  /** Last committed prune: when, and how much. */
+  lastPrune: { at: number; sessions: number; bytesFreed: number } | null;
 }
 
 const WORKER_URL = new URL('./ingest-worker.mjs', import.meta.url);
@@ -82,7 +91,34 @@ export class IngestHost {
   constructor(opts: IngestHostOptions) {
     this.#opts = opts;
     const mode = opts.mode ?? (workerEntryAvailable() ? 'worker' : 'thread');
-    this.status = { mode, running: false, progress: null, lastError: null, restarts: 0 };
+    this.status = {
+      mode,
+      running: false,
+      progress: null,
+      lastError: null,
+      restarts: 0,
+      searchBackfill: null,
+      lastPrune: null,
+    };
+  }
+
+  /** Prune requests sent to the worker, by id. */
+  readonly #prunes = new Map<
+    number,
+    { resolve: (r: PruneReport) => void; reject: (e: Error) => void }
+  >();
+  #pruneId = 0;
+
+  #pruned(report: PruneReport): void {
+    if (report.dryRun) return;
+    if (report.prunedSessions.length > 0) {
+      this.status.lastPrune = {
+        at: Date.now(),
+        sessions: report.prunedSessions.length,
+        bytesFreed: Math.max(0, report.bytesBefore - report.bytesAfter),
+      };
+    }
+    this.#opts.onPrune?.(report);
   }
 
   /** File the current `lastError` is about (cleared once that file ingests cleanly). */
@@ -108,6 +144,7 @@ export class IngestHost {
       case 'progress':
         this.status.progress = m.progress;
         this.#current = m.progress.current ?? null;
+        this.#opts.onProgress?.(m.progress);
         break;
       case 'error':
         this.#error(m.message, m.path);
@@ -118,6 +155,20 @@ export class IngestHost {
       case 'ready':
         this.#post({ type: 'start' });
         break;
+      case 'backfill':
+        this.status.searchBackfill = { indexed: m.indexed, done: m.done };
+        break;
+      case 'pruned': {
+        if (m.report) this.#pruned(m.report);
+        const waiting = m.id === undefined ? undefined : this.#prunes.get(m.id);
+        if (m.id !== undefined) this.#prunes.delete(m.id);
+        if (m.report) waiting?.resolve(m.report);
+        else if (m.error) {
+          if (waiting) waiting.reject(new Error(m.error));
+          else this.#error(`prune: ${m.error}`);
+        }
+        break;
+      }
       case 'stopped':
         break;
     }
@@ -147,6 +198,8 @@ export class IngestHost {
     w.on('exit', (code) => {
       this.#worker = undefined;
       this.status.running = false;
+      for (const p of this.#prunes.values()) p.reject(new Error('ingest worker exited'));
+      this.#prunes.clear();
       if (this.#stopping) return;
       this.#noteCrash();
       if (Date.now() - spawnedAt >= (this.#opts.healthyMs ?? 60_000)) this.#failures = 0;
@@ -195,14 +248,21 @@ export class IngestHost {
     const storage = await openStorage({ dbPath: this.#opts.dbPath });
     await storage.migrate();
     const c = this.#opts.config;
+    const changes = coalesceChanges((cs) => this.#opts.onChanges?.(cs));
     const coordinator = new Coordinator({
       repo: storage.ingest,
       roots: c.roots,
       ...(c.claudeSessionsDirs ? { claudeSessionsDirs: c.claudeSessionsDirs } : {}),
       ...(c.pollIntervalMs !== undefined ? { pollIntervalMs: c.pollIntervalMs } : {}),
-      onChanges: (cs) => this.#opts.onChanges?.(cs),
+      ...(c.retention !== undefined ? { retention: c.retention } : {}),
+      onChanges: (cs) => changes.push(cs),
+      onPrune: (r) => this.#pruned(r),
+      onBackfill: (p) => {
+        this.status.searchBackfill = p;
+      },
       onProgress: (p) => {
         this.status.progress = p;
+        this.#opts.onProgress?.(p);
       },
       onError: (m, path) => this.#error(m, path),
       onErrorCleared: (path) => this.#errorCleared(path),
@@ -210,6 +270,26 @@ export class IngestHost {
     this.#thread = { storage, coordinator };
     this.status.running = true;
     coordinator.start().catch((e) => this.#error(String(e)));
+  }
+
+  /**
+   * Prunes now in the writer (design.md §5.6), queued behind ingest work. Rejects when ingest is
+   * not running.
+   */
+  prune(policy: RetentionPolicy): Promise<PruneReport> {
+    if (this.#thread) {
+      return this.#thread.coordinator.prune(policy).then((r) => {
+        this.#pruned(r);
+        return r;
+      });
+    }
+    const w = this.#worker;
+    if (!w) return Promise.reject(new Error('ingest is not running'));
+    const id = ++this.#pruneId;
+    return new Promise((resolve, reject) => {
+      this.#prunes.set(id, { resolve, reject });
+      w.postMessage({ type: 'prune', id, policy } satisfies HostToWorker);
+    });
   }
 
   rebuild(sessionId: SessionId): void {

@@ -101,3 +101,23 @@ describe('privacy.extraValues', () => {
     expect(JSON.stringify(checks)).not.toContain(SECRET);
   });
 });
+
+describe('searchRevealsPrivate', () => {
+  const values = ['jane.roe.dev@corp.example', '0f0e0d0c-0b0a-4009-8807-060504030201'];
+  it('refuses only queries naming a whole value or local part; ordinary words pass', async () => {
+    const { searchRevealsPrivate } = await import('../src/privacy');
+    for (const q of [
+      'jane.roe.dev@corp.example',
+      'JANE.ROE.DEV',
+      'build jane.roe.dev',
+      '0F0E0D0C-0B0A-4009-8807-060504030201',
+    ]) {
+      expect(searchRevealsPrivate(q, values), q).toBe(true);
+    }
+    // Pieces are left to the masked matching in the store.
+    for (const q of ['test', 'mail', 'corp', 'example', '.com', '0f0e', 'jane.roe', '']) {
+      expect(searchRevealsPrivate(q, values), q).toBe(false);
+    }
+    expect(searchRevealsPrivate('jane.roe.dev', [])).toBe(false);
+  });
+});

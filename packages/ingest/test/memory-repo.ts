@@ -118,4 +118,8 @@ export class MemoryIngestRepo implements IngestRepository {
   async prune(): Promise<PruneReport> {
     throw new Error('not supported');
   }
+
+  async backfillSearchIndex(): Promise<{ indexed: number; done: boolean }> {
+    return { indexed: 0, done: true };
+  }
 }

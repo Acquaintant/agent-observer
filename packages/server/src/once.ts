@@ -1,7 +1,13 @@
-/** One-shot commands: `ingest --once` and `rebuild` (architecture.md §3.9). */
+/** One-shot commands: `ingest --once`, `rebuild` and `prune` (architecture.md §3.9). */
+
+import { existsSync } from 'node:fs';
 import { Coordinator, type FileTaskOutcome } from '@agent-observer/ingest';
 import { toSessionId } from '@agent-observer/model';
-import { SourceMissingError } from '@agent-observer/storage';
+import {
+  type PruneReport,
+  type RetentionPolicy,
+  SourceMissingError,
+} from '@agent-observer/storage';
 import type { ResolvedConfig } from './config';
 import { openStorage } from './storage';
 import { acquireWriterLock } from './writer-lock';
@@ -78,4 +84,50 @@ export function runRebuild(config: ResolvedConfig, session?: string): Promise<On
     }
     return { files: scan.files, outcomes, errors, sessions: ids.length, ms: Date.now() - t0 };
   });
+}
+
+/**
+ * `agent-observer prune [--dry-run]` (design.md §5.6). The real run takes the writer lock (stop
+ * `serve` first, or let its schedule prune); the dry run only reads, on a read-only
+ * connection, so it also works next to a running server.
+ */
+export async function runPrune(
+  config: ResolvedConfig,
+  opts: { dryRun?: boolean; now?: number } = {},
+): Promise<PruneReport> {
+  const policy: RetentionPolicy = {
+    ...config.retention,
+    ...(opts.dryRun ? { dryRun: true } : {}),
+    ...(opts.now !== undefined ? { now: opts.now } : {}),
+  };
+  if (opts.dryRun) {
+    if (!existsSync(config.dbPath)) throw new Error(`${config.dbPath} does not exist`);
+    const storage = await openStorage(config, { readOnly: true });
+    try {
+      await storage.migrate();
+      return await storage.ingest.prune(policy);
+    } finally {
+      await storage.close();
+    }
+  }
+  const lock = acquireWriterLock(config.dbPath);
+  try {
+    const storage = await openStorage(config);
+    try {
+      await storage.migrate();
+      return await storage.ingest.prune(policy);
+    } finally {
+      await storage.close();
+    }
+  } finally {
+    lock.release();
+  }
+}
+
+/** One-line summary of a prune report (counts and bytes only). */
+export function formatPruneReport(r: PruneReport): string {
+  const mb = (n: number) => `${(n / 1024 / 1024).toFixed(1)} MiB`;
+  const age = r.trees.filter((t) => t.reason === 'age').length;
+  const size = r.trees.length - age;
+  return `${r.dryRun ? 'would prune' : 'pruned'} ${r.prunedSessions.length} session(s) in ${r.trees.length} tree(s) (${age} by age, ${size} by size): ${r.blobsRemoved} blobs, ${r.rawChunksRemoved} raw chunks, ${r.searchDocsRemoved} search docs; database ${mb(r.bytesBefore)} → ${r.dryRun ? '~' : ''}${mb(r.bytesAfter)}${r.dryRun ? ' (estimate)' : `, ${mb(r.bytesReleased)} released to the file system`}`;
 }

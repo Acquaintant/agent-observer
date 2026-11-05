@@ -8,7 +8,8 @@ import {
   turnId,
 } from '@agent-observer/model';
 import { expect, it } from 'vitest';
-import { NotFoundError } from '../src/errors';
+import { emptyBatch } from '../src/batch';
+import { InvalidArgumentError, NotFoundError } from '../src/errors';
 import type { ContractContext } from './context';
 import { replay, sessionsOf } from './golden-data';
 
@@ -95,7 +96,136 @@ export function querySpecs(ctx: ContractContext, fixtures = true): void {
     expect(p3).toEqual([]);
   });
 
-  it.todo('searchSessions finds text in content blocks and tool calls (trigram, CJK) (M4)');
+  it('searchSessions finds text in content blocks and tool calls (trigram, CJK) (M4)', async () => {
+    const { comp, sub } = await replayBoth();
+    const q = ctx.storage().query;
+    // A searchable inline block and a tool call of the fixture.
+    const all = [...comp.batches, ...sub.batches];
+    const block = all
+      .flatMap((b) => b.contentBlocks)
+      .find(
+        (b) =>
+          b.kind === 'text' &&
+          !b.content.blob &&
+          (b.content.text ?? '').trim().length >= 24 &&
+          b.turnSeq !== undefined,
+      );
+    if (!block) throw new Error('no inline text block');
+    const needle = (block.content.text ?? '').trim().slice(4, 18).trim();
+    const hits = await q.searchSessions(needle, {}, { limit: 50 });
+    const own = hits.find((h) => h.sessionId === block.sessionId && h.ref === block.seq);
+    expect(own, needle).toMatchObject({ kind: 'block', turnSeq: block.turnSeq });
+    expect(own?.snippet.toLowerCase()).toContain(needle.toLowerCase().replace(/\s+/g, ' '));
+    // Case-insensitive.
+    expect(
+      (await q.searchSessions(needle.toUpperCase(), {}, { limit: 50 })).some(
+        (h) => h.sessionId === block.sessionId && h.ref === block.seq,
+      ),
+    ).toBe(true);
+    // Full text of a large block (stored as a blob, beyond its preview) is searchable.
+    const big = all
+      .flatMap((b) => b.contentBlocks.map((c) => ({ c, b })))
+      .find(
+        ({ c }) =>
+          c.content.blob &&
+          (c.kind === 'text' || c.kind === 'summary') &&
+          c.content.byteLen > PREVIEW_CHARS * 4 &&
+          c.content.byteLen < 8000,
+      );
+    if (big?.c.content.blob) {
+      const bytes = all
+        .flatMap((b) => b.blobs)
+        .find((x) => x.hash === big.c.content.blob?.hash)?.bytes;
+      const text = new TextDecoder().decode(bytes);
+      const deep = text.slice(PREVIEW_CHARS + 200, PREVIEW_CHARS + 214).trim();
+      if (deep.length >= 6) {
+        const h = await q.searchSessions(deep, {}, { limit: 50 });
+        expect(
+          h.some((x) => x.sessionId === big.c.sessionId && x.ref === big.c.seq),
+          deep,
+        ).toBe(true);
+        // Short terms (no trigram) read the same bodies: two characters from deep inside the
+        // blob find that block too, and every hit of the long term is a hit of its prefix.
+        const pair = [...deep].find((_, i, cs) => /\S\S/u.test(`${cs[i]}${cs[i + 1] ?? ' '}`));
+        const at = [...deep].indexOf(pair ?? '');
+        const two = [...deep].slice(at, at + 2).join('');
+        if (two.length === 2 && !/[\s"]/.test(two)) {
+          const short = await q.searchSessions(two, {}, { limit: 500 });
+          const key = (x: { sessionId: string; kind: string; ref: unknown }) =>
+            `${x.sessionId}|${x.kind}|${String(x.ref)}`;
+          const shortKeys = new Set(short.map(key));
+          if (short.length < 500) {
+            for (const x of h) expect(shortKeys.has(key(x)), `${two} ⊇ ${deep}`).toBe(true);
+          }
+        }
+      }
+    }
+    // Tool calls: by name and input, with their step.
+    const call = all.flatMap((b) => b.toolCalls).find((c) => c.name.length >= 3);
+    if (!call) throw new Error('no tool call');
+    const byName = await q.searchSessions(call.name, { kind: 'tool_call' }, { limit: 500 });
+    const hit = byName.find((h) => h.ref === call.nativeCallId);
+    expect(hit).toMatchObject({
+      kind: 'tool_call',
+      sessionId: call.sessionId,
+      turnSeq: call.turnSeq,
+      stepSeq: call.stepSeq,
+    });
+    for (const h of byName) expect(h.kind).toBe('tool_call');
+    // Filters.
+    expect(await q.searchSessions(needle, { agent: 'codex' }, { limit: 50 })).toEqual([]);
+    expect(await q.searchSessions(needle, { kind: 'tool_call' }, { limit: 50 })).not.toContainEqual(
+      own,
+    );
+    const inSession = await q.searchSessions(needle, { sessionId: block.sessionId }, { limit: 50 });
+    expect(inSession).toContainEqual(own);
+    for (const h of inSession) expect(h.sessionId.startsWith(block.sessionId)).toBe(true);
+    expect(await q.searchSessions(needle, { from: 0, to: 1 }, { limit: 50 })).toEqual(
+      hits.filter((h) => (h.at ?? 0) <= 1),
+    );
+    // Pagination: cursor pages concatenate to the full list, newest first.
+    const full = await q.searchSessions(call.name, {}, { limit: 500 });
+    expect(full.length).toBeGreaterThan(1);
+    const times = full.map((h) => h.at ?? 0);
+    expect([...times].sort((x, y) => y - x)).toEqual(times);
+    const paged = [];
+    let cursor: string | undefined;
+    for (let i = 0; i < full.length + 1; i++) {
+      const page = await q.searchSessions(
+        call.name,
+        {},
+        { limit: 2, ...(cursor ? { cursor } : {}) },
+      );
+      paged.push(...page);
+      if (page.length < 2) break;
+      cursor = page.at(-1)?.cursor;
+    }
+    expect(paged).toEqual(full);
+    await expect(
+      q.searchSessions(call.name, {}, { limit: 5, cursor: 'nope' }),
+    ).rejects.toBeInstanceOf(InvalidArgumentError);
+    // Re-writing a block replaces its doc: the old text is gone, the new (CJK) text is found,
+    // including two-character terms (shorter than a trigram).
+    const fileId = comp.batches[0]?.file.fileId ?? sub.batches[0]?.file.fileId ?? 0;
+    const owner = all.find((b) => b.contentBlocks.includes(block))?.file.fileId ?? fileId;
+    const text = '关于上下文压缩的说明 contract-needle';
+    await ctx.storage().ingest.commitBatch({
+      ...emptyBatch({ fileId: owner }),
+      contentBlocks: [
+        { ...block, content: { text, byteLen: new TextEncoder().encode(text).length } },
+      ],
+    });
+    const mine = (h: { sessionId: string; ref: number | string }) =>
+      h.sessionId === block.sessionId && h.ref === block.seq;
+    expect((await q.searchSessions(needle, {}, { limit: 500 })).some(mine)).toBe(false);
+    for (const term of ['上下文压缩', 'contract-needle', '压缩', '压缩 contract']) {
+      expect((await q.searchSessions(term, {}, { limit: 50 })).some(mine), term).toBe(true);
+    }
+    expect((await q.searchSessions('压缩 absent-term', {}, { limit: 50 })).some(mine)).toBe(false);
+    // Truncating the file drops its docs with its rows.
+    await ctx.storage().ingest.truncateDerived(owner, 0);
+    expect((await q.searchSessions('contract-needle', {}, { limit: 50 })).length).toBe(0);
+  });
 
   it('getSessionTree returns the root session and every subagent with links', async () => {
     const { sub } = await replayBoth();
@@ -326,5 +456,25 @@ export function querySpecs(ctx: ContractContext, fixtures = true): void {
     expect(sub.changeSets.length).toBeGreaterThan(0);
   });
 
-  it.todo('changesSince returns "resync" once entries were trimmed (M4)');
+  it('changesSince returns "resync" once entries were trimmed (M4)', async () => {
+    const { ids } = await replayBoth();
+    const q = ctx.storage().query;
+    const first = await q.changesSince(0);
+    if (first === 'resync') throw new Error('unexpected resync');
+    expect(await q.lastChangeSeq()).toBe(first.at(-1)?.seq);
+    // Flip liveness until the log has been trimmed (implementations keep a bounded log).
+    const roots = (await q.listSessions({}, { limit: 50 })).map((s) => s.id);
+    for (let i = 0; i < 100_000; i++) {
+      if (i % 1000 === 0 && (await q.changesSince(0)) === 'resync') break;
+      await ctx.storage().ingest.setSessionStatus(roots, i % 2 === 0 ? 'live' : 'ended');
+    }
+    expect(await q.changesSince(0)).toBe('resync');
+    const last = await q.lastChangeSeq();
+    expect(last).toBeGreaterThan(first.at(-1)?.seq ?? 0);
+    // Recent positions still resume.
+    expect(await q.changesSince(last)).toEqual([]);
+    const tail = await q.changesSince(last - 1);
+    expect(tail).toHaveLength(1);
+    if (tail !== 'resync') expect(ids).toContain(tail[0]?.sessionId);
+  }, 120_000);
 }

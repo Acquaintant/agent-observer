@@ -1,13 +1,16 @@
 /** `agent-observer serve`: migrate, start ingest, serve the API (and web UI) on loopback. */
 import type { AddressInfo } from 'node:net';
 import { DEFAULT_ADAPTERS } from '@agent-observer/ingest';
+import type { CleanupReminder } from '@agent-observer/model';
 import { serve } from '@hono/node-server';
 import { accountSources, learnAccountValues } from './account-sources';
 import { createApp, loopbackHosts } from './app';
+import { cleanupReminder } from './cleanup';
 import { LISTEN_HOST, type ResolvedConfig } from './config';
 import { IngestHost } from './ingest-host';
+import { EventHub } from './sse';
 import { migrateStorage, openStorage } from './storage';
-import { acquireWriterLock } from './writer-lock';
+import { acquireWriterLock, WriterLockError } from './writer-lock';
 
 export interface ServeOptions {
   config: ResolvedConfig;
@@ -27,20 +30,42 @@ export interface RunningServer {
   close(): Promise<void>;
 }
 
+/** The retention notice is recomputed at least this often (cutoffs move with time). */
+const REMINDER_MAX_AGE_MS = 3_600_000;
+
 export async function startServer(opts: ServeOptions): Promise<RunningServer> {
   const { config } = opts;
   const log = opts.log ?? (() => {});
-  // The ingest worker is this process's writer; a read-only server (--no-ingest) takes no lock.
+  // The ingest worker is this process's writer. A read-only server (--no-ingest) holds the lock
+  // only while it migrates; when another writer holds it, that writer has migrated already, and
+  // an outdated schema is refused by the read-only check below.
   const lock = opts.noIngest ? null : acquireWriterLock(config.dbPath);
   let reader: Awaited<ReturnType<typeof openStorage>>;
   try {
-    await migrateStorage(config);
+    if (lock) await migrateStorage(config);
+    else {
+      let brief: ReturnType<typeof acquireWriterLock> | null = null;
+      try {
+        brief = acquireWriterLock(config.dbPath);
+      } catch (e) {
+        if (!(e instanceof WriterLockError)) throw e;
+      }
+      if (brief) {
+        try {
+          await migrateStorage(config);
+        } finally {
+          brief.release();
+        }
+      }
+    }
     reader = await openStorage(config, { readOnly: true });
     await reader.migrate();
   } catch (e) {
     lock?.release();
     throw e;
   }
+  // Live updates (design.md §5.5): every coalesced commit pokes the hub.
+  const events = new EventHub({ query: reader.query, onError: (m) => log(m) });
   const ingest = opts.noIngest
     ? null
     : new IngestHost({
@@ -49,10 +74,60 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
           roots: { claudeCode: config.claudeRoots, codex: config.codexRoots },
           claudeSessionsDirs: config.claudeSessionsDirs,
           pollIntervalMs: config.pollIntervalMs,
+          // Automatic retention in the writer (design.md §5.6).
+          ...(config.retentionSchedule
+            ? {
+                retention: {
+                  policy: config.retention,
+                  intervalMs: config.retentionSchedule.intervalMs,
+                },
+              }
+            : {}),
         },
         ...(opts.ingestMode ? { mode: opts.ingestMode } : {}),
+        onChanges: () => events.notify(),
+        onPrune: (r) => {
+          events.notify();
+          if (r.prunedSessions.length > 0)
+            log(
+              `retention: pruned ${r.prunedSessions.length} session(s), ${r.blobsRemoved} blobs, ${r.rawChunksRemoved} raw chunks`,
+            );
+        },
+        onProgress: (p) => events.progress(p),
         onError: (m) => log(`ingest: ${m}`),
       });
+  // Claude cleanup reminder and retention notice (design.md §5.6). Recomputed only when the
+  // data changed (change_log head) — at most once a minute — or after an hour (ages move on);
+  // the dry run behind it yields to the event loop between trees.
+  let reminder: { at: number; seq: number; value: Promise<CleanupReminder> } | null = null;
+  const cleanup = async () => {
+    const seq = await reader.query.lastChangeSeq();
+    const age = reminder ? Date.now() - reminder.at : Number.POSITIVE_INFINITY;
+    if (!reminder || age > REMINDER_MAX_AGE_MS || (seq !== reminder.seq && age > 60_000)) {
+      const next = {
+        at: Date.now(),
+        seq,
+        value: (async (): Promise<CleanupReminder> => {
+          const r = await cleanupReminder(reader.ingest, config.claudeRoots);
+          // Dry run on the read-only connection: what retention would free now.
+          const dry = await reader.ingest.prune({ ...config.retention, dryRun: true });
+          return {
+            ...r,
+            retention: {
+              autoPrune: config.retentionSchedule !== null,
+              sessions: dry.prunedSessions.length,
+              bytes: Math.max(0, dry.bytesBefore - dry.bytesAfter),
+            },
+          };
+        })(),
+      };
+      reminder = next;
+      next.value.catch(() => {
+        if (reminder === next) reminder = null;
+      });
+    }
+    return reminder.value;
+  };
   const startedAt = Date.now();
   let hosts: readonly string[] = [];
   // Values to mask besides the store's (design.md §6); kept in memory only.
@@ -80,6 +155,8 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
     extraPrivateValues: () => extraPrivate,
     query: reader.query,
     blobs: reader.blobs,
+    events,
+    cleanup,
     status: () => ({
       startedAt,
       ingest: ingest?.status ?? null,
@@ -95,6 +172,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
     s.once('error', reject);
   }).catch(async (e: unknown) => {
     clearInterval(relearn);
+    events.close();
     await reader.close();
     lock?.release();
     throw e;
@@ -110,6 +188,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
     ingest,
     async close() {
       clearInterval(relearn);
+      events.close();
       await ingest?.stop();
       await new Promise<void>((resolve) => server.close(() => resolve()));
       await reader.close();

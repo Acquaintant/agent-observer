@@ -73,3 +73,12 @@ export function jumpToCompaction(sessionId: string, turnSeq: number, seq: number
   ui.select({ kind: 'compaction', sessionId, turnSeq, seq });
   ui.setFocus(`${turnId}:k${seq}`);
 }
+
+/** Selects and reveals tool call `callId` (of turn `turnSeq`). */
+export function jumpToTool(sessionId: string, turnSeq: number, callId: string): void {
+  const ui = useUi.getState();
+  const turnId = `${sessionId}#t${turnSeq}`;
+  ui.expandTurn(turnId);
+  ui.select({ kind: 'tool', sessionId, turnSeq, callId });
+  ui.setFocus(`${turnId}:c${callId}`);
+}

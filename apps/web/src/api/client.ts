@@ -1,17 +1,20 @@
 /** fetch wrappers + TanStack Query hooks for the server API (design.md §6). */
 import type {
   ApiError,
+  CleanupReminder,
   CompactionDetail,
   ContextCurve,
   ContextSnapshot,
   HeaderDiff,
   RequestHeader,
+  SearchResponse,
   SessionListResponse,
   SessionNode,
   Turn,
   TurnDetail,
 } from '@agent-observer/model';
 import { useInfiniteQuery, useQueries, useQuery } from '@tanstack/react-query';
+import { pollInterval } from './live';
 
 export class HttpError extends Error {
   readonly status: number;
@@ -36,8 +39,8 @@ async function getJson<T>(path: string): Promise<T> {
 }
 
 const enc = encodeURIComponent;
-/** Refresh interval while live updates over SSE are not implemented (M4). */
-export const POLL_MS = 5_000;
+/** Live data refetches only while the event stream is down (design.md §5.5). */
+const live = () => pollInterval();
 
 export interface SessionQuery {
   agent?: string;
@@ -58,7 +61,7 @@ export function useSessions(filter: SessionQuery) {
       return getJson<SessionListResponse>(`/api/sessions?${p}`);
     },
     getNextPageParam: (last) => last.nextCursor ?? undefined,
-    refetchInterval: POLL_MS,
+    refetchInterval: live,
   });
 }
 
@@ -66,7 +69,7 @@ export function useSessionTree(id: string) {
   return useQuery({
     queryKey: ['tree', id],
     queryFn: () => getJson<SessionNode[]>(`/api/sessions/${enc(id)}/tree`),
-    refetchInterval: POLL_MS,
+    refetchInterval: live,
   });
 }
 
@@ -74,7 +77,7 @@ export function turnsQuery(id: string) {
   return {
     queryKey: ['turns', id],
     queryFn: () => getJson<Turn[]>(`/api/sessions/${enc(id)}/turns`),
-    refetchInterval: POLL_MS,
+    refetchInterval: live,
   };
 }
 
@@ -82,13 +85,14 @@ export function useTurnsOf(ids: string[]) {
   return useQueries({ queries: ids.map((id) => turnsQuery(id)) });
 }
 
-export function turnDetailQuery(turnId: string, live: boolean) {
+export function turnDetailQuery(turnId: string, open: boolean) {
   return {
     queryKey: ['turn', turnId],
     queryFn: () => getJson<TurnDetail>(`/api/turns/${enc(turnId)}`),
-    // Closed turns never change; open ones are polled.
-    staleTime: live ? 2_000 : Number.POSITIVE_INFINITY,
-    refetchInterval: live ? POLL_MS : (false as const),
+    // Closed turns change only through a re-parse (pushed as a change event); open ones are
+    // invalidated by events, or polled while the stream is down.
+    staleTime: open ? 2_000 : Number.POSITIVE_INFINITY,
+    refetchInterval: open ? live : (false as const),
   };
 }
 
@@ -144,7 +148,7 @@ export function useCurve(id: string) {
   return useQuery({
     queryKey: ['curve', id],
     queryFn: () => getJson<ContextCurve>(`/api/sessions/${enc(id)}/curve`),
-    refetchInterval: POLL_MS,
+    refetchInterval: live,
   });
 }
 
@@ -153,7 +157,7 @@ export function useCompaction(id: string | undefined) {
     queryKey: ['compaction', id],
     enabled: id !== undefined,
     queryFn: () => getJson<CompactionDetail>(`/api/compactions/${enc(id ?? '')}`),
-    refetchInterval: POLL_MS,
+    refetchInterval: live,
   });
 }
 
@@ -205,7 +209,46 @@ export function useIngestProgress() {
     refetchInterval: (q) => {
       const ingest = q.state.data?.ingest;
       if (ingest === null) return 30_000; // no ingest in this server (--no-ingest)
+      // Progress is pushed over the event stream while it is connected.
+      if (pollInterval() === false) return 30_000;
       return ingest?.progress?.phase === 'idle' ? 30_000 : 2_000;
     },
+  });
+}
+
+export interface SearchQuery {
+  q: string;
+  agent?: string;
+  kind?: string;
+  session?: string;
+}
+
+/** `GET /api/search`, paged by cursor (design.md §6). */
+export function useSearch(query: SearchQuery) {
+  return useInfiniteQuery({
+    queryKey: ['search', query],
+    enabled: query.q.trim().length > 0,
+    initialPageParam: '',
+    queryFn: ({ pageParam }) => {
+      const p = new URLSearchParams({ q: query.q, limit: '50' });
+      if (query.agent) p.set('agent', query.agent);
+      if (query.kind) p.set('kind', query.kind);
+      if (query.session) p.set('session', query.session);
+      if (pageParam) p.set('cursor', pageParam);
+      return getJson<SearchResponse>(`/api/search?${p}`);
+    },
+    getNextPageParam: (last) => last.nextCursor ?? undefined,
+    staleTime: 30_000,
+  });
+}
+
+/** Claude cleanup reminder (design.md §5.6); absent when the server has none. */
+export function useCleanup() {
+  return useQuery({
+    queryKey: ['cleanup'],
+    queryFn: () => getJson<CleanupReminder>('/api/cleanup'),
+    staleTime: 10 * 60_000,
+    refetchInterval: 10 * 60_000,
+    retry: false,
   });
 }

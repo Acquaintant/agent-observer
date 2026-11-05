@@ -115,16 +115,81 @@ interface Matcher {
 }
 
 interface Matchers {
-  /** Whole values: e-mail addresses, account ids, UUIDs. */
   full: Matcher[];
-  /** An e-mail's distinctive local part on its own. */
   local: Matcher[];
+  /** Values whose cut-off start / end is masked at the ends of a string (`maskEdges`). */
+  edges: Edge[];
+}
+
+interface Edge {
+  value: string;
+  ci: boolean;
+  repl: string;
+  /** An e-mail local part: the cut piece must also be word-bounded on its open side. */
+  local: boolean;
+}
+
+/** Shortest cut-off piece of a value that is masked at a string end. */
+const EDGE_MIN = 8;
+/** Markers a cut string may end (start) with after (before) the piece. */
+const CUT_MARKS = ['…', '...'];
+
+/** A letter before `i` joins a local part to a word, as in the local-part matcher. */
+function letterBefore(text: string, i: number): boolean {
+  const c = text[i - 1];
+  if (c === undefined || !/[A-Za-z]/.test(c)) return false;
+  // `%2F<lp>`: the hex letter of a percent-escape does not count.
+  return !(/[0-9A-Fa-f]/.test(c) && (text[i - 2] === '%' || text[i - 3] === '%'));
+}
+
+function sameText(a: string, b: string, ci: boolean): boolean {
+  return ci ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+/**
+ * Masks a value cut off by truncation (a preview, a capped body, a snippet): the string ends
+ * with a start of the value (≥ `EDGE_MIN` chars, before an optional `…`), or starts with an end
+ * of one (after an optional `…`). Only at the string ends, so an unrelated run that merely
+ * resembles the start of a value elsewhere in the text stays.
+ */
+function maskEdges(text: string, edges: readonly Edge[], which: 'full' | 'local'): string {
+  let out = text;
+  for (const e of edges) {
+    if (e.local !== (which === 'local')) continue;
+    const v = e.value;
+    // A start of the value at the end.
+    const mark = CUT_MARKS.find((m) => out.endsWith(m)) ?? '';
+    const end = out.length - mark.length;
+    // A start of an e-mail that stops before the `@` is just (part of) its local part: that
+    // follows the local-part rules (word-bounded; not in identifiers), in the local pass.
+    const minStart = e.value.includes('@') && !e.local ? e.value.indexOf('@') + 1 : EDGE_MIN;
+    for (let k = Math.min(v.length - 1, end); k >= Math.max(EDGE_MIN, minStart); k--) {
+      const at = end - k;
+      // Cheap first: the last character must be the piece's last one.
+      if (!sameText(out[end - 1] ?? '', v[k - 1] ?? '', e.ci)) continue;
+      if (!sameText(out.slice(at, end), v.slice(0, k), e.ci)) continue;
+      if (e.local && letterBefore(out, at)) continue;
+      out = `${out.slice(0, at)}${e.repl}${out.slice(end)}`;
+      break;
+    }
+    // An end of the value at the start.
+    const lead = CUT_MARKS.find((m) => out.startsWith(m)) ?? '';
+    const start = lead.length;
+    for (let k = Math.min(v.length - 1, out.length - start); k >= EDGE_MIN; k--) {
+      if (!sameText(out[start] ?? '', v[v.length - k] ?? '', e.ci)) continue;
+      if (!sameText(out.slice(start, start + k), v.slice(v.length - k), e.ci)) continue;
+      if (e.local && /[A-Za-z]/.test(out[start + k] ?? '')) continue;
+      out = `${out.slice(0, start)}${e.repl}${out.slice(start + k)}`;
+      break;
+    }
+  }
+  return out;
 }
 
 const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 let lastKey = '';
-let lastMatchers: Matchers = { full: [], local: [] };
+let lastMatchers: Matchers = { full: [], local: [], edges: [] };
 
 /**
  * Patterns for `values`: e-mails and UUIDs case-insensitively; an e-mail's local part on its own
@@ -136,11 +201,14 @@ function matchersFor(values: Iterable<string>): Matchers {
   if (key === lastKey) return lastMatchers;
   const full: Matcher[] = [];
   const local: Matcher[] = [];
+  const edges: Edge[] = [];
   for (const v of list) {
     if (v.includes('@')) {
       full.push({ re: new RegExp(escapeRe(v), 'gi'), repl: '[redacted:email]' });
+      edges.push({ value: v, ci: true, repl: '[redacted:email]', local: false });
       const lp = v.slice(0, v.indexOf('@'));
       if (lp.length >= 6 && !COMMON_LOCAL_PARTS.has(lp.toLowerCase())) {
+        edges.push({ value: lp, ci: true, repl: '[redacted:email]', local: true });
         local.push({
           // Only an adjacent ASCII letter joins it to a word (`x<lp>`, `<lp>x` stay); digits,
           // punctuation, `+`, `%` and a percent-escape (`%2F<lp>`, whose hex letter does not
@@ -154,10 +222,11 @@ function matchersFor(values: Iterable<string>): Matchers {
         re: new RegExp(escapeRe(v), UUID_ONLY_RE.test(v) ? 'gi' : 'g'),
         repl: '[redacted:account]',
       });
+      edges.push({ value: v, ci: UUID_ONLY_RE.test(v), repl: '[redacted:account]', local: false });
     }
   }
   lastKey = key;
-  lastMatchers = { full, local };
+  lastMatchers = { full, local, edges };
   return lastMatchers;
 }
 
@@ -179,17 +248,23 @@ export function redactValues(
   opts: RedactOptions = {},
 ): string {
   const m = matchersFor(values);
-  // Whole addresses first, then bare local parts.
-  const list = opts.localParts === false ? m.full : [...m.full, ...m.local];
-  let out = text;
-  for (const x of list) {
-    x.re.lastIndex = 0;
-    if (x.re.test(out)) {
+  const apply = (list: readonly Matcher[], from: string) => {
+    let out = from;
+    for (const x of list) {
       x.re.lastIndex = 0;
-      out = out.replace(x.re, x.repl);
+      if (x.re.test(out)) {
+        x.re.lastIndex = 0;
+        out = out.replace(x.re, x.repl);
+      }
     }
-  }
-  return out;
+    return out;
+  };
+  // Whole values, then whole values cut off at a string end (truncated previews and bodies:
+  // `jane.roe.dev@co`), before bare local parts would mask only the part before the `@`.
+  let out = maskEdges(apply(m.full, text), m.edges, 'full');
+  if (opts.localParts === false) return out;
+  out = apply(m.local, out);
+  return maskEdges(out, m.edges, 'local');
 }
 
 const ID_UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
@@ -198,12 +273,12 @@ const AGENT_ID = 'a?[0-9a-f]{16,17}';
 const SESSION_RE = `(?:claude|codex):${ID_UUID}(?:/agent-${AGENT_ID})?`;
 /**
  * Whole-value grammar of identifiers we generate or copy from the agents: session / entity ids
- * (`claude:<uuid>[/agent-x][#t3]`), list cursors (`<ms>|<session id>`), sha1 / sha256 hex, UUIDs
+ * (`claude:<uuid>[/agent-x][#t3]`), list and search cursors (`<ms>|<session id>[#b3]`), sha1 / sha256 hex, UUIDs
  * and native ids in the agents' real alphabets (`toolu_` / `msg_` / `req_` + 20–40 alphanumerics,
  * `agent-` + a subagent id).
  */
 const ID_VALUE = new RegExp(
-  `^(?:${SESSION_RE}(?:#[tbckxs]\\d+)?|\\d+\\|${SESSION_RE}|[0-9a-f]{40,64}|${ID_UUID}|(?:toolu|msg|req)_[A-Za-z0-9]{20,40}|agent-${AGENT_ID})$`,
+  `^(?:${SESSION_RE}(?:#[tbckxs]\\d+)?|\\d+\\|${SESSION_RE}(?:#[tbckxs]\\d+)?|[0-9a-f]{40,64}|${ID_UUID}|(?:toolu|msg|req)_[A-Za-z0-9]{20,40}|agent-${AGENT_ID})$`,
   'i',
 );
 

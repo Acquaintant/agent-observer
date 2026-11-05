@@ -7,10 +7,11 @@ import { Kysely } from 'kysely';
 import { SqliteBlobStore } from './blob-store';
 import { openDatabase } from './connection';
 import { nodeSqliteDialect } from './dialect';
-import { SqliteIngestRepository } from './ingest-repo';
+import { SqliteIngestRepository, writeTx } from './ingest-repo';
 import { assertSupported, migrateToLatest, SCHEMA_VERSION, schemaVersion } from './migrations';
 import { SqliteQueryRepository } from './query-repo';
 import type { Database } from './schema';
+import { optimizeIsPending, optimizePending } from './search';
 
 export { APPLICATION_ID } from './connection';
 export { SCHEMA_VERSION } from './migrations';
@@ -55,6 +56,9 @@ class SqliteStorage implements Storage {
       return;
     }
     await migrateToLatest(this.#db as Kysely<unknown>, this.#now);
+    // A prune interrupted before its index merge (design.md §5.6): merge now. Every writer
+    // (serve, `ingest --once`, `prune`, `rebuild`) migrates first.
+    if (await optimizeIsPending(this.#db)) await writeTx(this.#db, optimizePending);
   }
 
   async close(): Promise<void> {

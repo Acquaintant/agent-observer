@@ -13,6 +13,10 @@ import { search } from './0003_search';
 import { ctime } from './0004_ctime';
 import { contextItems } from './0005_context_items';
 import { toolExtra } from './0006_tool_extra';
+import { searchBackfill } from './0007_search_backfill';
+import { blobRefIndexes } from './0008_blob_ref_indexes';
+import { searchCompact } from './0009_search_compact';
+import { searchBodies } from './0010_search_bodies';
 
 export interface NamedMigration {
   version: number;
@@ -27,6 +31,10 @@ export const MIGRATIONS: readonly NamedMigration[] = [
   { version: 4, name: '0004_ctime', migration: ctime },
   { version: 5, name: '0005_context_items', migration: contextItems },
   { version: 6, name: '0006_tool_extra', migration: toolExtra },
+  { version: 7, name: '0007_search_backfill', migration: searchBackfill },
+  { version: 8, name: '0008_blob_ref_indexes', migration: blobRefIndexes },
+  { version: 9, name: '0009_search_compact', migration: searchCompact },
+  { version: 10, name: '0010_search_bodies', migration: searchBodies },
 ];
 
 export const SCHEMA_VERSION: number = MIGRATIONS.length;

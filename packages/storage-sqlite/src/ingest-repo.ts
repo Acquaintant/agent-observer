@@ -32,8 +32,10 @@ import { type Kysely, sql } from 'kysely';
 import { putBlob } from './blob-store';
 import { decode, encode, hexToBytes } from './codec';
 import { dropSessionRows, recomputeAggregates, truncateRows } from './derived-sql';
+import { pruneStore } from './prune';
 import { type FileRow, fileFromRow, rawCols, summaryFromRow } from './rows';
 import type { Database } from './schema';
+import { backfill, blobReader, indexBlocks, indexEndedPending, indexToolCalls } from './search';
 
 type Db = Kysely<Database>;
 
@@ -524,6 +526,7 @@ async function writeRows(db: Db, b: IngestBatch, now: number): Promise<void> {
     keys.setStep(s.sessionId, s.seq, r.id);
   }
 
+  const blockIds: number[] = [];
   for (const c of b.contentBlocks) {
     const r = await db
       .insertInto('content_blocks')
@@ -565,6 +568,7 @@ async function writeRows(db: Db, b: IngestBatch, now: number): Promise<void> {
       .returning('id')
       .executeTakeFirstOrThrow();
     keys.setBlock(c.sessionId, c.seq, r.id);
+    blockIds.push(r.id);
   }
   for (const t of b.turns) {
     if (t.promptBlockSeq === undefined) continue;
@@ -576,6 +580,7 @@ async function writeRows(db: Db, b: IngestBatch, now: number): Promise<void> {
       .execute();
   }
 
+  const toolIds: number[] = [];
   for (const t of b.toolCalls) {
     const turnId = await keys.turn(t.sessionId, t.turnSeq);
     const stepId = await keys.step(t.sessionId, t.stepSeq);
@@ -650,7 +655,9 @@ async function writeRows(db: Db, b: IngestBatch, now: number): Promise<void> {
             ]),
           ),
       )
-      .execute();
+      .returning('id')
+      .executeTakeFirstOrThrow()
+      .then((r) => toolIds.push(r.id));
   }
 
   for (const h of b.hookRuns) {
@@ -818,6 +825,24 @@ async function writeRows(db: Db, b: IngestBatch, now: number): Promise<void> {
       )
       .execute();
   }
+
+  // Search docs of the rows just written, in the same transaction (design.md §5.3).
+  const batchBytes = new Map<number, Uint8Array>();
+  for (const blob of b.blobs) {
+    const id = keys.blobs.get(blob.hash);
+    if (id !== undefined) batchBytes.set(id, blob.bytes);
+  }
+  const blob = blobReader(db, batchBytes);
+  await indexBlocks(db, blockIds, blob);
+  await indexToolCalls(db, toolIds, blob);
+  // A session that ends with calls still pending: they get their docs now.
+  await indexEndedPending(
+    db,
+    b.sessions
+      .filter((x) => x.status === 'ended' || x.status === 'source_missing')
+      .map((x) => x.id),
+    blob,
+  );
 }
 
 /** Raw chunks grow to this size by merging small live appends (design.md §5.4 step 4). */
@@ -1373,6 +1398,8 @@ export class SqliteIngestRepository implements IngestRepository {
           .select('id')
           .where('id', 'in', sessionIds)
           .where('status', '!=', status)
+          // Pruned stays pruned: only new writes (a resume) or a rebuild leave it (§5.6).
+          .where('status', '!=', 'pruned')
           .where('adapter_version', '>', 0)
           .execute()
       ).map((r) => r.id);
@@ -1382,6 +1409,9 @@ export class SqliteIngestRepository implements IngestRepository {
         .set({ status, revision: sql`revision + 1` })
         .where('id', 'in', changed)
         .execute();
+      if (status === 'ended' || status === 'source_missing') {
+        await indexEndedPending(db, changed, blobReader(db));
+      }
       const entries = [];
       for (const id of changed) {
         const row = await db
@@ -1462,7 +1492,11 @@ export class SqliteIngestRepository implements IngestRepository {
     return writeTx(this.#db, (db) => insertRawChunk(db, chunk));
   }
 
-  prune(_policy: RetentionPolicy): Promise<PruneReport> {
-    return Promise.reject(new StorageError('prune is not implemented yet (retention lands in M4)'));
+  prune(policy: RetentionPolicy): Promise<PruneReport> {
+    return pruneStore(this.#db, policy, this.#now, { writeTx, logChanges, trimChangeLog });
+  }
+
+  backfillSearchIndex(maxRows: number): Promise<{ indexed: number; done: boolean }> {
+    return writeTx(this.#db, (db) => backfill(db, maxRows));
   }
 }

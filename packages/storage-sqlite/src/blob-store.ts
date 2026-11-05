@@ -6,7 +6,8 @@ import { bytesToHex, decode, encode, hexToBytes, sha256 } from './codec';
 import type { Database } from './schema';
 
 /** Every column that references `blobs.id`; sweeping keeps blobs any of them points at. */
-const BLOB_REFS: ReadonlyArray<readonly [string, string]> = [
+/** Every column that references a blob (`sweepUnreferenced` keeps what these point at). */
+export const BLOB_REFS: ReadonlyArray<readonly [string, string]> = [
   ['content_blocks', 'blob_id'],
   ['tool_calls', 'input_blob_id'],
   ['tool_calls', 'output_blob_id'],
@@ -83,13 +84,17 @@ export class SqliteBlobStore implements BlobStore {
   }
 
   async sweepUnreferenced(): Promise<number> {
-    const used = BLOB_REFS.map(
-      ([t, c]) => sql`SELECT ${sql.ref(c)} FROM ${sql.table(t)} WHERE ${sql.ref(c)} IS NOT NULL`,
-    );
-    const r =
-      await sql`DELETE FROM blobs WHERE id NOT IN (${sql.join(used, sql` UNION `)})`.execute(
-        this.#db,
-      );
-    return Number(r.numAffectedRows ?? 0);
+    return sweepUnreferencedBlobs(this.#db);
   }
+}
+
+/** Deletes blobs no row references; returns how many. */
+export async function sweepUnreferencedBlobs(db: Kysely<Database>): Promise<number> {
+  const used = BLOB_REFS.map(
+    ([t, c]) => sql`SELECT ${sql.ref(c)} FROM ${sql.table(t)} WHERE ${sql.ref(c)} IS NOT NULL`,
+  );
+  const r = await sql`DELETE FROM blobs WHERE id NOT IN (${sql.join(used, sql` UNION `)})`.execute(
+    db,
+  );
+  return Number(r.numAffectedRows ?? 0);
 }

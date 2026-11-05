@@ -109,6 +109,27 @@ export interface Dump {
   compactions: CompactionDetail[];
   /** Item seqs and token totals of the context at each step (covers the open epoch). */
   contexts: Record<string, unknown>;
+  /**
+   * Full-text hits for needles taken from the dumped rows (design.md §5.3): a missing,
+   * duplicated or stale search doc shows up here.
+   */
+  search: Record<string, unknown>;
+}
+
+/** Needles for the search section: text prefixes of searchable blocks and tool names. */
+function needles(details: TurnDetail[], max = 24): string[] {
+  const all = new Set<string>();
+  for (const d of details) {
+    for (const b of d.blocks) {
+      if (b.kind === 'tool_use' || b.kind === 'tool_result' || b.kind === 'image') continue;
+      const t = (b.content.text ?? '').replace(/\s+/g, ' ').trim().slice(0, 16).trim();
+      if ([...t].length >= 6 && !/["*]/.test(t)) all.add(t);
+    }
+    for (const c of d.toolCalls) all.add(c.name);
+  }
+  const list = [...all].sort();
+  const step = Math.max(1, Math.ceil(list.length / max));
+  return list.filter((_, i) => i % step === 0);
 }
 
 /** Everything the query side returns for the given sessions, minus `omit` keys. */
@@ -147,8 +168,20 @@ export async function dump(
     }
     contexts[id] = perStep;
   }
+  const search: Record<string, unknown> = {};
+  for (const n of needles(details)) {
+    const hits = [];
+    for (const id of [...ids].sort()) {
+      hits.push(
+        ...(await q.searchSessions(n, { sessionId: id }, { limit: 500 })).filter(
+          (h) => h.sessionId === id,
+        ),
+      );
+    }
+    search[n] = hits;
+  }
   return strip(
-    { sessions, turns, details, curves, compactions, contexts } satisfies Dump,
+    { sessions, turns, details, curves, compactions, contexts, search } satisfies Dump,
     new Set(omit),
   );
 }

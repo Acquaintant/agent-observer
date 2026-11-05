@@ -152,14 +152,14 @@ src/
   redactor.ts       Redactor 接口和直通实现 NoopRedactor
   batch.ts          IngestBatch：一批要写入的实体，加上文件检查点
   changes.ts        ChangeSet、Change
-  retention.ts      RetentionPolicy
+  retention.ts      RetentionPolicy、PruneReport、PrunedTree、DEFAULT_RETENTION_POLICY
   errors.ts         StorageError、SchemaMismatchError、NotFoundError、SourceMissingError（reason：missing / archive_gap / no_archive）、InvalidArgumentError
 contract/
   run-contract.ts   runStorageContract(makeStorage)：任何实现都调用这个函数注册同一套测试
   context.ts        ContractContext：每个用例拿到的新存储实例和 data/ 目录
   lifecycle.spec.ts migrate 幂等、schema 不匹配、派生层重建
-  ingest.spec.ts    幂等写入、truncateDerived、rebuild、superseded、missing
-  query.spec.ts     列表、搜索、会话树、曲线、压缩详情、第 N 步的上下文
+  ingest.spec.ts    幂等写入（含搜索结果）、truncateDerived、rebuild、superseded、missing、prune（按天数、按 agent、按大小、dry run）
+  query.spec.ts     列表、全文检索（过滤、分页、截断后删除文档、短词）、resync、会话树、曲线、压缩详情、第 N 步的上下文
   blobs.spec.ts     去重、压缩、清理未引用的 blob
   data/             黄金 IngestBatch JSON（由 ingest 的测试从 fixtures 生成，见其中 README）
 ```
@@ -179,18 +179,25 @@ src/
     0004_ctime.ts       files.ctime_ms
     0005_context_items.ts  context_items 的 raw_* 列（截断时删除尾部产生的条目）+ ctx_dropped、ctx_raw 索引
     0006_tool_extra.ts     tool_calls 的 extra_preview / extra_blob_id / extra_bytes（ToolCall.extra：Codex 命令输出、文件 diff）
+    0007_search_backfill.ts app_state 的 search_backfill：已有行的全文索引由 worker 分片补齐
+    0008_blob_ref_indexes.ts 所有 blob 引用列的部分索引（删除 blob 时的外键检查不再全表扫描）
+    0009_search_compact.ts   search_docs 改为 detail=none 重建、search_doc_sigs（正文 hash），重新补索引
+    0010_search_bodies.ts    search_bodies（每个文档的 hash，正文不能从行得到时存正文；替换 search_doc_sigs），重新补索引
   schema.ts             Kysely 的数据库类型定义（表 → 列类型）
   ingest-repo.ts        IngestRepository 实现：commitBatch 在 BEGIN IMMEDIATE 事务里执行；raw_chunks 写入；
                         readRawArchive（从 0 连续覆盖时按存档本身的范围拼出原文）
   derived-sql.ts        truncateDerived / rebuild 用的删除和统计重算（截断时：删除尾部记录产生的 context_items，
                         把被删除的压缩移出的条目恢复为在上下文中）
-  query-repo.ts         QueryRepository 实现（含曲线、压缩详情、getContextAt、请求快照 diff、搜索、会话树、getRaw）
+  query-repo.ts         QueryRepository 实现（含曲线、压缩详情、getContextAt、请求快照 diff、会话树、getRaw、lastChangeSeq）
+  search.ts             search_docs 的写入（indexBlocks / indexToolCalls / indexEndedPending / deleteDocs / optimizeIndex；hash 没变的不重写、批量 INSERT）、
+                        分片补索引（backfill）、查询（trigram AND + 正文核对 / 对存的正文 LIKE、keyset 分页、片段）
+  prune.ts              保留策略：按会话树清理、按大小从最旧的开始、回收 blob、incremental_vacuum、dry run 估计
   rows.ts               行 ↔ 实体映射
   blob-store.ts         BlobStore 实现：sha256、zstd、ON CONFLICT DO NOTHING
   codec.ts              hex / sha256 / zstd 编解码
 test/
   contract.test.ts      runStorageContract(() => createSqliteStorage({ path: ':memory:' }))
-  sqlite.test.ts        文件数据库上的契约测试、权限、PRAGMA、拒绝外来或更新的数据库、从 v4 升级
+  sqlite.test.ts        文件数据库上的契约测试、权限、PRAGMA、拒绝外来或更新的数据库、从 v4 / v5 / v6 升级（v6 → 分片补索引、加 blob 引用索引）
 ```
 
 ### 3.6 `packages/ingest`
@@ -206,9 +213,9 @@ src/
   stats.ts          会话统计的增量累加
   batcher.ts        按行数、字节数或时间切批（2000 行 / 8 MiB / 50 ms）
   rebuild.ts        adapter_version 落后时逐个会话重建（coordinator 启动时的第一次扫描对 missing 文件走存档重建，失败的不在进程内重试）
-  retention.ts      定时执行清理
+  retention.ts      Maintenance：启动后分片补全文索引、按 intervalHours 定时清理（都排进 coordinator 的写队列）
   progress.ts       首次导入的进度
-  worker.ts         worker_thread 入口：和主线程之间用带类型的消息通信
+  worker.ts         worker_thread 入口：和主线程之间用带类型的消息通信；coalesceChanges 把 50 ms 内的 changes 合并成一条
 ```
 
 ### 3.7 `packages/server`
@@ -223,8 +230,10 @@ src/
                     内存不足或连续两次崩在同一文件时隔离该文件（design.md §5.4）
   ingest-worker.ts  worker_thread 入口（构建为 dist/ingest-worker.mjs）
   writer-lock.ts    单写者锁文件（见 §4）
-  once.ts           ingest --once、rebuild
-  doctor.ts         doctor 检查（含无法从存档重建的会话）
+  once.ts           ingest --once、rebuild、prune [--dry-run]
+  doctor.ts         doctor 检查（含无法从存档重建的会话、清理提醒、保留策略的 dry run）
+  sse.ts            EventHub：收到通知后读 change_log、按会话折叠成 change 事件、Last-Event-ID 补发、resync、心跳、进度
+  cleanup.ts        Claude 清理提醒：只读 settings.json 的 cleanupPeriodDays，算出即将 / 已经失去源文件的会话
   privacy.ts        输出前去掉账号字段（规则在 model 的 privacy.ts）
   account-sources.ts 账号来源（AccountSource）：config 的 privacy.extraValues，以及 ~/.claude.json 的 oauthAccount（mtime 变了才重读；刻意不读 ~/.codex/auth.json）；
                     并入内存中的掩码集合（每个轮询周期刷新）
@@ -232,17 +241,20 @@ src/
   routes/           （预留；M1 的路由都在 app.ts）
 ```
 
-SSE hub（`sse.ts`）在 M4 加入。
 
 ### 3.8 `apps/web`
 
 ```
 src/
-  main.tsx  App.tsx  router.tsx
-  api/              fetch 封装 + TanStack Query hooks；useEventStream（SSE 订阅后更新查询缓存）
+  main.tsx
+  api/              fetch 封装 + TanStack Query hooks（含 useSearch、useCleanup）；live.ts：useEventStream
+                    （SSE 的 change 让对应查询失效，resync 全部失效，断开时退回 5 秒轮询）
+  router.ts         #/、#/search?q=、#/session/<id>?turn=&step=&call=（跳转目标）
   pages/
-    SessionList/    会话列表、过滤、搜索、清理期限提醒横幅
-    Session/        会话视图（三块布局）
+    SessionList.tsx 会话列表、过滤
+    SearchPage.tsx  全文检索结果（按会话分组、跳到步）
+    SessionView.tsx 会话视图（三块布局）、被清理会话的说明
+  App.tsx           顶栏：搜索框、实时状态、导入进度、清理提醒横幅
   components/       （平铺的文件，不分子目录）
     ContextCurve.tsx  上下文曲线：SVG 折线、压缩处的陡降标记、悬停十字线和提示、点击 / 刷选跳到该步、表格视图
     curve-geometry.ts 曲线的纯几何计算（有单元测试）
@@ -263,6 +275,7 @@ src/
   main.ts           agent-observer [serve] [--port 3090] [--db <path>] [--no-open]
                     agent-observer ingest --once     只导入不起服务（调试用）
                     agent-observer rebuild [<session>]
+                    agent-observer prune [--dry-run]  按保留策略清理（真正执行时拿写锁）
                     agent-observer doctor            检查根目录、数据库、Node 版本、清理期限
 ```
 
@@ -287,12 +300,12 @@ src/
    ~/.claude、~/.codex                 ~/.agent-observer/observer.db
 ```
 
-- **单写者**：只有 worker 写数据库，不会出现锁竞争；WAL 让主线程的读不被写阻塞。进程之间也只允许一个写者：`serve`（开着导入时）、`ingest --once`、`rebuild` 启动时在数据库旁边创建 `<db>.writer.lock`（内容是 pid，权限 0600），退出时删除。创建方式是先把 pid 写进一个唯一的临时文件，再 `link` 到锁文件名（已存在则失败），所以锁文件从不为空。锁已存在且对应进程还活着时，第二个写者拒绝启动并提示"another agent-observer process (pid N) is writing to <db>"。进程已不存在的旧锁只能由持有第二把短暂的互斥锁 `<db>.writer.lock.takeover`（同样用 link 创建）的进程删除，它在持有期间重新读取一次锁的内容，所以期间别人新建的活锁不会被误删；删掉后所有竞争者重新 link，只有一个成功。为空或读不懂的锁在 5 秒内视为被持有；内容是本进程 pid、但不是本进程拿到的锁（崩溃后 pid 被复用，例如容器里的 PID 1）视为旧锁；拒绝时的提示里带锁文件路径；崩溃留下的 takeover 文件超过 5 秒后被清掉。`serve --no-ingest` 只读，不拿锁。
+- **单写者**：只有 worker 写数据库，不会出现锁竞争；WAL 让主线程的读不被写阻塞。进程之间也只允许一个写者：`serve`（开着导入时）、`ingest --once`、`rebuild` 启动时在数据库旁边创建 `<db>.writer.lock`（内容是 pid，权限 0600），退出时删除。创建方式是先把 pid 写进一个唯一的临时文件，再 `link` 到锁文件名（已存在则失败），所以锁文件从不为空。锁已存在且对应进程还活着时，第二个写者拒绝启动并提示"another agent-observer process (pid N) is writing to <db>"。进程已不存在的旧锁只能由持有第二把短暂的互斥锁 `<db>.writer.lock.takeover`（同样用 link 创建）的进程删除，它在持有期间重新读取一次锁的内容，所以期间别人新建的活锁不会被误删；删掉后所有竞争者重新 link，只有一个成功。为空或读不懂的锁在 5 秒内视为被持有；内容是本进程 pid、但不是本进程拿到的锁（崩溃后 pid 被复用，例如容器里的 PID 1）视为旧锁；拒绝时的提示里带锁文件路径；崩溃留下的 takeover 文件超过 5 秒后被清掉。`serve --no-ingest` 只读：只在启动时为建表 / 迁移短暂拿一下锁，迁移完立即释放；锁被别的写者持有时跳过迁移（那个写者已经迁移过），schema 过旧时由只读检查拒绝启动。
 - **worker 崩溃**：ingest-host 自动重启它，退避从 1 秒起每次翻倍、最多 30 秒；worker 正常运行满 60 秒后退避清零。因为检查点和数据在同一个事务里，重启后从上一个检查点继续。
 - **线程内回退**：找不到构建好的 worker 入口（`dist/ingest-worker.mjs`，例如直接从 TypeScript 源码运行测试）时，coordinator 在主线程里运行，行为相同。
 - **主线程和 worker 之间的消息**（带类型，定义在 `packages/ingest/src/worker.ts`）：
-  - 主线程 → worker：`start`、`scan`、`rebuild(sessionId)`、`stop`（`prune` 在 M4 加入）
-  - worker → 主线程：`ready`、`changes(ChangeSet)`、`progress`、`error`、`stopped`
+  - 主线程 → worker：`start`、`scan`、`rebuild(sessionId)`、`prune(id, policy)`、`stop`
+  - worker → 主线程：`ready`、`changes(ChangeSet，50 ms 合并、changes 为空)`、`progress`、`backfill(indexed, done)`、`pruned(id?, report | error)`、`error`、`stopped`
 
 ## 5. 关键流程
 
@@ -306,7 +319,7 @@ src/
    4. 按最近修改时间倒序处理，让最近的会话最先能看。
 4. 首次导入时，界面显示进度条，已经导入完的会话可以先看。
 
-**实时跟随**：文件追加 → watcher 发事件（防抖 100 ms）→ file-task 从 `resume_offset` 读到末尾 → 解析、组装 → `commitBatch` → ChangeSet → SSE → 前端更新查询缓存并追加新行。
+**实时跟随**：文件追加 → watcher 发事件（防抖 100 ms）→ file-task 从 `resume_offset` 读到末尾 → 解析、组装 → `commitBatch` → ChangeSet → ingest-host 通知 SSE hub → hub 读 change_log、推 `change` 事件 → 前端让这个会话的查询失效、重新请求并追加新行（实测追加到事件约 0.2–0.3 秒）。
 
 **打开一个会话**：先请求 `tree`、`turns` 和 `curve`（都只是行数据，不碰 blob）→ 记录列表虚拟滚动，滚到哪一轮才请求那一轮的 `turns/:id` → 点开某一项时，详情面板按需请求 `blobs/:ref` 和 `raw`。
 
@@ -322,7 +335,13 @@ src/
     "claude-code": { "enabled": true, "roots": ["~/.claude/projects"] },
     "codex": { "enabled": true, "roots": ["~/.codex/sessions", "~/.codex/archived_sessions"] }
   },
-  "retention": { "pruneAfterDays": 180, "maxDbBytes": 2147483648 },
+  "retention": {
+    "pruneAfterDays": 180,
+    "agents": { "codex": { "pruneAfterDays": 90 } },
+    "maxDbBytes": 2147483648,
+    "auto": false,
+    "intervalHours": 6
+  },
   "ingest": { "pollIntervalMs": 3000 },
   "privacy": { "extraValues": [], "claudeJsonPath": "~/.claude.json" }
 }
@@ -332,6 +351,8 @@ src/
 
 `privacy.claudeJsonPath`：Claude 账号来源读取的文件，默认 `~/.claude.json`；只取 `oauthAccount` 的邮箱、账号 uuid 和组织 uuid，只在内存里用。`~/.codex/auth.json` 存的是 token，任何代码都不读它。
 
+`retention`：保留策略（design.md §5.6）。`agents` 按 agent 覆盖天数；`maxDbBytes` 至少 16 MiB；`auto` 默认 false，`true` 时 `serve` 每 `intervalHours` 在写队列里清理一次（否则只能手动 `prune`，界面和 doctor 会提示可释放的空间）；`intervalHours` 为 0.25–720。未知字段报错。
+
 以后加远端时，配置写成 `"storage": { "kind": "postgres", "url": "postgres://…", "redact": true }`。
 
 ## 7. 错误处理原则
@@ -340,6 +361,17 @@ src/
 - **不认识的记录类型**：输出 `unknown` 事件，原样保留，界面上显示为灰色的"未识别记录"。
 - **单个文件处理失败**：这个文件标为 `error`，其他文件照常处理；下次文件变化时重试。
 - **数据库不是 agent-observer 建的，或者 schema 版本比程序新**：拒绝打开并给出明确提示，不做任何修改。
+
+**全文索引的代价**（本机真实数据：Claude + Codex 489 个文件，一次性导入 `ingest --once`，同一台机器）：
+
+| | 导入耗时（墙钟 / CPU） | 数据库大小 |
+|---|---|---|
+| M3（无全文索引） | 24.1 s / 27.1 s | 363.6 MB |
+| M4 首版（每行一条 INSERT OR REPLACE、带位置的索引） | — / 38.2 s | 549.9 MB |
+| M4 第一轮修复（detail=none、按 hash 跳过、批量写、pending 调用不建文档） | 30.1 s / 33.8 s | 415.6 MB |
+| M4（另存不能从行得到的正文 `search_bodies`；会话结束时仍 pending 的调用也建文档） | 30.5 s / 31.5 s | 442.1 MB |
+
+只看 Codex（466 个文件）：M3 21.0 s、283.5 MB；M4 27.4 s、347.8 MB。`search_bodies` 约 23 MB（6.6 万个文档里 4.7 千个存了正文）。剩下的成本基本都是 FTS5 的 trigram 分词和写段（`search_docs_data` 约 48 MB，补全部索引约 5.6 s），和每个文档的长度上限（4 Ki 与 16 Ki 字符几乎一样）、合并参数关系不大。
 
 ## 8. 测试策略
 

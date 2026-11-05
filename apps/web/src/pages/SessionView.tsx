@@ -8,8 +8,8 @@ import { AgentTag, Badge, StatusBadge } from '../components/common';
 import { duration, shortModel, tokens, totalTokens, when } from '../components/format';
 import { Inspector } from '../components/Inspector';
 import { Ledger } from '../components/Ledger';
-import { sessionHref } from '../router';
-import { jumpToCompaction, useUi } from '../state/selection';
+import { type JumpTarget, sessionHref } from '../router';
+import { jumpToCompaction, jumpToStep, jumpToTool, jumpToTurn, useUi } from '../state/selection';
 
 type Tab = 'ledger' | 'compactions';
 
@@ -134,13 +134,36 @@ function CompactionsTab({ sessionId }: { sessionId: string }) {
   );
 }
 
-export function SessionView({ sessionId }: { sessionId: string }) {
+/** Archive-only banners: pruned content (design.md §5.6). */
+function PrunedBanner({ node }: { node: SessionNode }) {
+  if (node.session.status !== 'pruned') return null;
+  return (
+    <div
+      role="status"
+      className="border-b border-zinc-200 bg-zinc-50 px-4 py-1.5 text-xs text-zinc-600 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-400"
+    >
+      已按保留策略清理：结构与统计保留，正文、工具输出与原始行已删除（源文件从未被修改）
+    </div>
+  );
+}
+
+export function SessionView({ sessionId, jump }: { sessionId: string; jump?: JumpTarget }) {
   const tree = useSessionTree(sessionId);
   const reset = useUi((s) => s.reset);
   const [tab, setTab] = useState<Tab>('ledger');
   const curve = useCurve(sessionId);
   const curveTurn = (stepSeq: number) => curve.data?.points[stepSeq]?.turnSeq ?? 0;
   useEffect(() => reset(), [sessionId, reset]);
+  // Jump targets (search results) apply after the reset above.
+  const jt = jump?.turn;
+  const js = jump?.step;
+  const jc = jump?.call;
+  useEffect(() => {
+    if (jt === undefined) return;
+    if (jc) jumpToTool(sessionId, jt, jc);
+    else if (js !== undefined) jumpToStep(sessionId, jt, js);
+    else jumpToTurn(sessionId, jt);
+  }, [sessionId, jt, js, jc]);
   if (tree.error)
     return <p className="p-4 text-sm text-rose-600">{(tree.error as Error).message}</p>;
   if (!tree.data) return <p className="p-4 text-sm text-zinc-400">loading…</p>;
@@ -172,6 +195,7 @@ export function SessionView({ sessionId }: { sessionId: string }) {
         }}
       />
       <ContextModelBanner node={node} />
+      <PrunedBanner node={node} />
       {tab === 'ledger' ? (
         <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
           <div className="min-h-0 border-r border-zinc-200 dark:border-zinc-800">

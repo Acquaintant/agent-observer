@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { emptySessionStats, type SessionId } from '@agent-observer/model';
 import { expect, it } from 'vitest';
 import { emptyBatch, type IngestBatch } from '../src/batch';
-import { SourceMissingError } from '../src/errors';
+import { NotFoundError, SourceMissingError } from '../src/errors';
 import { remapFileIds } from '../src/golden';
 import type { ContractContext } from './context';
 import { dump, loadGolden, registerFiles, replay, sessionsOf } from './golden-data';
@@ -395,6 +395,157 @@ export function ingestSpecs(ctx: ContractContext, fixtures = true): void {
   });
 
   // retention (M4)
-  it.todo('prune drops blobs and search docs of old sessions, keeps structure, sets status=pruned');
-  it.todo('prune respects maxDbBytes by pruning the oldest sessions first');
+  const replayTwo = async () => {
+    const a = await replay(ctx.storage(), ctx.dataDir, SUB);
+    const b = await replay(ctx.storage(), ctx.dataDir, 'claude-code-compaction');
+    const all = await ctx.storage().query.listSessions({ rootsOnly: false }, { limit: 500 });
+    const latest = Math.max(...all.map((x) => x.lastEventAt ?? 0));
+    return { a, b, all, latest };
+  };
+  const DAY = 86_400_000;
+  const NEVER = 2 ** 31;
+
+  it('prune drops blobs and search docs of old sessions, keeps structure, sets status=pruned', async () => {
+    const { a, b, all, latest } = await replayTwo();
+    const s = ctx.storage();
+    const ids = all.map((x) => x.id).sort();
+    const blockBlobs = [...a.batches, ...b.batches]
+      .flatMap((x) => x.contentBlocks)
+      .flatMap((c) => (c.content.blob ? [c.content.blob.hash] : []));
+    expect(blockBlobs.length).toBeGreaterThan(0);
+    const before = (await dump(s, ids, ['revision', 'status', 'search'])) as Record<
+      string,
+      unknown
+    >;
+    const needle = (await s.query.searchSessions('Bash', {}, { limit: 5 })).length;
+    expect(needle).toBeGreaterThan(0);
+    const policy = { pruneAfterDays: 180, maxDbBytes: Number.MAX_SAFE_INTEGER };
+
+    // Nothing is old enough yet; a per-agent override is honoured.
+    expect((await s.ingest.prune({ ...policy, now: latest + DAY })).prunedSessions).toEqual([]);
+    const later = latest + 181 * DAY;
+    expect(
+      (
+        await s.ingest.prune({
+          ...policy,
+          agents: { 'claude-code': { pruneAfterDays: 365 } },
+          now: later,
+          dryRun: true,
+        })
+      ).prunedSessions,
+    ).toEqual([]);
+
+    // A dry run reports and changes nothing.
+    const dry = await s.ingest.prune({ ...policy, now: later, dryRun: true });
+    expect(dry.dryRun).toBe(true);
+    expect([...dry.prunedSessions].sort()).toEqual(ids);
+    expect(dry.trees).toHaveLength(2);
+    for (const t of dry.trees) expect(t.reason).toBe('age');
+    expect(dry.trees.reduce((n, t) => n + t.sessions, 0)).toBe(ids.length);
+    expect(dry.blobsRemoved).toBeGreaterThan(0);
+    expect(dry.searchDocsRemoved).toBeGreaterThan(0);
+    expect(dry.bytesAfter).toBeLessThan(dry.bytesBefore);
+    expect(await dump(s, ids, ['revision', 'status', 'search'])).toEqual(before);
+    expect((await s.query.searchSessions('Bash', {}, { limit: 5 })).length).toBe(needle);
+
+    const r = await s.ingest.prune({ ...policy, now: later });
+    expect(r.dryRun).toBe(false);
+    expect([...r.prunedSessions].sort()).toEqual(ids);
+    expect(r.blobsRemoved).toBeGreaterThan(0);
+    const after = await s.query.listSessions({ rootsOnly: false }, { limit: 500 });
+    for (const x of after) expect(x.status).toBe('pruned');
+    // Structure and stats stay; only blob references go.
+    const d = (await dump(s, ids, ['revision', 'status', 'search'])) as {
+      sessions: { stats: unknown }[];
+      turns: unknown;
+      curves: unknown;
+      details: { blocks: { content: { blob?: unknown } }[] }[];
+    };
+    const was = before as typeof d;
+    expect(d.sessions.map((x) => x.stats)).toEqual(was.sessions.map((x) => x.stats));
+    expect(d.turns).toEqual(was.turns);
+    expect(d.curves).toEqual(was.curves);
+    expect(d.details.length).toBe(was.details.length);
+    for (const t of d.details) for (const blk of t.blocks) expect(blk.content.blob).toBeUndefined();
+    for (const h of blockBlobs.slice(0, 20)) {
+      await expect(s.blobs.get(h)).rejects.toBeInstanceOf(NotFoundError);
+    }
+    expect(await s.query.searchSessions('Bash', {}, { limit: 5 })).toEqual([]);
+    // Pruning is recorded in the change log; a second run finds nothing to do.
+    const log = await s.query.changesSince(0);
+    if (log === 'resync') throw new Error('unexpected resync');
+    expect(
+      log.filter(
+        (c) =>
+          c.kind === 'session_upsert' && (c.payload as { status?: string }).status === 'pruned',
+      ).length,
+    ).toBe(ids.length);
+    const again = await s.ingest.prune({ ...policy, now: later });
+    expect(again.prunedSessions).toEqual([]);
+    expect(again.trees).toEqual([]);
+  });
+
+  it('pruned sessions stay pruned through liveness updates (rescan / restart) and are not re-pruned', async () => {
+    const { all, latest } = await replayTwo();
+    const s = ctx.storage();
+    const ids = all.map((x) => x.id);
+    const policy = { pruneAfterDays: 180, maxDbBytes: Number.MAX_SAFE_INTEGER };
+    const later = latest + 181 * DAY;
+    // A short term (no trigram) is matched by scanning stored text: pruned sessions are skipped.
+    expect((await s.query.searchSessions('as', {}, { limit: 5 })).length).toBeGreaterThan(0);
+    expect((await s.ingest.prune({ ...policy, now: later })).prunedSessions).toHaveLength(
+      ids.length,
+    );
+    expect(await s.query.searchSessions('as', {}, { limit: 5 })).toEqual([]);
+    const head = await s.query.lastChangeSeq();
+    // What the first scan after a restart does: every unchanged session is set to ended / idle.
+    for (const status of ['ended', 'idle', 'live'] as const) {
+      const cs = await s.ingest.setSessionStatus(ids, status);
+      expect(cs.changes).toEqual([]);
+      expect(cs.sessions).toEqual([]);
+    }
+    expect(await s.query.lastChangeSeq()).toBe(head);
+    const left = await s.query.listSessions({ rootsOnly: false }, { limit: 500 });
+    for (const x of left) expect(x.status).toBe('pruned');
+    const again = await s.ingest.prune({ ...policy, now: later });
+    expect(again.prunedSessions).toEqual([]);
+    expect(await s.query.lastChangeSeq()).toBe(head);
+  });
+
+  it('prune respects maxDbBytes by pruning the oldest sessions first', async () => {
+    const { all, latest } = await replayTwo();
+    const s = ctx.storage();
+    const now = latest + 2 * DAY;
+    const roots = all
+      .filter((x) => x.depth === 0)
+      .sort((x, y) => (x.lastEventAt ?? 0) - (y.lastEventAt ?? 0));
+    expect(roots).toHaveLength(2);
+    const dry = await s.ingest.prune({ pruneAfterDays: NEVER, maxDbBytes: 1, now, dryRun: true });
+    expect(dry.trees.map((t) => t.rootSessionId)).toEqual(roots.map((x) => x.id));
+    for (const t of dry.trees) expect(t.reason).toBe('size');
+    // Only as much as needed, oldest first.
+    const oldest = dry.trees[0];
+    if (!oldest) throw new Error('no tree');
+    const one = await s.ingest.prune({
+      pruneAfterDays: NEVER,
+      maxDbBytes: dry.bytesBefore - Math.max(1, Math.floor(oldest.bytes / 2)),
+      now,
+      dryRun: true,
+    });
+    expect(one.trees.map((t) => t.rootSessionId)).toEqual([oldest.rootSessionId]);
+    // Under the limit: nothing.
+    expect(
+      (await s.ingest.prune({ pruneAfterDays: NEVER, maxDbBytes: dry.bytesBefore, now })).trees,
+    ).toEqual([]);
+    // Recent trees are never pruned for size.
+    expect(
+      (await s.ingest.prune({ pruneAfterDays: NEVER, maxDbBytes: 1, now: latest, dryRun: true }))
+        .trees,
+    ).toEqual(dry.trees.filter((t) => (t.lastEventAt ?? 0) < latest - DAY));
+    const real = await s.ingest.prune({ pruneAfterDays: NEVER, maxDbBytes: 1, now });
+    expect(real.trees.map((t) => t.rootSessionId)).toEqual(roots.map((x) => x.id));
+    expect(real.bytesAfter).toBeLessThan(real.bytesBefore);
+    const left = await s.query.listSessions({ rootsOnly: false }, { limit: 500 });
+    for (const x of left) expect(x.status).toBe('pruned');
+  });
 }

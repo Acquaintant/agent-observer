@@ -5,6 +5,15 @@
  */
 export { type AppDeps, createApp } from './app';
 export {
+  CLAUDE_CLEANUP_DEFAULT_DAYS,
+  CLEANUP_WARN_DAYS,
+  claudeSettingsPath,
+  cleanupReminder,
+  cleanupSettingsPaths,
+  managedSettingsPath,
+  readCleanupPeriod,
+} from './cleanup';
+export {
   ConfigError,
   type ConfigFile,
   type ConfigFlags,
@@ -14,6 +23,7 @@ export {
   loadConfig,
   parseConfig,
   type ResolvedConfig,
+  type RetentionConfig,
   resolveConfig,
   type SourceConfig,
 } from './config';
@@ -24,8 +34,15 @@ export {
   type IngestStatus,
   workerEntryAvailable,
 } from './ingest-host';
-export { type OnceReport, runIngestOnce, runRebuild } from './once';
+export {
+  formatPruneReport,
+  type OnceReport,
+  runIngestOnce,
+  runPrune,
+  runRebuild,
+} from './once';
 export { PRIVATE_KEYS, scrubPrivate, stripPrivate } from './privacy';
 export { type RunningServer, type ServeOptions, startServer } from './serve';
+export { EventHub, type EventHubOptions, foldChanges, type StreamFrame } from './sse';
 export { migrateStorage, openStorage } from './storage';
 export { acquireWriterLock, type WriterLock, WriterLockError } from './writer-lock';

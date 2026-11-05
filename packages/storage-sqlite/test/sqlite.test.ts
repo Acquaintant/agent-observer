@@ -3,7 +3,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { SchemaMismatchError } from '@agent-observer/storage';
-import { runStorageContract } from '@agent-observer/storage/contract';
+import {
+  DEFAULT_CONTRACT_DATA_DIR,
+  dump,
+  replay,
+  runStorageContract,
+} from '@agent-observer/storage/contract';
 import {
   APPLICATION_ID,
   createSqliteStorage,
@@ -68,6 +73,7 @@ describe('sqlite storage', () => {
       ALTER TABLE context_items DROP COLUMN raw_offset;
       ALTER TABLE context_items DROP COLUMN raw_len;
       ALTER TABLE tool_calls DROP COLUMN extra_preview;
+      DROP INDEX tool_calls_extra_blob_id;
       ALTER TABLE tool_calls DROP COLUMN extra_blob_id;
       ALTER TABLE tool_calls DROP COLUMN extra_bytes;
       DELETE FROM schema_migrations WHERE version > 4;
@@ -99,6 +105,7 @@ describe('sqlite storage', () => {
     await s.close();
     const db = new DatabaseSync(path);
     db.exec(`ALTER TABLE tool_calls DROP COLUMN extra_preview;
+      DROP INDEX tool_calls_extra_blob_id;
       ALTER TABLE tool_calls DROP COLUMN extra_blob_id;
       ALTER TABLE tool_calls DROP COLUMN extra_bytes;
       DELETE FROM schema_migrations WHERE version > 5;
@@ -127,6 +134,235 @@ describe('sqlite storage', () => {
       extra_preview: null,
     });
     check.close();
+  });
+
+  it('upgrades a v6 database (M3): the search index is backfilled in slices to the same docs', async () => {
+    const path = join(tmp(), 'v6.db');
+    const s = await createSqliteStorage({ path });
+    await s.migrate();
+    for (const name of ['claude-code-subagent', 'codex-subagent-compaction'] as const) {
+      await replay(s, DEFAULT_CONTRACT_DATA_DIR, name);
+    }
+    const ids = (await s.query.listSessions({ rootsOnly: false }, { limit: 500 })).map((x) => x.id);
+    const fresh = await dump(s, ids);
+    await s.close();
+    // What M3 (schema 6) left behind: the same rows, no search docs, no blob reference indexes.
+    const db = new DatabaseSync(path);
+    const idx = (d: DatabaseSync) =>
+      (
+        d
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE '%_blob_id'")
+          .all() as { name: string }[]
+      ).map((r) => r.name);
+    const blobIndexes = idx(db);
+    expect(blobIndexes).toHaveLength(7);
+    for (const n of blobIndexes) db.exec(`DROP INDEX ${n}`);
+    db.exec(`DELETE FROM search_docs; DELETE FROM schema_migrations WHERE version > 6;
+      DELETE FROM app_state WHERE key = 'search_backfill';`);
+    db.close();
+    const up = await createSqliteStorage({ path });
+    await up.migrate();
+    const check = new DatabaseSync(path, { readOnly: true });
+    expect(idx(check).sort()).toEqual([...blobIndexes].sort());
+    check.close();
+    const reader = await createSqliteStorage({ path, readOnly: true });
+    await reader.migrate();
+    expect(await reader.query.searchSessions('Bash', {}, { limit: 5 })).toEqual([]);
+    let slices = 0;
+    for (;;) {
+      const r = await up.ingest.backfillSearchIndex(7);
+      slices++;
+      if (r.done) break;
+      expect(r.indexed).toBeGreaterThan(0);
+      expect(slices).toBeLessThan(10_000);
+    }
+    expect(slices).toBeGreaterThan(2);
+    expect(await up.ingest.backfillSearchIndex(7)).toEqual({ indexed: 0, done: true });
+    expect(await dump(reader, ids)).toEqual(fresh);
+    await reader.close();
+    await up.close();
+  });
+
+  it('prune releases the freed pages to the file system (incremental_vacuum runs to completion)', async () => {
+    const path = join(tmp(), 'prune.db');
+    const s = await createSqliteStorage({ path });
+    await s.migrate();
+    for (const name of ['claude-code-subagent', 'codex-subagent-compaction'] as const) {
+      await replay(s, DEFAULT_CONTRACT_DATA_DIR, name);
+    }
+    const r = await s.ingest.prune({
+      pruneAfterDays: 1,
+      maxDbBytes: 2 ** 40,
+      now: Date.now() + 10 * 365 * 86_400_000,
+    });
+    expect(r.prunedSessions.length).toBeGreaterThan(0);
+    expect(r.bytesReleased).toBeGreaterThan(0);
+    await s.close();
+    const db = new DatabaseSync(path, { readOnly: true });
+    expect(db.prepare('PRAGMA freelist_count').get()).toEqual({ freelist_count: 0 });
+    db.close();
+  });
+
+  it('re-committing unchanged rows writes nothing to the search index; pending calls get no doc', async () => {
+    const path = join(tmp(), 'sigs.db');
+    const s = await createSqliteStorage({ path });
+    await s.migrate();
+    await replay(s, DEFAULT_CONTRACT_DATA_DIR, 'claude-code-subagent');
+    const state = () => {
+      const db = new DatabaseSync(path, { readOnly: true });
+      try {
+        return {
+          segments: db.prepare('SELECT count(*) AS n, max(id) AS top FROM search_docs_data').get(),
+          bodies: db
+            .prepare(
+              'SELECT count(*) AS n, sum(length(body)) AS len, sum(sig) AS sig FROM search_bodies',
+            )
+            .get(),
+          pendingWithDoc: db
+            .prepare(
+              `SELECT count(*) AS n FROM tool_calls c JOIN search_bodies g
+                 ON g.rowid = c.id + 1099511627776 WHERE c.status = 'pending'`,
+            )
+            .get(),
+        };
+      } finally {
+        db.close();
+      }
+    };
+    const before = state();
+    expect((before.bodies as { n: number }).n).toBeGreaterThan(0);
+    expect(before.pendingWithDoc).toEqual({ n: 0 });
+    // The same batches again: every row is upserted with the same values.
+    await replay(s, DEFAULT_CONTRACT_DATA_DIR, 'claude-code-subagent');
+    expect(state()).toEqual(before);
+    await s.close();
+  });
+
+  it('checks index candidates on their bodies (no false trigram hits, final sigma folded)', async () => {
+    const path = join(tmp(), 'bodycheck.db');
+    const s = await createSqliteStorage({ path });
+    await s.migrate();
+    await replay(s, DEFAULT_CONTRACT_DATA_DIR, 'claude-code-subagent');
+    await s.close();
+    // Give one indexed block a stored body whose trigrams cover a longer word it lacks.
+    const db = new DatabaseSync(path);
+    const { rowid } = db
+      .prepare('SELECT rowid FROM search_bodies WHERE rowid < 1099511627776 LIMIT 1')
+      .get() as { rowid: number };
+    const body = 'kvwj wjmz λογος';
+    db.prepare('DELETE FROM search_docs WHERE rowid = ?').run(rowid);
+    db.prepare('INSERT INTO search_docs(rowid, body) VALUES (?, ?)').run(rowid, body);
+    db.prepare('UPDATE search_bodies SET body = ? WHERE rowid = ?').run(body, rowid);
+    db.close();
+    const s2 = await createSqliteStorage({ path });
+    const q = s2.query;
+    // kvw, vwj, wjm are all in the index, but "kvwjm" is not in the body.
+    expect(await q.searchSessions('kvwjm', {}, { limit: 10 })).toEqual([]);
+    expect((await q.searchSessions('kvwj', {}, { limit: 10 })).length).toBe(1);
+    expect((await q.searchSessions('wjmz kvwj', {}, { limit: 10 })).length).toBe(1);
+    // Upper-case final sigma (Σ) lower-cases to σ; the body's ς matches it.
+    expect((await q.searchSessions('ΛΟΓΟΣ', {}, { limit: 10 })).length).toBe(1);
+    await s2.close();
+  });
+
+  it('size pruning stops when a batch of trees frees under 1% of the cap', async () => {
+    const path = join(tmp(), 'stop.db');
+    const s = await createSqliteStorage({ path });
+    await s.migrate();
+    await replay(s, DEFAULT_CONTRACT_DATA_DIR, 'claude-code-subagent');
+    await s.close();
+    // 60 old, empty session trees: pruning them frees (almost) nothing.
+    const db = new DatabaseSync(path);
+    const tpl = db.prepare('SELECT * FROM sessions LIMIT 1').get() as Record<string, unknown>;
+    const cols = Object.keys(tpl);
+    const ins = db.prepare(
+      `INSERT INTO sessions(${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`,
+    );
+    for (let i = 0; i < 60; i++) {
+      const id = `claude:00000000-0000-4000-8000-${String(i).padStart(12, '0')}`;
+      const row = {
+        ...tpl,
+        id,
+        native_id: id.slice(7),
+        root_session_id: id,
+        parent_session_id: null,
+        depth: 0,
+        status: 'ended',
+        started_at: 1_000 + i,
+        last_event_at: 1_000 + i,
+      } as Record<string, unknown>;
+      ins.run(...(cols.map((c) => row[c] ?? null) as never[]));
+    }
+    db.close();
+    const s2 = await createSqliteStorage({ path });
+    const policy = { pruneAfterDays: 1_000_000, maxDbBytes: 64 * 1024, now: Date.now() };
+    const dry = await s2.ingest.prune({ ...policy, dryRun: true });
+    // The first batch (25 trees) frees under 1% of the cap: the size rule stops there.
+    expect(dry.trees.length).toBe(25);
+    expect(dry.trees.every((t) => t.reason === 'size')).toBe(true);
+    const real = await s2.ingest.prune(policy);
+    expect(real.trees.length).toBe(25);
+    expect(real.bytesAfter).toBeGreaterThan(policy.maxDbBytes);
+    await s2.close();
+  });
+
+  it('a prune interrupted before the index merge is merged when a writer next opens the store', async () => {
+    const path = join(tmp(), 'optimize.db');
+    const s = await createSqliteStorage({ path });
+    await s.migrate();
+    await replay(s, DEFAULT_CONTRACT_DATA_DIR, 'claude-code-subagent');
+    await s.close();
+    const db = new DatabaseSync(path);
+    db.prepare("INSERT INTO app_state(key, value) VALUES ('search_optimize', '1')").run();
+    db.close();
+    // Any writer opening the store (serve, `ingest --once`, `prune`) migrates first.
+    const s2 = await createSqliteStorage({ path });
+    await s2.migrate();
+    await s2.close();
+    const db2 = new DatabaseSync(path, { readOnly: true });
+    expect(
+      db2.prepare("SELECT count(*) AS n FROM app_state WHERE key = 'search_optimize'").get(),
+    ).toEqual({ n: 0 });
+    // optimize leaves a single segment.
+    expect(
+      (
+        db2
+          .prepare("SELECT count(*) AS n FROM search_docs_idx WHERE segid > 0 AND term = ''")
+          .get() as { n: number }
+      ).n,
+    ).toBeLessThanOrEqual(1);
+    db2.close();
+  });
+
+  it('a call still pending when its session ends gets a doc', async () => {
+    const path = join(tmp(), 'pending.db');
+    const s = await createSqliteStorage({ path });
+    await s.migrate();
+    await replay(s, DEFAULT_CONTRACT_DATA_DIR, 'claude-code-subagent');
+    await s.close();
+    const db = new DatabaseSync(path);
+    const c = db
+      .prepare(
+        `SELECT c.id, c.session_id AS sid, c.native_call_id AS ref, c.name FROM tool_calls c
+           WHERE length(c.name) >= 3 LIMIT 1`,
+      )
+      .get() as { id: number; sid: string; ref: string; name: string };
+    const B = 2 ** 40;
+    // A call without a result in a live session: no doc.
+    db.prepare("UPDATE tool_calls SET status = 'pending' WHERE id = ?").run(c.id);
+    db.prepare("UPDATE sessions SET status = 'live' WHERE id = ?").run(c.sid);
+    db.prepare('DELETE FROM search_docs WHERE rowid = ?').run(c.id + B);
+    db.prepare('DELETE FROM search_bodies WHERE rowid = ?').run(c.id + B);
+    db.close();
+    const s2 = await createSqliteStorage({ path });
+    const found = async () =>
+      (await s2.query.searchSessions(c.name, { kind: 'tool_call' }, { limit: 500 })).some(
+        (h) => h.ref === c.ref,
+      );
+    expect(await found()).toBe(false);
+    await s2.ingest.setSessionStatus([c.sid as never], 'ended');
+    expect(await found()).toBe(true);
+    await s2.close();
   });
 
   it('refuses a database created by another application without modifying it', async () => {

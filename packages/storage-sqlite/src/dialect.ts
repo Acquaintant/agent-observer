@@ -14,13 +14,17 @@ function bind(params: ReadonlyArray<unknown>): SQLInputValue[] {
   });
 }
 
+const STEPWISE = /^\s*PRAGMA\s+(?:\w+\.)?incremental_vacuum\b/i;
+
 class NodeSqliteStatement implements SqliteStatement {
   readonly reader: boolean;
   readonly #stmt: StatementSync;
 
-  constructor(stmt: StatementSync) {
+  constructor(stmt: StatementSync, sql: string) {
     this.#stmt = stmt;
-    this.reader = stmt.columns().length > 0;
+    // `PRAGMA incremental_vacuum` reports no columns but does one page per step: `run()` steps
+    // once, `all()` steps to the end, so it is executed as a reader.
+    this.reader = stmt.columns().length > 0 || STEPWISE.test(sql);
   }
 
   all(parameters: ReadonlyArray<unknown>): unknown[] {
@@ -52,7 +56,7 @@ export class NodeSqliteDatabase implements SqliteDatabase {
   prepare(sql: string): SqliteStatement {
     let s = this.#cache.get(sql);
     if (!s) {
-      s = new NodeSqliteStatement(this.db.prepare(sql));
+      s = new NodeSqliteStatement(this.db.prepare(sql), sql);
       if (this.#cache.size > 2000) this.#cache.clear();
       this.#cache.set(sql, s);
     }

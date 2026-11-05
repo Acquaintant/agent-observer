@@ -22,6 +22,8 @@ import {
   emptyBatch,
   type FileCheckpoint,
   type IngestRepository,
+  type PruneReport,
+  type RetentionPolicy,
   SourceMissingError,
 } from '@agent-observer/storage';
 import type { BatchLimits } from './batcher';
@@ -34,6 +36,7 @@ import {
   sessionIdForFile,
   WORKER_CRASH_ERROR,
 } from './file-task';
+import { Maintenance, type RetentionSchedule } from './retention';
 
 export { WORKER_CRASH_ERROR };
 
@@ -76,6 +79,11 @@ export interface CoordinatorOptions {
   onErrorCleared?: (path: string) => void;
   /** Files that crashed an earlier worker (set by the ingest host). */
   quarantine?: readonly QuarantinedFile[];
+  /** Scheduled retention prune (design.md §5.6); omitted = never automatically. */
+  retention?: RetentionSchedule;
+  onPrune?: (report: PruneReport) => void;
+  /** Search-index backfill progress (rows indexed so far, done). */
+  onBackfill?: (progress: { indexed: number; done: boolean }) => void;
 }
 
 export interface ScanReport {
@@ -113,9 +121,30 @@ export class Coordinator {
   /** `<session>@<adapter version>` archive rebuilds that failed in this process. */
   readonly #archiveFailed = new Set<string>();
 
+  readonly #maintenance: Maintenance;
+
   constructor(opts: CoordinatorOptions) {
     this.#opts = opts;
     this.#adapters = opts.adapters ?? DEFAULT_ADAPTERS;
+    this.#maintenance = new Maintenance(
+      {
+        enqueue: (fn) => this.#enqueue(fn),
+        prune: (p) => opts.repo.prune(p),
+        backfill: (n) => opts.repo.backfillSearchIndex(n),
+        ...(opts.onPrune ? { onPrune: opts.onPrune } : {}),
+        ...(opts.onBackfill ? { onBackfill: opts.onBackfill } : {}),
+        onError: (m) => opts.onError?.(m),
+      },
+      opts.retention,
+    );
+  }
+
+  /**
+   * Prunes old sessions now, queued behind ingest work (design.md §5.6). Pruned sessions are
+   * logged as session changes, which reach the SSE stream like any batch.
+   */
+  prune(policy: RetentionPolicy): Promise<PruneReport> {
+    return this.#maintenance.runPrune(policy);
   }
 
   /** Serialises work: the coordinator is the single writer. */
@@ -538,12 +567,15 @@ export class Coordinator {
     w.on('error', (e) => this.#opts.onError?.(e.message));
     w.start();
     this.#watcher = w;
+    // Search backfill and the retention schedule, after the first scan made sessions visible.
+    this.#maintenance.start();
   }
 
   async stop(): Promise<void> {
     this.#stopped = true;
     this.#watcher?.stop();
     this.#watcher = undefined;
+    await this.#maintenance.stop();
     await this.#queue;
   }
 }

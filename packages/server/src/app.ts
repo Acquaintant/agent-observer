@@ -5,11 +5,14 @@
 import {
   type AgentKind,
   type ApiError,
+  type CleanupReminder,
   compactionId,
   fileRootSessionId,
   InvalidIdError,
   parseEntityIdOf,
+  type SearchFilter,
   type SearchHit,
+  type SearchResponse,
   type SessionFilter,
   type SessionId,
   type SessionListResponse,
@@ -27,7 +30,9 @@ import {
   StorageError,
 } from '@agent-observer/storage';
 import { type Context, Hono } from 'hono';
-import { containsPrivateValue, redactValues, scrubPrivate } from './privacy';
+import { streamSSE } from 'hono/streaming';
+import { redactValues, scrubPrivate, searchRevealsPrivate } from './privacy';
+import type { EventHub, StreamFrame } from './sse';
 import { staticHandler } from './static';
 
 export interface AppDeps {
@@ -48,6 +53,10 @@ export interface AppDeps {
    * design.md §6). Read per request; never served.
    */
   extraPrivateValues?: () => readonly string[];
+  /** Live updates for `/api/stream` (design.md §5.5); omitted → 501. */
+  events?: EventHub;
+  /** Claude cleanup reminder for `/api/cleanup` (design.md §5.6); omitted → 501. */
+  cleanup?: () => Promise<CleanupReminder>;
 }
 
 /** `Host` values a server listening on `port` accepts. */
@@ -64,7 +73,7 @@ const SEARCH_SCAN = 10_000;
 class BadRequest extends Error {}
 class NotImplemented extends Error {}
 
-type Status = 200 | 400 | 403 | 404 | 500 | 501;
+type Status = 200 | 400 | 403 | 404 | 500 | 501 | 503;
 
 /**
  * Account values learned by ingest (design.md §6), refreshed per request. Every JSON response
@@ -122,6 +131,15 @@ function filterOf(c: Context): SessionFilter {
   return f;
 }
 
+function epochParam(c: Context, name: string): number | undefined {
+  const v = c.req.query(name);
+  if (v === undefined || v === '') return undefined;
+  return int(v, name);
+}
+
+/** Frames buffered per SSE client before it is sent one `resync` instead (design.md §5.5). */
+export const SSE_QUEUE_MAX = 256;
+
 function isText(bytes: Uint8Array): boolean {
   try {
     new TextDecoder('utf-8', { fatal: true }).decode(bytes);
@@ -164,22 +182,30 @@ export function createApp(deps: AppDeps): Hono {
   }
 
   let cachedValues: readonly string[] | null = null;
-  app.use('/api/*', async (c, next) => {
+  let loadedAt = 0;
+  /** Learned + extra account values; keeps the last good set when the read fails. */
+  const loadMask = async (maxAgeMs = 0): Promise<readonly string[] | null> => {
+    if (cachedValues !== null && Date.now() - loadedAt < maxAgeMs) return cachedValues;
     try {
       const learned = await query.privateValues();
       const extra = deps.extraPrivateValues?.() ?? [];
       cachedValues = extra.length > 0 ? [...new Set([...learned, ...extra])] : learned;
+      loadedAt = Date.now();
     } catch {
       // Keep the last known set; with none loaded yet, fail closed rather than serve unmasked.
-      if (cachedValues === null) {
-        c.header('cache-control', 'no-store');
-        return c.json(
-          { error: { code: 'internal', message: 'privacy filter unavailable' } } satisfies ApiError,
-          500,
-        );
-      }
     }
-    c.set(MASK as never, cachedValues as never);
+    return cachedValues;
+  };
+  app.use('/api/*', async (c, next) => {
+    const values = await loadMask();
+    if (values === null) {
+      c.header('cache-control', 'no-store');
+      return c.json(
+        { error: { code: 'internal', message: 'privacy filter unavailable' } } satisfies ApiError,
+        500,
+      );
+    }
+    c.set(MASK as never, values as never);
     await next();
     c.header('cache-control', 'no-store');
     c.header('x-content-type-options', 'nosniff');
@@ -192,17 +218,16 @@ export function createApp(deps: AppDeps): Hono {
     const limit = Math.min(int(c.req.query('limit'), 'limit', 100), 500);
     const q = c.req.query('q')?.trim();
     if (q) {
-      // Searching for (part of) an account value would reveal where it occurs even with masked
-      // snippets, so such queries return nothing.
-      const lq = q.toLowerCase();
-      const values = masked(c);
-      if (
-        containsPrivateValue(q, values) ||
-        (lq.length >= 4 && values.some((v) => v.toLowerCase().includes(lq)))
-      ) {
+      // A query naming an account value returns nothing; pieces of one find nothing either,
+      // since the store matches the masked text (design.md §6).
+      if (searchRevealsPrivate(q, masked(c))) {
         return json(c, { sessions: [], nextCursor: null, hits: [] } satisfies SessionListResponse);
       }
-      const found: SearchHit[] = await query.searchSessions(q, filter, { limit });
+      const found: SearchHit[] = await query.searchSessions(
+        q,
+        { ...filter, privateValues: masked(c) },
+        { limit },
+      );
       const want = new Set(found.map((h) => h.sessionId));
       // Page through the (filtered) sessions until every hit's session is found; capped at
       // SEARCH_SCAN sessions, hits beyond it are dropped so none points at a missing session.
@@ -323,9 +348,118 @@ export function createApp(deps: AppDeps): Hono {
     );
   });
 
-  app.get('/api/stream', (c) =>
-    fail(c, 501, 'not_implemented', 'live updates over SSE land in M4; poll the REST endpoints'),
-  );
+  // Full-text search with filters and keyset pagination (design.md §6).
+  app.get('/api/search', async (c) => {
+    const q = c.req.query('q')?.trim() ?? '';
+    if (!q) throw new BadRequest('q is required');
+    const filter: SearchFilter = filterOf(c);
+    const session = c.req.query('session');
+    if (session) filter.sessionId = toSessionId(session);
+    const kind = c.req.query('kind');
+    if (kind) {
+      if (kind !== 'block' && kind !== 'tool_call') throw new BadRequest(`unknown kind ${kind}`);
+      filter.kind = kind;
+    }
+    const from = epochParam(c, 'from');
+    const to = epochParam(c, 'to');
+    if (from !== undefined) filter.from = from;
+    if (to !== undefined) filter.to = to;
+    const limit = Math.max(1, Math.min(int(c.req.query('limit'), 'limit', 50), 200));
+    const cursor = c.req.query('cursor');
+    if (searchRevealsPrivate(q, masked(c))) {
+      return json(c, { hits: [], sessions: [], nextCursor: null } satisfies SearchResponse);
+    }
+    // Matched against the masked text: only what this response may show (design.md §6).
+    const hits = await query.searchSessions(
+      q,
+      { ...filter, privateValues: masked(c) },
+      { limit, ...(cursor ? { cursor } : {}) },
+    );
+    // The sessions the hits belong to, through their trees (no list scan).
+    const want = new Set(hits.map((h) => h.sessionId));
+    const sessions: SessionSummary[] = [];
+    const roots = new Set([...want].map((id) => fileRootSessionId(id)));
+    for (const root of roots) {
+      for (const n of await query.getSessionTree(root)) {
+        if (want.delete(n.session.id)) sessions.push(n.session);
+      }
+    }
+    for (const id of want) {
+      // A Codex sub-thread's tree is rooted elsewhere; its own id still finds it.
+      const n = (await query.getSessionTree(id)).find((x) => x.session.id === id);
+      if (n) sessions.push(n.session);
+    }
+    const last = hits.at(-1);
+    return json(c, {
+      hits,
+      sessions,
+      // A short page the store cut at its candidate budget still continues (design.md §6).
+      nextCursor: hits.length === limit && last ? last.cursor : (hits.continueCursor ?? null),
+    } satisfies SearchResponse);
+  });
+
+  app.get('/api/cleanup', async (c) => {
+    if (!deps.cleanup) throw new NotImplemented('no cleanup reminder in this server');
+    return json(c, await deps.cleanup());
+  });
+
+  // Live updates (design.md §5.5). `/api/events` is an alias.
+  const stream = async (c: Context) => {
+    const hub = deps.events;
+    if (!hub) return fail(c, 501, 'not_implemented', 'live updates are not available');
+    const header = c.req.header('last-event-id') ?? c.req.query('lastEventId');
+    const last = header !== undefined && /^\d{1,15}$/.test(header) ? Number(header) : null;
+    // Subscribe before the response starts, so a full hub answers 503 (design.md §5.5).
+    const queue: StreamFrame[] = [];
+    let wake: (() => void) | null = null;
+    const unsubscribe = await hub.subscribe(last, (f) => {
+      if (queue.length >= SSE_QUEUE_MAX) {
+        // A client this far behind reloads instead of receiving every frame.
+        queue.length = 0;
+        queue.push({ event: 'resync', id: hub.head, data: { seq: hub.head } });
+      } else queue.push(f);
+      wake?.();
+    });
+    if (!unsubscribe) return fail(c, 503, 'unavailable', 'too many live update streams');
+    return streamSSE(c, async (s) => {
+      let done = false;
+      const stop = () => {
+        done = true;
+        wake?.();
+      };
+      s.onAbort(stop);
+      hub.whenClosed().then(stop);
+      try {
+        await s.write('retry: 2000\n\n');
+        while (!done) {
+          while (queue.length > 0 && !done) {
+            const f = queue.shift() as StreamFrame;
+            if (f.event === 'ping') {
+              await s.write(': ping\n\n');
+              continue;
+            }
+            // Payloads carry ids and counts only; masked like every response all the same
+            // (values re-read at most once a second; none known → the stream ends).
+            const values = await loadMask(1000);
+            if (values === null) return;
+            const data = JSON.stringify(scrubPrivate(f.data, values, { keepIds: true }));
+            await s.write(
+              `event: ${f.event}\n${'id' in f ? `id: ${f.id}\n` : ''}data: ${data}\n\n`,
+            );
+          }
+          if (done) break;
+          await new Promise<void>((resolve) => {
+            wake = resolve;
+          });
+          wake = null;
+        }
+      } finally {
+        unsubscribe();
+      }
+    });
+  };
+  app.get('/api/stream', stream);
+  app.get('/api/events', stream);
 
   app.all('/api/*', (c) => fail(c, 404, 'not_found', `no route ${c.req.method} ${c.req.path}`));
 

@@ -75,4 +75,4 @@ export function runStorageContract(
     if (fixtures) describe('codex', () => codexSpecs(ctx));
   });
 }
-export { dump, sessionsOf } from './golden-data';
+export { dump, replay, sessionsOf } from './golden-data';

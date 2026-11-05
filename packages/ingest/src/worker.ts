@@ -3,18 +3,28 @@
  * the server, which owns the worker entry file and passes a factory here; ingest itself only
  * knows the storage interfaces.
  *
- * Messages (typed): host → worker `start | scan | rebuild | stop`;
- * worker → host `ready | changes | progress | error | stopped`.
+ * Messages (typed): host → worker `start | scan | rebuild | prune | stop`;
+ * worker → host `ready | changes | progress | error | error-cleared | pruned | backfill |
+ * stopped`. `changes` messages are coalesced (`coalesceChanges`): during a first import the
+ * worker commits a batch every ~50 ms, and the main thread only needs to know which sessions
+ * changed and the latest change_log seq (it reads the entries from change_log for SSE).
  */
 import { parentPort } from 'node:worker_threads';
 import type { SessionId } from '@agent-observer/model';
-import type { ChangeSet, Storage } from '@agent-observer/storage';
+import type {
+  ChangeSet,
+  PruneReport,
+  RetentionPolicy,
+  SessionChange,
+  Storage,
+} from '@agent-observer/storage';
 import {
   Coordinator,
   type IngestProgress,
   type IngestRoots,
   type QuarantinedFile,
 } from './coordinator';
+import type { RetentionSchedule } from './retention';
 
 export interface IngestWorkerConfig {
   roots: IngestRoots;
@@ -22,12 +32,15 @@ export interface IngestWorkerConfig {
   pollIntervalMs?: number;
   /** Files that crashed an earlier worker (`CoordinatorOptions.quarantine`). */
   quarantine?: QuarantinedFile[];
+  /** Scheduled retention prune (`CoordinatorOptions.retention`). */
+  retention?: RetentionSchedule;
 }
 
 export type HostToWorker =
   | { type: 'start' }
   | { type: 'scan' }
   | { type: 'rebuild'; sessionId: SessionId }
+  | { type: 'prune'; id: number; policy: RetentionPolicy }
   | { type: 'stop' };
 
 export type WorkerToHost =
@@ -36,7 +49,43 @@ export type WorkerToHost =
   | { type: 'progress'; progress: IngestProgress }
   | { type: 'error'; message: string; path?: string }
   | { type: 'error-cleared'; path: string }
+  /** A prune finished: scheduled (`id` absent) or requested by a `prune` message. */
+  | { type: 'pruned'; id?: number; report?: PruneReport; error?: string }
+  | { type: 'backfill'; indexed: number; done: boolean }
   | { type: 'stopped' };
+
+/**
+ * Merges ChangeSets committed within `windowMs` into one: the latest row per session and the
+ * highest change_log seq; the entries themselves are dropped (readers take them from the log).
+ */
+export function coalesceChanges(
+  flush: (changes: ChangeSet) => void,
+  windowMs = 50,
+): { push(changes: ChangeSet): void; flush(): void } {
+  let sessions = new Map<string, SessionChange>();
+  let last = 0;
+  let timer: NodeJS.Timeout | undefined;
+  const out = () => {
+    if (timer) clearTimeout(timer);
+    timer = undefined;
+    if (sessions.size === 0 && last === 0) return;
+    const cs: ChangeSet = { sessions: [...sessions.values()], changes: [], lastChangeSeq: last };
+    sessions = new Map();
+    last = 0;
+    flush(cs);
+  };
+  return {
+    push(changes) {
+      for (const s of changes.sessions) {
+        const prev = sessions.get(s.sessionId);
+        if (!prev || prev.revision <= s.revision) sessions.set(s.sessionId, s);
+      }
+      last = Math.max(last, changes.lastChangeSeq);
+      timer ??= setTimeout(out, windowMs);
+    },
+    flush: out,
+  };
+}
 
 /** Runs the coordinator against `storage`, driven by messages on `port`. */
 export async function serveIngest(
@@ -51,6 +100,7 @@ export async function serveIngest(
 ): Promise<void> {
   const send = (m: WorkerToHost) => port.postMessage(m);
   await storage.migrate();
+  const changes = coalesceChanges((c) => send({ type: 'changes', changes: c }));
   const coordinator = new Coordinator({
     repo: storage.ingest,
     roots: config.roots,
@@ -59,7 +109,10 @@ export async function serveIngest(
       : {}),
     ...(config.pollIntervalMs !== undefined ? { pollIntervalMs: config.pollIntervalMs } : {}),
     ...(config.quarantine !== undefined ? { quarantine: config.quarantine } : {}),
-    onChanges: (changes) => send({ type: 'changes', changes }),
+    ...(config.retention !== undefined ? { retention: config.retention } : {}),
+    onChanges: (c) => changes.push(c),
+    onPrune: (report) => send({ type: 'pruned', report }),
+    onBackfill: (p) => send({ type: 'backfill', ...p }),
     onProgress: (progress) => send({ type: 'progress', progress }),
     onError: (message, path) => send({ type: 'error', message, ...(path ? { path } : {}) }),
     onErrorCleared: (path) => send({ type: 'error-cleared', path }),
@@ -77,9 +130,17 @@ export async function serveIngest(
       case 'rebuild':
         coordinator.rebuild(m.sessionId).catch(fail);
         break;
+      case 'prune':
+        coordinator.prune(m.policy).then(
+          (report) => send({ type: 'pruned', id: m.id, report }),
+          (e: unknown) =>
+            send({ type: 'pruned', id: m.id, error: e instanceof Error ? e.message : String(e) }),
+        );
+        break;
       case 'stop':
         coordinator
           .stop()
+          .then(() => changes.flush())
           .then(() => storage.close())
           .then(() => {
             send({ type: 'stopped' });

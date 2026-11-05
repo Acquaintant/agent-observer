@@ -5,6 +5,7 @@
  *   agent-observer [serve] [--port 3090] [--db <path>] [--no-open]
  *   agent-observer ingest --once
  *   agent-observer rebuild [<session>]
+ *   agent-observer prune [--dry-run]
  *   agent-observer doctor
  *
  * Common flags: --config <path> (default ~/.agent-observer/config.json), --db, --port.
@@ -15,9 +16,11 @@ import { fileURLToPath } from 'node:url';
 import {
   ConfigError,
   type ConfigFlags,
+  formatPruneReport,
   loadConfig,
   runDoctor,
   runIngestOnce,
+  runPrune,
   runRebuild,
   startServer,
 } from '@agent-observer/server';
@@ -26,16 +29,18 @@ const USAGE = `usage:
   agent-observer [serve] [--port <n>] [--db <path>] [--config <path>] [--no-open] [--no-ingest]
   agent-observer ingest --once [--db <path>] [--config <path>]
   agent-observer rebuild [<session-id>] [--db <path>] [--config <path>]
+  agent-observer prune [--dry-run] [--db <path>] [--config <path>]
   agent-observer doctor [--db <path>] [--config <path>]
 `;
 
 interface Args {
-  command: 'serve' | 'ingest' | 'rebuild' | 'doctor' | 'help';
+  command: 'serve' | 'ingest' | 'rebuild' | 'prune' | 'doctor' | 'help';
   positional: string[];
   flags: ConfigFlags;
   open: boolean;
   ingest: boolean;
   once: boolean;
+  dryRun: boolean;
 }
 
 class UsageError extends Error {}
@@ -48,11 +53,12 @@ function parseArgs(argv: string[]): Args {
     open: true,
     ingest: true,
     once: false,
+    dryRun: false,
   };
   const rest = [...argv];
   const first = rest[0];
   if (first && !first.startsWith('-')) {
-    if (!['serve', 'ingest', 'rebuild', 'doctor', 'help'].includes(first)) {
+    if (!['serve', 'ingest', 'rebuild', 'prune', 'doctor', 'help'].includes(first)) {
       throw new UsageError(`unknown command ${first}`);
     }
     args.command = first as Args['command'];
@@ -93,6 +99,9 @@ function parseArgs(argv: string[]): Args {
         break;
       case '--once':
         args.once = true;
+        break;
+      case '--dry-run':
+        args.dryRun = true;
         break;
       case '-h':
       case '--help':
@@ -171,6 +180,12 @@ async function main(argv: string[]): Promise<number> {
       );
       for (const e of r.errors) err(`error: ${e}`);
       return r.errors.length > 0 ? 1 : 0;
+    }
+    case 'prune': {
+      // Retention (design.md §5.6): only derived / archived data, never source files.
+      const r = await runPrune(config, { dryRun: args.dryRun });
+      out(formatPruneReport(r));
+      return 0;
     }
     case 'doctor': {
       const checks = await runDoctor(config);

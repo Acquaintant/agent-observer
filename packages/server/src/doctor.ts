@@ -3,9 +3,8 @@
  * `.jsonl.zst`, copies of the same thread), database, Node version and Claude's cleanup period.
  */
 
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { createServer } from 'node:net';
-import { dirname, join } from 'node:path';
 import { DEFAULT_ADAPTERS, sessionIdForFile } from '@agent-observer/ingest';
 import type { DiscoveredFile } from '@agent-observer/model';
 import {
@@ -15,7 +14,9 @@ import {
   pickCodexPrimaries,
 } from '@agent-observer/source';
 import { accountSources, learnAccountValues } from './account-sources';
+import { cleanupReminder, cleanupSettingsPaths, readCleanupPeriod } from './cleanup';
 import { LISTEN_HOST, type ResolvedConfig } from './config';
+import { formatPruneReport } from './once';
 import { openStorage } from './storage';
 
 export interface DoctorCheck {
@@ -58,18 +59,14 @@ export async function runDoctor(config: ResolvedConfig): Promise<DoctorCheck[]> 
       status: 'ok',
       detail: `${root}: ${files.length - subs} transcripts, ${subs} subagent transcripts`,
     });
-    const settings = join(dirname(root), 'settings.json');
-    let days = 30;
-    try {
-      const j = JSON.parse(readFileSync(settings, 'utf8')) as { cleanupPeriodDays?: unknown };
-      if (typeof j.cleanupPeriodDays === 'number') days = j.cleanupPeriodDays;
-    } catch {
-      // no settings: Claude Code's default applies
-    }
+  }
+  // Claude Code's cleanup period: read (only that key), never changed (design.md Q16).
+  const period = readCleanupPeriod(cleanupSettingsPaths(config.claudeRoots));
+  if (config.claudeRoots.length > 0) {
     out.push({
       name: 'claude-code cleanup',
-      status: days < 90 ? 'warn' : 'ok',
-      detail: `Claude Code deletes transcripts after ${days} days (cleanupPeriodDays); agent-observer keeps raw lines it has archived`,
+      status: period.days < 90 ? 'warn' : 'ok',
+      detail: `Claude Code deletes transcripts not modified for ${period.days} days (cleanupPeriodDays, ${period.source === 'settings' ? 'from settings.json' : 'default'}); agent-observer keeps what it archived and never changes this setting`,
     });
   }
   const codex: DiscoveredFile[] = [];
@@ -180,6 +177,45 @@ export async function runDoctor(config: ResolvedConfig): Promise<DoctorCheck[]> 
         for (const [id, reason] of blocked) {
           out.push({ name: 'cannot rebuild', status: 'warn', detail: `${id}: ${reason}` });
         }
+        // Sessions about to lose their Claude transcript, or that already did (design.md §5.6).
+        if (config.claudeRoots.length > 0) {
+          const r = await cleanupReminder(s.ingest, config.claudeRoots);
+          const soon = r.expiring.filter((e) => e.deletesAt > Date.now()).length;
+          const due = r.expiring.length - soon;
+          out.push({
+            name: 'cleanup reminder',
+            status: r.expiring.length > 0 ? 'warn' : 'ok',
+            detail: `${soon} session(s) lose their transcript within ${r.warnDays} days and ${due} are past the ${r.cleanupPeriodDays}-day period (deleted at Claude Code's next start); ${r.sourceMissing} session(s) already lost it — their archived copy stays here${r.oldestDeletesAt !== null ? `; next deletion ${new Date(r.oldestDeletesAt).toISOString().slice(0, 10)}` : ''}`,
+          });
+          for (const e of r.expiring.slice(0, 5)) {
+            out.push({
+              name: 'expiring transcript',
+              status: 'warn',
+              detail: `${e.sessionId}: ${new Date(e.deletesAt).toISOString().slice(0, 10)}`,
+            });
+          }
+        }
+        // What retention would prune now (dry run on the read-only connection; design.md §5.6).
+        const pr = await s.ingest.prune({ ...config.retention, dryRun: true });
+        const freed = Math.max(0, pr.bytesBefore - pr.bytesAfter);
+        if (!config.retentionSchedule && pr.prunedSessions.length > 0) {
+          out.push({
+            name: 'retention notice',
+            status: 'warn',
+            detail: `清理可释放 ${(freed / 1024 / 1024).toFixed(1)} MiB（${pr.prunedSessions.length} 个会话）— 在配置中开启 retention.auto 或运行 agent-observer prune`,
+          });
+        }
+        out.push({
+          name: 'retention',
+          status: 'ok',
+          detail: `${formatPruneReport(pr)}; policy: older than ${config.retention.pruneAfterDays} days${
+            config.retention.agents
+              ? ` (${Object.entries(config.retention.agents)
+                  .map(([a, v]) => `${a} ${v?.pruneAfterDays} days`)
+                  .join(', ')})`
+              : ''
+          } or over ${(config.retention.maxDbBytes / 1024 / 1024 / 1024).toFixed(1)} GiB; automatic: ${config.retentionSchedule ? `every ${(config.retentionSchedule.intervalMs / 3_600_000).toFixed(1)} h in serve` : 'off'}`,
+        });
       } finally {
         await s.close();
       }

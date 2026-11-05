@@ -24,7 +24,8 @@ export interface ConfigFile {
         codex?: SourceConfig | undefined;
       }
     | undefined;
-  retention?: { pruneAfterDays?: number | undefined; maxDbBytes?: number | undefined } | undefined;
+  /** Retention (design.md §5.6). */
+  retention?: RetentionConfig | undefined;
   ingest?: { pollIntervalMs?: number | undefined } | undefined;
   /**
    * Account values to mask in every API response in addition to those learned from account
@@ -34,6 +35,27 @@ export interface ConfigFile {
   privacy?: { extraValues?: string[] | undefined; claudeJsonPath?: string | undefined } | undefined;
 }
 
+export interface RetentionConfig {
+  /** Prune large content of session trees older than this many days. Default 180. */
+  pruneAfterDays?: number | undefined;
+  /** Per-agent override of `pruneAfterDays`. */
+  agents?:
+    | {
+        'claude-code'?: { pruneAfterDays?: number | undefined } | undefined;
+        codex?: { pruneAfterDays?: number | undefined } | undefined;
+      }
+    | undefined;
+  /** Prune the oldest trees first while the database is larger. Default 2 GiB. */
+  maxDbBytes?: number | undefined;
+  /**
+   * Prune automatically while `serve` runs (in the ingest writer). Default false: pruning drops
+   * content that cannot be re-imported, so it only happens when asked for (design.md §5.6).
+   */
+  auto?: boolean | undefined;
+  /** Hours between automatic prunes. Default 6. */
+  intervalHours?: number | undefined;
+}
+
 export interface SourceConfig {
   enabled?: boolean | undefined;
   roots?: string[] | undefined;
@@ -41,6 +63,10 @@ export interface SourceConfig {
 
 const sourceSchema = z
   .object({ enabled: z.boolean().optional(), roots: z.array(z.string().min(1)).optional() })
+  .strict();
+
+const agentRetention = z
+  .object({ pruneAfterDays: z.number().positive().max(36_500).optional() })
   .strict();
 
 const configSchema: z.ZodType<ConfigFile> = z
@@ -56,8 +82,26 @@ const configSchema: z.ZodType<ConfigFile> = z
       .optional(),
     retention: z
       .object({
-        pruneAfterDays: z.number().positive().optional(),
-        maxDbBytes: z.number().int().positive().optional(),
+        pruneAfterDays: z.number().positive().max(36_500).optional(),
+        agents: z
+          .object({
+            'claude-code': agentRetention.optional(),
+            codex: agentRetention.optional(),
+          })
+          .strict()
+          .optional(),
+        // At least 16 MiB: smaller limits would prune everything on every run.
+        maxDbBytes: z
+          .number()
+          .int()
+          .min(16 * 1024 * 1024)
+          .optional(),
+        auto: z.boolean().optional(),
+        intervalHours: z
+          .number()
+          .min(0.25)
+          .max(24 * 30)
+          .optional(),
       })
       .strict()
       .optional(),
@@ -91,6 +135,8 @@ export interface ResolvedConfig {
   claudeSessionsDirs: string[];
   pollIntervalMs: number;
   retention: RetentionPolicy;
+  /** Automatic prune in `serve`; null unless `retention.auto` is true. */
+  retentionSchedule: { intervalMs: number } | null;
   /** `privacy.extraValues` (masked in API responses; never served). */
   extraPrivateValues: string[];
   /** Claude account file read by the Claude account source (default ~/.claude.json). */
@@ -232,6 +278,19 @@ export function parseConfig(text: string, source = 'config.json'): ConfigFile {
   return r.data;
 }
 
+function retentionPolicy(r: RetentionConfig | undefined): RetentionPolicy {
+  const agents: NonNullable<RetentionPolicy['agents']> = {};
+  for (const a of ['claude-code', 'codex'] as const) {
+    const days = r?.agents?.[a]?.pruneAfterDays;
+    if (days !== undefined) agents[a] = { pruneAfterDays: days };
+  }
+  return {
+    pruneAfterDays: r?.pruneAfterDays ?? DEFAULT_RETENTION_POLICY.pruneAfterDays,
+    maxDbBytes: r?.maxDbBytes ?? DEFAULT_RETENTION_POLICY.maxDbBytes,
+    ...(Object.keys(agents).length > 0 ? { agents } : {}),
+  };
+}
+
 export function resolveConfig(
   file: ConfigFile,
   flags: ConfigFlags = {},
@@ -256,10 +315,11 @@ export function resolveConfig(
     codexRoots,
     claudeSessionsDirs: [...new Set(claudeRoots.map((r) => join(dirname(r), 'sessions')))],
     pollIntervalMs: file.ingest?.pollIntervalMs ?? 3000,
-    retention: {
-      pruneAfterDays: file.retention?.pruneAfterDays ?? DEFAULT_RETENTION_POLICY.pruneAfterDays,
-      maxDbBytes: file.retention?.maxDbBytes ?? DEFAULT_RETENTION_POLICY.maxDbBytes,
-    },
+    retention: retentionPolicy(file.retention),
+    retentionSchedule:
+      file.retention?.auto !== true
+        ? null
+        : { intervalMs: Math.round((file.retention?.intervalHours ?? 6) * 3_600_000) },
     extraPrivateValues: [...new Set(file.privacy?.extraValues ?? [])],
     claudeJsonPath: expandHome(file.privacy?.claudeJsonPath ?? '~/.claude.json', home),
     configPath: null,

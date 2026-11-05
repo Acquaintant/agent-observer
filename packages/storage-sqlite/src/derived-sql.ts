@@ -5,6 +5,7 @@
  */
 import { type Kysely, sql } from 'kysely';
 import type { Database } from './schema';
+import { blobReader, deleteDocs, indexToolCalls } from './search';
 
 type Db = Kysely<Database>;
 
@@ -24,6 +25,13 @@ export async function truncateRows(db: Db, fileId: number, from: number): Promis
   const at = sql`raw_file_id = ${fileId} AND raw_offset >= ${from}`;
   const doomedBlocks = sql`SELECT id FROM content_blocks WHERE ${at}`;
   const doomedTurns = sql`SELECT id FROM turns WHERE ${at}`;
+  // Search docs leave with their rows (design.md §5.3).
+  await deleteDocs(db, 'content_blocks', at);
+  await deleteDocs(db, 'tool_calls', at);
+  const reset = await sql<{ id: number }>`SELECT id FROM tool_calls
+    WHERE raw_file_id = ${fileId} AND raw_offset < ${from} AND result_raw_offset >= ${from}`.execute(
+    db,
+  );
   // Results that arrived in the truncated tail for calls made before it: back to pending.
   await sql`UPDATE tool_calls SET status = 'pending', output_preview = NULL, output_blob_id = NULL,
       output_bytes = NULL, output_block_id = NULL, exit_code = NULL, ended_at = NULL,
@@ -31,6 +39,12 @@ export async function truncateRows(db: Db, fileId: number, from: number): Promis
       duration_ms = NULL, result_raw_line = NULL, result_raw_offset = NULL, result_raw_len = NULL
     WHERE raw_file_id = ${fileId} AND raw_offset < ${from} AND result_raw_offset >= ${from}`.execute(
     db,
+  );
+  // Their docs lose the output preview.
+  await indexToolCalls(
+    db,
+    reset.rows.map((r) => r.id),
+    blobReader(db),
   );
   await sql`UPDATE tool_calls SET output_block_id = NULL WHERE output_block_id IN (${doomedBlocks})`.execute(
     db,
@@ -100,6 +114,8 @@ export async function recomputeAggregates(db: Db, sessions: string[]): Promise<v
 
 /** Drops every derived row of a session and zeroes its aggregates. */
 export async function dropSessionRows(db: Db, sessionId: string): Promise<void> {
+  await deleteDocs(db, 'content_blocks', sql`session_id = ${sessionId}`);
+  await deleteDocs(db, 'tool_calls', sql`session_id = ${sessionId}`);
   await sql`DELETE FROM context_items WHERE session_id = ${sessionId}`.execute(db);
   await sql`DELETE FROM hook_runs WHERE session_id = ${sessionId}`.execute(db);
   await sql`DELETE FROM tool_calls WHERE session_id = ${sessionId}`.execute(db);

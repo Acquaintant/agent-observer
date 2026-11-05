@@ -21,7 +21,8 @@ import {
   parseSessionCursor,
   type RawRef,
   type RequestHeader,
-  type SearchHit,
+  type SearchFilter,
+  type SearchHits,
   type SessionFilter,
   type SessionId,
   type SessionLink,
@@ -57,6 +58,7 @@ import {
   turnFromRow,
 } from './rows';
 import type { Database } from './schema';
+import { search } from './search';
 
 type Db = Kysely<Database>;
 
@@ -217,42 +219,10 @@ export class SqliteQueryRepository implements QueryRepository {
     return rows.map(summaryFromRow);
   }
 
-  /**
-   * Substring search over content block text only (tool inputs/outputs are not searched yet).
-   * The FTS5 index (`search_docs`) is populated from M4; until then this scans with LIKE, which
-   * is fine for small archives.
-   */
-  async searchSessions(
-    text: string,
-    filter: SessionFilter,
-    page: PageRequest,
-  ): Promise<SearchHit[]> {
-    const needle = text.trim();
-    if (needle.length === 0) return [];
-    const like = `%${needle.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+  /** Full-text search over `search_docs` (search.ts; design.md §6). */
+  async searchSessions(text: string, filter: SearchFilter, page: PageRequest): Promise<SearchHits> {
     const limit = Math.max(1, Math.min(page.limit, MAX_PAGE));
-    let q = this.#db
-      .selectFrom('content_blocks as b')
-      .innerJoin('sessions as s', 's.id', 'b.session_id')
-      .leftJoin('turns as t', 't.id', 'b.turn_id')
-      .select(['b.session_id', 'b.seq', 'b.text', 't.seq as turn_seq', 't.started_at'])
-      .where(sql<boolean>`b.text LIKE ${like} ESCAPE '\\'`);
-    if (filter.agent) q = q.where('s.agent', '=', filter.agent);
-    if (filter.cwd !== undefined) q = q.where('s.cwd', '=', filter.cwd);
-    if (filter.status && filter.status.length > 0) q = q.where('s.status', 'in', filter.status);
-    const rows = await q.orderBy('b.id', 'desc').limit(limit).execute();
-    return rows.map((r) => {
-      const t = r.text ?? '';
-      const i = Math.max(0, t.toLowerCase().indexOf(needle.toLowerCase()) - 60);
-      return {
-        sessionId: r.session_id as SessionId,
-        kind: 'block' as const,
-        ref: r.seq,
-        ...(r.turn_seq !== null ? { turnSeq: r.turn_seq } : {}),
-        snippet: t.slice(i, i + 200),
-        at: r.started_at,
-      };
-    });
+    return search(this.#db, text, filter, limit, page.cursor);
   }
 
   async getSessionTree(rootSessionId: SessionId): Promise<SessionNode[]> {
@@ -795,6 +765,21 @@ export class SqliteQueryRepository implements QueryRepository {
       .where('key', '=', PRIVATE_VALUES_KEY)
       .executeTakeFirst();
     return row ? (JSON.parse(row.value) as string[]) : [];
+  }
+
+  async lastChangeSeq(): Promise<number> {
+    const r = await sql<{ m: number | null }>`SELECT max(seq) AS m FROM change_log`.execute(
+      this.#db,
+    );
+    const max = Number(r.rows[0]?.m ?? 0);
+    if (max > 0) return max;
+    // An emptied log still continues the numbering (AUTOINCREMENT).
+    const t = await this.#db
+      .selectFrom('app_state')
+      .select('value')
+      .where('key', '=', TRIMMED_KEY)
+      .executeTakeFirst();
+    return t ? Number(t.value) : 0;
   }
 
   async changesSince(changeSeq: number): Promise<Change[] | Resync> {

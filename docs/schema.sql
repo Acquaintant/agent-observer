@@ -25,7 +25,7 @@ CREATE TABLE schema_migrations(
   applied_at INTEGER NOT NULL
 ) STRICT;
 
-CREATE TABLE app_state(  -- store_id, derived_schema_version, last_change_seq
+CREATE TABLE app_state(  -- store_id, derived_schema_version, private_values, change_log_trimmed_through, search_backfill, search_optimize
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
 ) STRICT;
@@ -349,12 +349,33 @@ CREATE INDEX ctx_dropped ON context_items(dropped_by_compaction_id)
   WHERE dropped_by_compaction_id IS NOT NULL;
 CREATE INDEX ctx_raw ON context_items(raw_file_id, raw_offset);
 
--- 全文检索：contentless FTS5，trigram 分词支持中文和代码片段
--- rowid = content_blocks.id，或 tool_calls.id + 2^40
+-- 迁移 0008：其余 blob 引用列的部分索引（清理时删除 blob 的外键检查要用）
+CREATE INDEX tool_calls_input_blob_id ON tool_calls(input_blob_id) WHERE input_blob_id IS NOT NULL;
+CREATE INDEX tool_calls_output_blob_id ON tool_calls(output_blob_id) WHERE output_blob_id IS NOT NULL;
+CREATE INDEX tool_calls_extra_blob_id ON tool_calls(extra_blob_id) WHERE extra_blob_id IS NOT NULL;
+CREATE INDEX hook_runs_stdout_blob_id ON hook_runs(stdout_blob_id) WHERE stdout_blob_id IS NOT NULL;
+CREATE INDEX hook_runs_stderr_blob_id ON hook_runs(stderr_blob_id) WHERE stderr_blob_id IS NOT NULL;
+CREATE INDEX request_headers_system_blob_id ON request_headers(system_blob_id) WHERE system_blob_id IS NOT NULL;
+CREATE INDEX request_headers_tools_blob_id ON request_headers(tools_blob_id) WHERE tools_blob_id IS NOT NULL;
+
+-- 全文检索：contentless FTS5（contentless_delete = 1，不存正文；detail = none，不存位置），trigram 分词支持中文和代码片段
+-- rowid = content_blocks.id，或 tool_calls.id + 2^40；写入、截断、删除都和对应的行在同一事务里（design.md §5.3）
+-- 迁移 0007：app_state('search_backfill') = {"block","blockMax","tool","toolMax"}，worker 分片补齐已有行后删除
+-- 迁移 0009 / 0010：按下面的定义重建（之前是带位置的、多了几个未使用的 UNINDEXED 列），并重新记下 search_backfill；
+-- deletemerge = 0（删除不触发段重写，清理后 optimize 一次）
 CREATE VIRTUAL TABLE search_docs USING fts5(
-  body, session_id UNINDEXED, kind UNINDEXED, ref_id UNINDEXED, at UNINDEXED,
-  content = '', contentless_delete = 1, tokenize = 'trigram'
+  body, content = '', contentless_delete = 1, tokenize = 'trigram', detail = none
 );
+
+-- 每个文档一行（迁移 0010，替换 0009 的 search_doc_sigs）：正文的 48 位 hash（没变的不重写），
+-- 以及正文不能从行的内联列得到时（blob 里取的开头、被截断的输入）存的正文；NULL 表示正文就是
+-- 内容块的 text，或工具调用的 name / input_summary / input_json / output_preview 用换行连起来。
+-- 短词的 LIKE 扫描、候选核对和片段都读这份正文
+CREATE TABLE search_bodies(
+  rowid INTEGER PRIMARY KEY,   -- = search_docs 的 rowid
+  sig   INTEGER NOT NULL,
+  body  TEXT
+) STRICT;
 
 CREATE TABLE change_log(  -- SSE 补发用，只保留最近约 1 万条
   seq        INTEGER PRIMARY KEY AUTOINCREMENT,

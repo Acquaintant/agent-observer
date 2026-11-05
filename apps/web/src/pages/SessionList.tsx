@@ -67,7 +67,7 @@ export function SessionList() {
   return (
     <div className="h-full overflow-auto">
       <div className="sticky top-0 z-10 flex items-center gap-2 border-b border-zinc-200 bg-white/90 px-3 py-2 backdrop-blur dark:border-zinc-800 dark:bg-zinc-950/90">
-        {/* Client-side filter of the loaded list; full-text search (`q=`) gets its UI in M4. */}
+        {/* Client-side filter of the loaded list; full-text search is the box in the header. */}
         <input
           className="w-72 rounded border border-zinc-300 bg-transparent px-2 py-1 text-sm dark:border-zinc-700"
           placeholder="Filter by project or title…"

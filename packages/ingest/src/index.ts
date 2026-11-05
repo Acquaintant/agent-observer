@@ -33,8 +33,15 @@ export {
   rebuildFromArchive,
   sessionIdForFile,
 } from './file-task';
+export {
+  BACKFILL_SLICE,
+  Maintenance,
+  type MaintenanceHooks,
+  type RetentionSchedule,
+} from './retention';
 export { statsDelta } from './stats';
 export {
+  coalesceChanges,
   type HostToWorker,
   type IngestWorkerConfig,
   runIngestWorker,
