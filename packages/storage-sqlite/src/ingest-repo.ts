@@ -208,7 +208,11 @@ const SESSION_COLS = [
   'raw_len',
 ] as const;
 
-/** Placeholder row for a session referenced before its own file was ingested. */
+/**
+ * Placeholder row for a session referenced before its own file was ingested. It has no source
+ * of its own, so it reads `source_missing` (design.md §5.4 step 6) until that file's first batch
+ * replaces the row; a parent whose file is gone, or a session a `--reset-derived` lost, keeps it.
+ */
 async function ensureStub(db: Db, id: string): Promise<void> {
   const parsed = parseSessionId(id);
   const root = parsed ? fileRootSessionId(id as SessionId) : id;
@@ -223,7 +227,7 @@ async function ensureStub(db: Db, id: string): Promise<void> {
           : (parsed?.nativeId ?? id),
       root_session_id: root,
       depth: root === id ? 0 : 1,
-      status: 'ended',
+      status: 'source_missing',
       adapter_version: 0,
       turn_count: 0,
       step_count: 0,

@@ -7,6 +7,7 @@ import { cpSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } fr
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { openStorage } from '@agent-observer/server';
 import { afterEach, describe, expect, it } from 'vitest';
 import { type CliIo, run } from '../src/cli';
 
@@ -158,6 +159,54 @@ describe('rebuild --reset-derived', () => {
     expect(rows.map((row) => row.status)).toEqual(['source_missing']);
     // the other sessions are re-imported
     expect(h.q('SELECT id FROM steps').length).toBeGreaterThan(0);
+  });
+
+  it('killed right after the reset commits: the lost session still reads source_missing', async () => {
+    const h = makeHome();
+    expect((await h.cli('ingest', '--once')).code).toBe(0);
+    const victim = h.codexFiles[0] as string;
+    const sid = h.q<{ session_id: string }>(
+      'SELECT sf.session_id FROM session_files sf JOIN files f ON f.id = sf.file_id WHERE f.path = ?',
+      victim,
+    )[0]?.session_id as string;
+    rmSync(victim);
+    // The crash window: the reset transaction committed, then the process died (kill -9)
+    // before its own scan ran; nothing after the commit got to run.
+    const s = await openStorage({ dbPath: h.db });
+    await s.migrate();
+    await s.ingest.resetDerived();
+    await s.close();
+    expect(h.q('SELECT id FROM sessions')).toEqual([]);
+    // The next start is an ordinary ingest: the row the surviving subagent recreates for the
+    // lost session is born source_missing.
+    expect((await h.cli('ingest', '--once')).code).toBe(0);
+    const rows = h.q<{ status: string }>('SELECT status FROM sessions WHERE id = ?', sid);
+    expect(rows.map((row) => row.status)).toEqual(['source_missing']);
+    expect(h.q('SELECT id FROM steps WHERE session_id = ?', sid)).toEqual([]);
+  });
+
+  it('a placeholder an older build left `ended` is repaired by migration 12', async () => {
+    const h = makeHome();
+    expect((await h.cli('ingest', '--once')).code).toBe(0);
+    const victim = h.codexFiles[0] as string;
+    const sid = h.q<{ session_id: string }>(
+      'SELECT sf.session_id FROM session_files sf JOIN files f ON f.id = sf.file_id WHERE f.path = ?',
+      victim,
+    )[0]?.session_id as string;
+    rmSync(victim);
+    expect((await h.cli('rebuild', '--reset-derived')).code).toBe(0);
+    // what 3f9c32a left after a crash in the window: the placeholder reads ended
+    const d = new DatabaseSync(h.db);
+    d.prepare("UPDATE sessions SET status = 'ended' WHERE id = ?").run(sid);
+    d.exec('DELETE FROM schema_migrations WHERE version = 12');
+    d.close();
+    expect((await h.cli('ingest', '--once')).code).toBe(0);
+    const rows = h.q<{ status: string }>('SELECT status FROM sessions WHERE id = ?', sid);
+    expect(rows.map((row) => row.status)).toEqual(['source_missing']);
+    // imported sessions are untouched by the repair
+    expect(h.q("SELECT id FROM sessions WHERE status = 'source_missing' AND id != ?", sid)).toEqual(
+      [],
+    );
   });
 });
 

@@ -187,6 +187,7 @@ src/
     0009_search_compact.ts   search_docs 改为 detail=none 重建、search_doc_sigs（正文 hash），重新补索引
     0010_search_bodies.ts    search_bodies（每个文档的 hash，正文不能从行得到时存正文；替换 search_doc_sigs），重新补索引
     0011_fk_indexes.ts       剩下几个外键列的部分索引（tool_calls.output_block_id、compactions.summary_block_id、context_items.block_id 等；删内容块时的外键检查不再全表扫描）
+    0012_stub_status.ts      只改数据：旧版本写成 ended 的占位会话行（adapter_version 0、没有文件关联）改为 source_missing
   schema.ts             Kysely 的数据库类型定义（表 → 列类型）
   ingest-repo.ts        IngestRepository 实现：commitBatch 在 BEGIN IMMEDIATE 事务里执行；raw_chunks 写入；
                         readRawArchive（从 0 连续覆盖时按存档本身的范围拼出原文）
@@ -405,6 +406,6 @@ src/
 | server | 用 Hono 的 `app.request()` 直接测路由，不起真实端口；SSE、ingest worker 宿主、账号来源用临时目录和 fixture 起真实的 server |
 | cli | `apps/cli/test/cli.test.ts`：在进程里调用 `run(argv, io)`（`src/cli.ts`；`main.ts` 只是可执行文件的包装），临时 home 里放 fixture 的副本，跑 `ingest --once`（再跑一次不变）、`rebuild`（全部 / 单个会话，行数不变）、`prune --dry-run`（有可清理的会话、数据库字节不变）、`doctor`、用法错误的退出码；`cli-rebuild.test.ts`：活动状态的 Codex 源文件被删、Codex 来源被停用时全量重建都不丢数据，`rebuild --reset-derived` 先报告再重置，`ingest --once` 之后旧文档已重新脱敏 |
 | web | 纯函数单元测试（曲线几何、跳转、行 diff、跟随最新的偏好和滚动判断）；组件测试用 happy-dom（`apps/web` 的 devDependency，精确版本）：`*.dom.test.tsx` 用文件头的 `// @vitest-environment happy-dom` 切换环境，`src/testing/` 提供渲染（新的 QueryClient）和按路径应答的 `fetch` 桩、带类型的 API 数据。覆盖上下文曲线（折线、压缩标记、窗口线、窗口未知时不画）、压缩详情（四个标签页的内容、占上下文窗口的比例，窗口未知时为“–”）、检索页（按会话分组、跳转链接、按游标翻页、空查询不发请求） |
-| 浏览器冒烟（可选） | `pnpm build && pnpm smoke:browser`（`scripts/smoke-browser.ts`），不在默认的 `pnpm test` 里：临时 home 里放 fixture 副本，在空闲端口（从不用 3090）起 `agent-observer serve`，用本机的 Chrome / Chromium（`$CHROME` 或常见路径）headless 运行，通过 DevTools 协议（Node 自带的 WebSocket）打开会话列表、一个会话（曲线和记录列表）、它的压缩详情（四个标签页、前后对比）、检索并点开一条命中。选 CDP 脚本而不是 Playwright：不用下载浏览器、不加依赖，检查项一样；结束时停掉 server 和 Chrome、删掉临时目录 |
+| 浏览器冒烟（可选） | `pnpm build && pnpm smoke:browser`（`scripts/smoke-browser.ts`），不在默认的 `pnpm test` 里：临时 home 里放 fixture 副本，在空闲端口（从不用 3090）起 `agent-observer serve`，headless 运行本机的浏览器：设了 `$CHROME` 就只用它；否则优先用单独安装的包（PATH 里的 chrome-headless-shell、/Applications 里的 Chrome for Testing、puppeteer / playwright 缓存里的这两种；不自动下载），每个先确认能启动、DevTools 端点能应答（旧缓存的包在新系统上可能崩溃），不行就跳过并打印一行原因；都没有时才用平时用的 Chrome / Chromium，并打印一行提示：它会更新真实 HOME 下的 Crashpad 文件（`~/Library/Application Support/Google/Chrome/Crashpad/` 的 `settings.dat` 等，只是崩溃上报的元数据；`--disable-crash-reporter` 挡不住）。浏览器用真实的环境变量启动（在临时 HOME 下 Chrome 157 的 `Page.navigate` 永不应答），`--user-data-dir` 仍是临时目录，所以不碰用户的 profile；每条 DevTools 命令 15 s 不应答就报错退出。通过 DevTools 协议（Node 自带的 WebSocket）打开会话列表、一个会话（曲线和记录列表）、它的压缩详情（四个标签页、前后对比）、检索并点开一条命中。选 CDP 脚本而不是 Playwright：不用下载浏览器、不加依赖，检查项一样；结束时停掉 server 和 Chrome、删掉临时目录 |
 
 **fixture**：`scripts/collect-fixtures.ts` 从本机会话中挑样本，用脱敏规则处理：文本内容替换为等长占位符；邮箱、主机名、git 远端、用户目录和 Claude 项目目录用编号的规范占位符；agent 定义的结构保留字段名和数字，用户内容（文件内容、自定义工具参数、工具打印的 JSON）连字段名和数字一起打乱；结构和 ID 的关联关系保持不变，然后放进 `fixtures/claude-code/`、`fixtures/codex/`。每个 fixture 配一份 `README` 说明它覆盖了什么场景（压缩、子 agent、hook、加密推理……）。
