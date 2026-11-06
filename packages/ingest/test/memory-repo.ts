@@ -82,6 +82,12 @@ export class MemoryIngestRepo implements IngestRepository {
 
   async truncateDerived(): Promise<void> {}
 
+  async resetDerived(): Promise<void> {}
+
+  async derivedResetLoss(): Promise<SessionId[]> {
+    return [];
+  }
+
   async readRawArchive(): Promise<Uint8Array | null> {
     return null;
   }
@@ -118,6 +124,8 @@ export class MemoryIngestRepo implements IngestRepository {
   async prune(): Promise<PruneReport> {
     throw new Error('not supported');
   }
+
+  setExtraPrivateValues(): void {}
 
   async backfillSearchIndex(): Promise<{ indexed: number; done: boolean }> {
     return { indexed: 0, done: true };

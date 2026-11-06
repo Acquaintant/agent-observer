@@ -143,7 +143,11 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
     );
     const before = masked.size;
     for (const v of values) masked.add(v);
-    if (masked.size !== before) extraPrivate = [...masked];
+    if (masked.size !== before) {
+      extraPrivate = [...masked];
+      // The writer masks search docs with them too (design.md §5.3), in its memory only.
+      ingest?.setPrivateValues(extraPrivate);
+    }
   };
   await learn();
   const relearn = setInterval(() => {

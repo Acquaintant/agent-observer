@@ -27,6 +27,7 @@ import type {
   Usage,
   UsageSource,
 } from '@agent-observer/model';
+import { claudeContextWindow } from '@agent-observer/model';
 import type { FileCheckpoint, FileStatus } from '@agent-observer/storage';
 import { bytesToHex } from './codec';
 import type {
@@ -158,7 +159,10 @@ export function summaryFromRow(
       },
       peakContextTokens: r.peak_context_tokens,
       lastContextTokens: r.last_context_tokens,
-      contextWindow: r.context_window,
+      // Claude transcripts carry no window: derived from the model id at read time (no re-import)
+      contextWindow:
+        r.context_window ??
+        (r.agent === 'claude-code' ? claudeContextWindow(r.model, r.peak_context_tokens) : null),
     },
     ...opt('title', r.title),
     ...opt('firstPrompt', r.first_prompt),

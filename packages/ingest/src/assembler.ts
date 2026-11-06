@@ -133,6 +133,8 @@ export class Assembler {
   #lastStep: Step | null = null;
   #steps = new Map<string, Step>();
   #tools = new Map<string, ToolCall>();
+  /** Calls set to `interrupted` because their turn ended without a result (see `#closeTurn`). */
+  #autoInterrupted = new Set<string>();
   /** Every tool_use id seen in this file: a repeated id (resent message) is not a new call. */
   #seenCalls = new Set<string>();
   /** Blocks seen while no turn was open; attached to the next turn when it starts. */
@@ -270,8 +272,24 @@ export class Assembler {
     this.#dirtyTurns.set(t.seq, t);
     this.#turn = null;
     this.#steps.clear();
-    // Resolved tool calls of the closed turn are final; keep only pending ones (late results).
-    for (const [id, tc] of this.#tools) if (tc.status !== 'pending') this.#tools.delete(id);
+    // A turn that ends interrupted / with an error ends its calls that never got a result
+    // (design.md §3.1): they read `interrupted`, not `pending` forever. A late result still
+    // completes them (`#autoInterrupted`).
+    if (status !== 'completed') {
+      for (const [id, tc] of this.#tools) {
+        if (tc.status !== 'pending' || tc.turnSeq !== t.seq) continue;
+        tc.status = 'interrupted';
+        if (at > 0) {
+          tc.endedAt = at;
+          if (tc.startedAt !== undefined) tc.durationMs = Math.max(0, at - tc.startedAt);
+        }
+        this.#autoInterrupted.add(id);
+        this.#dirtyTools.set(tc.seq, tc);
+      }
+    }
+    // Resolved tool calls of the closed turn are final; keep only open ones (late results).
+    for (const [id, tc] of this.#tools)
+      if (tc.status !== 'pending' && !this.#autoInterrupted.has(id)) this.#tools.delete(id);
   }
 
   #openTurn(trigger: Turn['trigger'], at: number, raw: RawRef, nativeId?: string): Turn {
@@ -529,7 +547,13 @@ export class Assembler {
       return;
     }
     const [b] = this.#addBlocks([block], e.raw, undefined, tc.turnSeq);
-    if (tc.status === 'pending' && e.status === 'error') this.#stats.toolErrorCount++;
+    // Interrupted only because its turn ended: the late result completes it as if pending.
+    const open = this.#autoInterrupted.delete(e.nativeCallId) || tc.status === 'pending';
+    if (open) {
+      delete tc.endedAt;
+      delete tc.durationMs;
+    }
+    if (open && e.status === 'error') this.#stats.toolErrorCount++;
     else if (tc.status === 'error' && e.status !== 'error') this.#stats.toolErrorCount--;
     tc.status = e.status;
     tc.output = this.#blobs.textOrBlob(e.output ?? '');

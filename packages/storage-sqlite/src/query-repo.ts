@@ -389,6 +389,14 @@ export class SqliteQueryRepository implements QueryRepository {
       ...hooks.flatMap((h) => [h.stdout_blob_id, h.stderr_blob_id]),
     ]);
     const turnSeqOf = () => t.seq;
+    // A call still pending when its session has ended never gets a result: it reads
+    // `interrupted` (derived on read, so a resumed session shows it pending again; design §3.1).
+    const over = await db
+      .selectFrom('sessions')
+      .select('status')
+      .where('id', '=', id.sessionId)
+      .executeTakeFirst();
+    const ended = over !== undefined && over.status !== 'live' && over.status !== 'idle';
     return {
       turn: turnFromRow(t, usage, t.prompt_seq),
       steps: steps.map((s) => stepFromRow(s, t.seq, bytesToHex(s.header_hash))),
@@ -402,7 +410,7 @@ export class SqliteQueryRepository implements QueryRepository {
       ),
       toolCalls: tools.map((c) =>
         toolFromRow(
-          c,
+          ended && c.status === 'pending' ? { ...c, status: 'interrupted' } : c,
           t.seq,
           stepSeq.get(c.step_id) ?? 0,
           c.out_seq ??

@@ -153,6 +153,9 @@ export class IngestHost {
         this.#errorCleared(m.path);
         break;
       case 'ready':
+        // The account values first, so the first scan already masks them.
+        if (this.#privateValues.length > 0)
+          this.#post({ type: 'private-values', values: [...this.#privateValues] });
         this.#post({ type: 'start' });
         break;
       case 'backfill':
@@ -173,6 +176,8 @@ export class IngestHost {
         break;
     }
   };
+
+  #privateValues: readonly string[] = [];
 
   #post(m: HostToWorker): void {
     this.#worker?.postMessage(m);
@@ -267,6 +272,7 @@ export class IngestHost {
       onError: (m, path) => this.#error(m, path),
       onErrorCleared: (path) => this.#errorCleared(path),
     });
+    coordinator.setPrivateValues(this.#privateValues);
     this.#thread = { storage, coordinator };
     this.status.running = true;
     coordinator.start().catch((e) => this.#error(String(e)));
@@ -290,6 +296,16 @@ export class IngestHost {
       this.#prunes.set(id, { resolve, reject });
       w.postMessage({ type: 'prune', id, policy } satisfies HostToWorker);
     });
+  }
+
+  /**
+   * The server's account values (design.md §6) for the writer: sent over the worker channel
+   * (held in the worker's memory only, never persisted) and again after a worker restart.
+   */
+  setPrivateValues(values: readonly string[]): void {
+    this.#privateValues = [...values];
+    if (this.#worker) this.#post({ type: 'private-values', values: [...values] });
+    this.#thread?.coordinator.setPrivateValues(values);
   }
 
   rebuild(sessionId: SessionId): void {

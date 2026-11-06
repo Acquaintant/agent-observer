@@ -2,7 +2,8 @@ import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { SchemaMismatchError } from '@agent-observer/storage';
+import { type SessionId, turnId } from '@agent-observer/model';
+import { DerivedResetBlockedError, SchemaMismatchError } from '@agent-observer/storage';
 import {
   DEFAULT_CONTRACT_DATA_DIR,
   dump,
@@ -12,7 +13,10 @@ import {
 import {
   APPLICATION_ID,
   createSqliteStorage,
+  DERIVED_SCHEMA_VERSION,
+  DERIVED_VERSION_KEY,
   SCHEMA_VERSION,
+  STORE_ID_KEY,
 } from '@agent-observer/storage-sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
 
@@ -365,6 +369,90 @@ describe('sqlite storage', () => {
     await s2.close();
   });
 
+  it('masks docs at index time and remasks old docs when the value set grows', async () => {
+    const path = join(tmp(), 'remask.db');
+    const s = await createSqliteStorage({ path });
+    await s.migrate();
+    await replay(s, DEFAULT_CONTRACT_DATA_DIR, 'claude-code-subagent');
+    // A distinctive run of some indexed block plays an account value learned later.
+    const peek = new DatabaseSync(path, { readOnly: true });
+    const text = (
+      peek
+        .prepare(
+          `SELECT b.text FROM content_blocks b JOIN search_bodies g ON g.rowid = b.id
+           WHERE b.blob_id IS NULL AND length(b.text) > 80 LIMIT 1`,
+        )
+        .get() as { text: string }
+    ).text;
+    peek.close();
+    const value = text.slice(20, 52);
+    const piece = value.slice(4, 20);
+    const raw = async (q: string) => s.query.searchSessions(q, {}, { limit: 50 });
+    expect((await raw(piece)).length).toBeGreaterThan(0);
+    // The set grows: the next backfill slices remask the docs holding the value.
+    s.ingest.setExtraPrivateValues([value]);
+    let slices = 0;
+    for (;;) {
+      slices++;
+      if ((await s.ingest.backfillSearchIndex(50)).done) break;
+    }
+    expect(slices).toBeGreaterThanOrEqual(1);
+    // Without any query-time mask: the piece is gone from the index, the placeholder is in it.
+    expect(await raw(piece)).toEqual([]);
+    expect((await raw('[redacted:account]')).length).toBeGreaterThan(0);
+    expect((await raw('redacted')).length).toBeGreaterThan(0);
+    const db = new DatabaseSync(path, { readOnly: true });
+    const leaked = db
+      .prepare(
+        `SELECT count(*) AS n FROM search_bodies g LEFT JOIN content_blocks b ON b.id = g.rowid
+         WHERE coalesce(g.body, b.text, '') LIKE ?`,
+      )
+      .get(`%${piece}%`) as { n: number };
+    expect(leaked.n).toBe(0);
+    // The set's hash is recorded (not the values); the next call is free.
+    const mask = db.prepare("SELECT value FROM app_state WHERE key = 'search_mask'").get() as {
+      value: string;
+    };
+    expect(mask.value).toMatch(/^[0-9a-f]{64}$/);
+    expect(JSON.stringify(db.prepare('SELECT * FROM app_state').all())).not.toContain(value);
+    db.close();
+    expect(await s.ingest.backfillSearchIndex(50)).toEqual({ indexed: 0, done: true });
+    // New rows are written masked right away.
+    await replay(s, DEFAULT_CONTRACT_DATA_DIR, 'claude-code-subagent');
+    expect(await raw(piece)).toEqual([]);
+    await s.close();
+  });
+
+  it('every foreign-key column has an index (deletes never scan a child table)', async () => {
+    const path = join(tmp(), 'fk.db');
+    const s = await createSqliteStorage({ path });
+    await s.migrate();
+    await s.close();
+    const db = new DatabaseSync(path, { readOnly: true });
+    const missing: string[] = [];
+    const tables = (
+      db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+        .all() as { name: string }[]
+    ).map((r) => r.name);
+    for (const t of tables) {
+      const q = (p: string) => db.prepare(`PRAGMA ${p}(${JSON.stringify(t)})`).all();
+      const fks = q('foreign_key_list') as { from: string }[];
+      if (fks.length === 0) continue;
+      const first = (q('index_list') as { name: string }[]).map(
+        (i) =>
+          (
+            db.prepare(`PRAGMA index_info(${JSON.stringify(i.name)})`).all() as { name: string }[]
+          )[0]?.name,
+      );
+      const pk = (q('table_info') as { name: string; pk: number }[]).find((c) => c.pk === 1)?.name;
+      for (const f of fks)
+        if (!first.includes(f.from) && pk !== f.from) missing.push(`${t}.${f.from}`);
+    }
+    db.close();
+    expect(missing).toEqual([]);
+  });
+
   it('refuses a database created by another application without modifying it', async () => {
     const path = join(tmp(), 'foreign.db');
     const db = new DatabaseSync(path);
@@ -392,6 +480,152 @@ describe('sqlite storage', () => {
     expect(err).toBeInstanceOf(SchemaMismatchError);
     expect((err as SchemaMismatchError).found).toBe(SCHEMA_VERSION + 1);
     expect(readFileSync(path).equals(before)).toBe(true);
+  });
+
+  it('writes store_id once and resets an older derived layer on migrate (archive kept)', async () => {
+    const path = join(tmp(), 'observer.db');
+    const state = (key: string) => {
+      const db = new DatabaseSync(path, { readOnly: true });
+      try {
+        return (
+          db.prepare('SELECT value FROM app_state WHERE key = ?').get(key) as
+            | { value: string }
+            | undefined
+        )?.value;
+      } finally {
+        db.close();
+      }
+    };
+    const s = await createSqliteStorage({ path });
+    await s.migrate();
+    const r = await replay(s, DEFAULT_CONTRACT_DATA_DIR, 'claude-code-subagent');
+    const before = await dump(s, [
+      ...new Set(r.batches.flatMap((b) => b.sessions.map((x) => x.id))),
+    ]);
+    await s.close();
+    const id = state(STORE_ID_KEY);
+    expect(id).toMatch(/^[0-9a-f-]{36}$/);
+    expect(state(DERIVED_VERSION_KEY)).toBe(String(DERIVED_SCHEMA_VERSION));
+
+    // same version: nothing happens
+    const again = await createSqliteStorage({ path });
+    await again.migrate();
+    expect(
+      (await again.query.listSessions({ rootsOnly: false }, { limit: 500 })).length,
+    ).toBeGreaterThan(0);
+    await again.close();
+
+    // an older derived layer (e.g. a build that bumped DERIVED_SCHEMA_VERSION): a reader refuses,
+    // the writer drops it and resets checkpoints; store_id survives
+    const db = new DatabaseSync(path);
+    db.prepare('UPDATE app_state SET value = ? WHERE key = ?').run('0', DERIVED_VERSION_KEY);
+    const seqBefore = Number(
+      (
+        db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'change_log'").get() as {
+          seq: number;
+        }
+      ).seq,
+    );
+    db.close();
+    const reader = await createSqliteStorage({ path, readOnly: true });
+    await expect(reader.migrate()).rejects.toThrow(/derived schema/);
+    await reader.close();
+    const w = await createSqliteStorage({ path });
+    await w.migrate();
+    expect(await w.query.listSessions({ rootsOnly: false }, { limit: 500 })).toEqual([]);
+    for (const f of await w.ingest.listFiles())
+      expect(f).toMatchObject({ committedOffset: 0, adapterVersion: 0, size: 0 });
+    // every cursor taken before the reset now resyncs
+    expect(await w.query.changesSince(seqBefore)).toBe('resync');
+    expect(await w.query.lastChangeSeq()).toBe(seqBefore + 1);
+    for (const b of r.batches) await w.ingest.commitBatch(b);
+    const ids = [...new Set(r.batches.flatMap((b) => b.sessions.map((x) => x.id)))];
+    expect(await dump(w, ids)).toEqual(before);
+    await w.close();
+    expect(state(STORE_ID_KEY)).toBe(id);
+    expect(state(DERIVED_VERSION_KEY)).toBe(String(DERIVED_SCHEMA_VERSION));
+  });
+
+  it('refuses an automatic derived reset that would lose sessions; force resets', async () => {
+    const path = join(tmp(), 'blocked.db');
+    const s = await createSqliteStorage({ path });
+    await s.migrate();
+    const r = await replay(s, DEFAULT_CONTRACT_DATA_DIR, 'codex-subagent-compaction');
+    const codexFile = r.batches[0]?.file.fileId as number;
+    await s.ingest.markFileMissing(codexFile);
+    const lost = await s.ingest.derivedResetLoss();
+    expect(lost.length).toBeGreaterThan(0);
+    await s.close();
+    const db = new DatabaseSync(path);
+    db.prepare('UPDATE app_state SET value = ? WHERE key = ?').run('0', DERIVED_VERSION_KEY);
+    db.close();
+    const count = () => {
+      const d = new DatabaseSync(path, { readOnly: true });
+      try {
+        return Number((d.prepare('SELECT count(*) AS n FROM steps').get() as { n: number }).n);
+      } finally {
+        d.close();
+      }
+    };
+    const steps = count();
+    expect(steps).toBeGreaterThan(0);
+    for (const readOnly of [false, true]) {
+      const x = await createSqliteStorage({ path, readOnly });
+      const err = await x.migrate().catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(DerivedResetBlockedError);
+      expect((err as DerivedResetBlockedError).sessions).toEqual(lost);
+      await x.close();
+    }
+    expect(count()).toBe(steps);
+    const f = await createSqliteStorage({ path });
+    await f.migrate({ resetDerived: 'force' });
+    await f.close();
+    expect(count()).toBe(0);
+  });
+
+  it('a call still pending when its session has ended reads interrupted (derived on read)', async () => {
+    const path = join(tmp(), 'pending.db');
+    const s = await createSqliteStorage({ path });
+    await s.migrate();
+    await replay(s, DEFAULT_CONTRACT_DATA_DIR, 'claude-code-subagent');
+    const db = new DatabaseSync(path);
+    const c = db
+      .prepare(
+        'SELECT c.id, c.session_id, t.seq AS turn FROM tool_calls c JOIN turns t ON t.id = c.turn_id LIMIT 1',
+      )
+      .get() as { id: number; session_id: string; turn: number };
+    db.prepare("UPDATE tool_calls SET status = 'pending' WHERE id = ?").run(c.id);
+    const statusOf = async () => {
+      const d = await s.query.getTurnDetail(turnId(c.session_id as SessionId, c.turn));
+      return d.toolCalls.find((x) => x.status === 'pending' || x.status === 'interrupted')?.status;
+    };
+    for (const [session, call] of [
+      ['ended', 'interrupted'],
+      ['source_missing', 'interrupted'],
+      ['live', 'pending'],
+      ['idle', 'pending'],
+    ] as const) {
+      db.prepare('UPDATE sessions SET status = ? WHERE id = ?').run(session, c.session_id);
+      expect(await statusOf()).toBe(call);
+    }
+    db.close();
+    await s.close();
+  });
+
+  it('refuses a database whose derived schema version is newer than supported', async () => {
+    const path = join(tmp(), 'newer-derived.db');
+    const s = await createSqliteStorage({ path });
+    await s.migrate();
+    await s.close();
+    const db = new DatabaseSync(path);
+    db.prepare('UPDATE app_state SET value = ? WHERE key = ?').run(
+      String(DERIVED_SCHEMA_VERSION + 1),
+      DERIVED_VERSION_KEY,
+    );
+    db.close();
+    const w = await createSqliteStorage({ path });
+    await expect(w.migrate()).rejects.toBeInstanceOf(SchemaMismatchError);
+    await w.close();
   });
 
   it('opens a read-only connection next to the writer and sees committed data', async () => {

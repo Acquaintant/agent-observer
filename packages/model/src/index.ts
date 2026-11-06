@@ -1,5 +1,6 @@
 export * from './adapter';
 export * from './api';
+export * from './context-window';
 export * from './entities';
 export * from './events';
 export * from './ids';

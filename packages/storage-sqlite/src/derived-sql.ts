@@ -5,7 +5,7 @@
  */
 import { type Kysely, sql } from 'kysely';
 import type { Database } from './schema';
-import { blobReader, deleteDocs, indexToolCalls } from './search';
+import { type DocContext, deleteDocs, indexToolCalls } from './search';
 
 type Db = Kysely<Database>;
 
@@ -19,7 +19,12 @@ export async function sessionsOfFile(db: Db, fileId: number): Promise<string[]> 
 }
 
 /** Deletes rows derived from `fileId` at or after `from`; aggregates are recomputed after. */
-export async function truncateRows(db: Db, fileId: number, from: number): Promise<string[]> {
+export async function truncateRows(
+  db: Db,
+  fileId: number,
+  from: number,
+  ctx: DocContext,
+): Promise<string[]> {
   const sessions = await sessionsOfFile(db, fileId);
   if (sessions.length === 0) return sessions;
   const at = sql`raw_file_id = ${fileId} AND raw_offset >= ${from}`;
@@ -44,7 +49,7 @@ export async function truncateRows(db: Db, fileId: number, from: number): Promis
   await indexToolCalls(
     db,
     reset.rows.map((r) => r.id),
-    blobReader(db),
+    ctx,
   );
   await sql`UPDATE tool_calls SET output_block_id = NULL WHERE output_block_id IN (${doomedBlocks})`.execute(
     db,

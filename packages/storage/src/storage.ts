@@ -32,9 +32,18 @@ export interface Storage {
   readonly ingest: IngestRepository;
   readonly query: QueryRepository;
   readonly blobs: BlobStore;
-  /** Creates or upgrades the schema. Idempotent. Throws `SchemaMismatchError` (see errors). */
-  migrate(): Promise<void>;
+  /**
+   * Creates or upgrades the schema. Idempotent. Throws `SchemaMismatchError` (see errors).
+   * An older derived layer is reset automatically when `derivedResetLoss()` is empty; otherwise
+   * `DerivedResetBlockedError`, unless `resetDerived: 'force'` (design.md §5.4 step 6).
+   */
+  migrate(options?: MigrateOptions): Promise<void>;
   close(): Promise<void>;
+}
+
+export interface MigrateOptions {
+  /** `auto` (default): reset an older derived layer only when no session would be lost. */
+  resetDerived?: 'auto' | 'force';
 }
 
 /** Write side; used only by the single ingest writer. */
@@ -76,12 +85,25 @@ export interface IngestRepository {
    * the archive is empty, has a gap, or ends before `committed_offset` (design.md §5.4 step 6).
    */
   readRawArchive(fileId: number): Promise<Uint8Array | null>;
+  /**
+   * Drops the whole derived layer and resets every (non-superseded) file checkpoint for a full
+   * re-import; the archive layer and learned account values are kept (design.md §5.4 step 6).
+   * `migrate()` calls it when the stored derived schema version is older than the build's.
+   */
+  resetDerived(): Promise<void>;
+  /**
+   * Sessions a `resetDerived()` would lose: those with a non-superseded file whose source is gone
+   * (status `missing`, or the path no longer exists) and that has no complete raw archive.
+   * Read-only; works on a reader connection.
+   */
+  derivedResetLoss(): Promise<SessionId[]>;
   markFileMissing(fileId: number): Promise<void>;
   /**
    * Sets the liveness status (`live` / `idle` / `ended`) of sessions whose source files did not
    * change, e.g. when the agent process exits. Bumps the revision of every session whose status
    * actually changed and returns those changes. `pruned` sessions are left as they are: only new
-   * writes (a resume) or a rebuild leave that state (design.md §5.6).
+   * writes (a resume) or a rebuild leave that state (design.md §5.6). `source_missing` may also
+   * be set (e.g. on sessions a `--reset-derived` lost), even on placeholder rows.
    */
   setSessionStatus(sessionIds: SessionId[], status: SessionStatus): Promise<ChangeSet>;
   /**
@@ -111,6 +133,12 @@ export interface IngestRepository {
    * upgraded from schema 6; design.md §5.3). Idempotent; `done` once nothing is left.
    */
   backfillSearchIndex(maxRows: number): Promise<{ indexed: number; done: boolean }>;
+  /**
+   * Account values the server knows besides the store's (design.md §6): held in memory only,
+   * never written. Docs are masked with them from now on; `backfillSearchIndex` remasks docs
+   * written before (design.md §5.3).
+   */
+  setExtraPrivateValues(values: readonly string[]): void;
 }
 
 /** Read side; used by the HTTP server over a read-only connection. */

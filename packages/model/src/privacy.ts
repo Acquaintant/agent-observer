@@ -129,6 +129,13 @@ interface Edge {
   local: boolean;
 }
 
+/**
+ * String lengths that mean "cut at a cap" (code units): prompt previews, input summaries and hook
+ * previews (200), the first prompt (500), `PREVIEW_CHARS` (512), error text (2000), tool input
+ * in search docs (2048), search doc bodies (16 Ki) and Codex extra output (64 Ki).
+ */
+export const CUT_LENGTHS: readonly number[] = [200, 500, 512, 2000, 2048, 16 * 1024, 64 * 1024];
+
 /** Shortest cut-off piece of a value that is masked at a string end. */
 const EDGE_MIN = 8;
 /** Markers a cut string may end (start) with after (before) the piece. */
@@ -157,13 +164,16 @@ function maskEdges(text: string, edges: readonly Edge[], which: 'full' | 'local'
   for (const e of edges) {
     if (e.local !== (which === 'local')) continue;
     const v = e.value;
+    const at$ = v.indexOf('@');
     // A start of the value at the end.
     const mark = CUT_MARKS.find((m) => out.endsWith(m)) ?? '';
     const end = out.length - mark.length;
-    // A start of an e-mail that stops before the `@` is just (part of) its local part: that
-    // follows the local-part rules (word-bounded; not in identifiers), in the local pass.
-    const minStart = e.value.includes('@') && !e.local ? e.value.indexOf('@') + 1 : EDGE_MIN;
-    for (let k = Math.min(v.length - 1, end); k >= Math.max(EDGE_MIN, minStart); k--) {
+    // A cut local part alone is masked only where the string looks cut (a marker or a known cap
+    // length): `see jane.roe.d` mid-sentence is more likely another word. A start of an e-mail
+    // that stops before the `@` is such a local part, so it waits for the local pass.
+    const startOk = !e.local || mark !== '' || CUT_LENGTHS.includes(out.length);
+    const minStart = at$ >= 0 && !e.local ? at$ + 1 : EDGE_MIN;
+    for (let k = Math.min(v.length - 1, end); startOk && k >= Math.max(EDGE_MIN, minStart); k--) {
       const at = end - k;
       // Cheap first: the last character must be the piece's last one.
       if (!sameText(out[end - 1] ?? '', v[k - 1] ?? '', e.ci)) continue;
@@ -172,13 +182,15 @@ function maskEdges(text: string, edges: readonly Edge[], which: 'full' | 'local'
       out = `${out.slice(0, at)}${e.repl}${out.slice(end)}`;
       break;
     }
-    // An end of the value at the start.
+    // An end of the value at the start. For an e-mail it must reach back past the `@` into the
+    // local part (`e.dev@corp.example`): a bare domain (`corp.example…`) is not the address.
+    if (e.local) continue;
     const lead = CUT_MARKS.find((m) => out.startsWith(m)) ?? '';
     const start = lead.length;
-    for (let k = Math.min(v.length - 1, out.length - start); k >= EDGE_MIN; k--) {
+    const minEnd = at$ >= 0 ? v.length - at$ + 1 : EDGE_MIN;
+    for (let k = Math.min(v.length - 1, out.length - start); k >= Math.max(EDGE_MIN, minEnd); k--) {
       if (!sameText(out[start] ?? '', v[v.length - k] ?? '', e.ci)) continue;
       if (!sameText(out.slice(start, start + k), v.slice(v.length - k), e.ci)) continue;
-      if (e.local && /[A-Za-z]/.test(out[start + k] ?? '')) continue;
       out = `${out.slice(0, start)}${e.repl}${out.slice(start + k)}`;
       break;
     }

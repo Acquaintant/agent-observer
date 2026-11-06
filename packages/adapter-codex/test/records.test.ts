@@ -368,6 +368,34 @@ describe('codex records', () => {
     expect(events.at(-1)).toMatchObject({ type: 'turn/end', durationMs: 1234, ttftMs: 56 });
   });
 
+  it('image_generation_call completes from its item (no output record), or with its turn', () => {
+    const img = 'A'.repeat(4096);
+    const { events } = run([
+      meta(),
+      ev({ type: 'task_started', turn_id: 't1' }),
+      ri({ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'draw' }] }),
+      ri({
+        type: 'image_generation_call',
+        id: 'ig1',
+        status: 'completed',
+        revised_prompt: 'a cat',
+        result: img,
+      }),
+      ri({ type: 'image_generation_call', id: 'ig2', status: 'generating' }),
+      tur('r1', usage(50, 0, 5)),
+      ev({ type: 'task_complete', duration_ms: 10 }),
+    ]);
+    expect(types(events)).not.toContain('unknown');
+    const call = events.find((e) => e.type === 'tool/call' && e.nativeCallId === 'ig1');
+    expect(call).toMatchObject({ name: 'image_generation', input: { revised_prompt: 'a cat' } });
+    // The base64 image is never the call's input or text.
+    expect(JSON.stringify(events)).not.toContain(img);
+    const done = events.find((e) => e.type === 'tool/result' && e.nativeCallId === 'ig1');
+    expect(done).toMatchObject({ status: 'ok', output: '[image: 3 KiB]' });
+    const cut = events.find((e) => e.type === 'tool/result' && e.nativeCallId === 'ig2');
+    expect(cut).toMatchObject({ status: 'interrupted' });
+  });
+
   it('keeps output items buffered across flush for a live .jsonl, emits them for a finished .zst', () => {
     const lines = [
       meta(),

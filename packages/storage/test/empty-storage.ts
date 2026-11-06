@@ -21,6 +21,8 @@ export function createEmptyStorage(): Storage {
       commitBatch: unsupported,
       truncateDerived: unsupported,
       rebuildSession: unsupported,
+      resetDerived: unsupported,
+      derivedResetLoss: () => guard([]),
       readRawArchive: () => guard(null),
       markFileMissing: unsupported,
       setSessionStatus: unsupported,
@@ -28,6 +30,7 @@ export function createEmptyStorage(): Storage {
       putRawChunk: unsupported,
       prune: unsupported,
       backfillSearchIndex: () => guard({ indexed: 0, done: true }),
+      setExtraPrivateValues: () => {},
     },
     query: {
       listSessions: () => guard([]),

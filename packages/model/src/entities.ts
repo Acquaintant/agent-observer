@@ -51,6 +51,10 @@ export interface SessionStats {
   usage: Usage;
   peakContextTokens: number | null;
   lastContextTokens: number | null;
+  /**
+   * Window size in tokens. Codex records it; for Claude Code the store derives it on read from the
+   * model id and the peak (`claudeContextWindow`). `null` = unknown (shown as "–").
+   */
   contextWindow: number | null;
 }
 

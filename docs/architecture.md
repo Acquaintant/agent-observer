@@ -68,6 +68,8 @@ src/
   events.ts         ObsEvent 可辨识联合类型（按 type 区分）
   entities.ts       Session、Turn、Step、ContentBlock、ToolCall、HookRun、Compaction、ContextItem、RequestHeader
   usage.ts          Usage 和 token 的合并、求和工具函数
+  context-window.ts Claude 模型 ID → 上下文窗口大小的表（[1m] 后缀、观测值超过 200K 按 1M；design §7）
+  privacy.ts        账号字段、redactValues / maskEdges（截断切开的值）、CUT_LENGTHS（design §6）
   api.ts            server 与 web 共用的接口响应类型
   index.ts
 ```
@@ -153,11 +155,12 @@ src/
   batch.ts          IngestBatch：一批要写入的实体，加上文件检查点
   changes.ts        ChangeSet、Change
   retention.ts      RetentionPolicy、PruneReport、PrunedTree、DEFAULT_RETENTION_POLICY
-  errors.ts         StorageError、SchemaMismatchError、NotFoundError、SourceMissingError（reason：missing / archive_gap / no_archive）、InvalidArgumentError
+  errors.ts         StorageError、SchemaMismatchError、DerivedResetBlockedError（自动重置派生层会丢会话时）、NotFoundError、SourceMissingError（reason：missing / archive_gap / no_archive）、InvalidArgumentError
 contract/
   run-contract.ts   runStorageContract(makeStorage)：任何实现都调用这个函数注册同一套测试
   context.ts        ContractContext：每个用例拿到的新存储实例和 data/ 目录
-  lifecycle.spec.ts migrate 幂等、schema 不匹配、派生层重建
+  lifecycle.spec.ts migrate 幂等、三个仓储都在、重置派生层（resetDerived）后存档层不变且重新导入结果相同
+                    （拒绝外来或更新的库需要手工构造数据库文件，按实现各自测试：sqlite.test.ts）
   ingest.spec.ts    幂等写入（含搜索结果）、truncateDerived、rebuild、superseded、missing、prune（按天数、按 agent、按大小、dry run）
   query.spec.ts     列表、全文检索（过滤、分页、截断后删除文档、短词）、resync、会话树、曲线、压缩详情、第 N 步的上下文
   blobs.spec.ts     去重、压缩、清理未引用的 blob
@@ -183,13 +186,16 @@ src/
     0008_blob_ref_indexes.ts 所有 blob 引用列的部分索引（删除 blob 时的外键检查不再全表扫描）
     0009_search_compact.ts   search_docs 改为 detail=none 重建、search_doc_sigs（正文 hash），重新补索引
     0010_search_bodies.ts    search_bodies（每个文档的 hash，正文不能从行得到时存正文；替换 search_doc_sigs），重新补索引
+    0011_fk_indexes.ts       剩下几个外键列的部分索引（tool_calls.output_block_id、compactions.summary_block_id、context_items.block_id 等；删内容块时的外键检查不再全表扫描）
   schema.ts             Kysely 的数据库类型定义（表 → 列类型）
   ingest-repo.ts        IngestRepository 实现：commitBatch 在 BEGIN IMMEDIATE 事务里执行；raw_chunks 写入；
                         readRawArchive（从 0 连续覆盖时按存档本身的范围拼出原文）
+  derived-reset.ts      store_id、derived_schema_version；版本落后时 resetDerived（一个事务清空派生层、重置检查点，design §5.4.6；
+                        derivedResetLoss 非空时拒绝自动重置，DerivedResetBlockedError）
   derived-sql.ts        truncateDerived / rebuild 用的删除和统计重算（截断时：删除尾部记录产生的 context_items，
                         把被删除的压缩移出的条目恢复为在上下文中）
   query-repo.ts         QueryRepository 实现（含曲线、压缩详情、getContextAt、请求快照 diff、会话树、getRaw、lastChangeSeq）
-  search.ts             search_docs 的写入（indexBlocks / indexToolCalls / indexEndedPending / deleteDocs / optimizeIndex；hash 没变的不重写、批量 INSERT）、
+  search.ts             search_docs 的写入（indexBlocks / indexToolCalls / indexEndedPending / deleteDocs / optimizeIndex；按 DocContext 的账号值脱敏、hash 没变的不重写、批量 INSERT；remask 重新脱敏）、
                         分片补索引（backfill）、查询（trigram AND + 正文核对 / 对存的正文 LIKE、keyset 分页、片段）
   prune.ts              保留策略：按会话树清理、按大小从最旧的开始、回收 blob、incremental_vacuum、dry run 估计
   rows.ts               行 ↔ 实体映射
@@ -197,7 +203,8 @@ src/
   codec.ts              hex / sha256 / zstd 编解码
 test/
   contract.test.ts      runStorageContract(() => createSqliteStorage({ path: ':memory:' }))
-  sqlite.test.ts        文件数据库上的契约测试、权限、PRAGMA、拒绝外来或更新的数据库、从 v4 / v5 / v6 升级（v6 → 分片补索引、加 blob 引用索引）
+  sqlite.test.ts        文件数据库上的契约测试、权限、PRAGMA、拒绝外来或更新的数据库（含更新的派生层版本）、从 v4 / v5 / v6 升级（v6 → 分片补索引、加 blob 引用索引）、
+                        派生层版本落后时 migrate 重置（store_id 不变、读连接拒绝、游标 resync）、每个外键列都有索引、建索引时脱敏和重新脱敏
 ```
 
 ### 3.6 `packages/ingest`
@@ -212,9 +219,9 @@ src/
                     把保留的消息（按记录 uuid）解析成 keptRefs 和新 epoch 里的 kept 条目（规则见 design §3.1）
   stats.ts          会话统计的增量累加
   batcher.ts        按行数、字节数或时间切批（2000 行 / 8 MiB / 50 ms）
-  rebuild.ts        adapter_version 落后时逐个会话重建（coordinator 启动时的第一次扫描对 missing 文件走存档重建，失败的不在进程内重试）
-  retention.ts      Maintenance：启动后分片补全文索引、按 intervalHours 定时清理（都排进 coordinator 的写队列）
-  progress.ts       首次导入的进度
+  blobs.ts          大块内容进 blob 的规则（> 2 KiB 存 blob、行里留 512 字符预览）和 PendingBlob 的组装
+  retention.ts      Maintenance：启动后分片补全文索引并重新脱敏（账号值变化时 kick 重新开始）、按 intervalHours 定时清理（都排进 coordinator 的写队列）
+                    （adapter_version 落后时的逐个会话重建、启动时对 missing 文件的存档重建、首次导入进度都在 coordinator.ts / file-task.ts 里）
   worker.ts         worker_thread 入口：和主线程之间用带类型的消息通信；coalesceChanges 把 50 ms 内的 changes 合并成一条
 ```
 
@@ -238,7 +245,6 @@ src/
   account-sources.ts 账号来源（AccountSource）：config 的 privacy.extraValues，以及 ~/.claude.json 的 oauthAccount（mtime 变了才重读；刻意不读 ~/.codex/auth.json）；
                     并入内存中的掩码集合（每个轮询周期刷新）
   static.ts         生产模式下托管 web 的构建产物
-  routes/           （预留；M1 的路由都在 app.ts）
 ```
 
 
@@ -259,22 +265,24 @@ src/
     ContextCurve.tsx  上下文曲线：SVG 折线、压缩处的陡降标记、悬停十字线和提示、点击 / 刷选跳到该步、表格视图
     curve-geometry.ts 曲线的纯几何计算（有单元测试）
     Ledger.tsx  ledger-rows.ts  记录列表：Turn、Step、ToolCall、Compaction、HeaderChange 行（虚拟滚动）；
-                      被选中压缩遮蔽的步淡化显示；跳转时滚动到目标行
+                      被选中压缩遮蔽的步淡化显示；跳转时滚动到目标行；live 会话顶上的“跟随最新”开关
+    follow.ts         “跟随最新”：localStorage 偏好（try/catch，存储不可用时默认打开）、手动向上滚动时关掉的判断
     Inspector.tsx     详情面板：内容、usage、请求快照、"第 N 步的上下文"、原始 JSON
     ContextView.tsx   上下文条目列表、压缩详情的四个标签页（触发 / 被压掉的内容 / 摘要 / 前后对比）、HeaderDiff
     line-diff.ts      系统提示词的行 diff（纯函数，有单元测试）
     blocks.tsx        内容块、全文、原始 JSON 视图
     common.tsx  format.ts  徽章、"未记录"标记、token 和耗时格式化
-  state/            选中项、展开状态、跳转目标、遮蔽淡化（Zustand）；实时跟随开关在 M4
+  state/            选中项、展开状态、跳转目标、遮蔽淡化（Zustand）；跟随最新的开关是 Ledger 的本地状态 + localStorage
 ```
 
 ### 3.9 `apps/cli`
 
 ```
 src/
+  cli.ts            run(argv, io)：参数解析和各命令（测试在进程里调用）；main.ts 是可执行文件的包装
   main.ts           agent-observer [serve] [--port 3090] [--db <path>] [--no-open]
                     agent-observer ingest --once     只导入不起服务（调试用）
-                    agent-observer rebuild [<session>]
+                    agent-observer rebuild [<session>] [--reset-derived]（强制重置派生层，先报告会丢掉的会话数）
                     agent-observer prune [--dry-run]  按保留策略清理（真正执行时拿写锁）
                     agent-observer doctor            检查根目录、数据库、Node 版本、清理期限
 ```
@@ -304,7 +312,7 @@ src/
 - **worker 崩溃**：ingest-host 自动重启它，退避从 1 秒起每次翻倍、最多 30 秒；worker 正常运行满 60 秒后退避清零。因为检查点和数据在同一个事务里，重启后从上一个检查点继续。
 - **线程内回退**：找不到构建好的 worker 入口（`dist/ingest-worker.mjs`，例如直接从 TypeScript 源码运行测试）时，coordinator 在主线程里运行，行为相同。
 - **主线程和 worker 之间的消息**（带类型，定义在 `packages/ingest/src/worker.ts`）：
-  - 主线程 → worker：`start`、`scan`、`rebuild(sessionId)`、`prune(id, policy)`、`stop`
+  - 主线程 → worker：`start`、`scan`、`rebuild(sessionId)`、`prune(id, policy)`、`stop`、`private-values(values)`（server 的账号值，用来在建索引时脱敏；收到 `ready` 后先于 `start` 发送，worker 重启后重发，值变化时再发；只在 worker 内存里，从不落盘，见 design.md §5.3）
   - worker → 主线程：`ready`、`changes(ChangeSet，50 ms 合并、changes 为空)`、`progress`、`backfill(indexed, done)`、`pruned(id?, report | error)`、`error`、`stopped`
 
 ## 5. 关键流程
@@ -370,8 +378,21 @@ src/
 | M4 首版（每行一条 INSERT OR REPLACE、带位置的索引） | — / 38.2 s | 549.9 MB |
 | M4 第一轮修复（detail=none、按 hash 跳过、批量写、pending 调用不建文档） | 30.1 s / 33.8 s | 415.6 MB |
 | M4（另存不能从行得到的正文 `search_bodies`；会话结束时仍 pending 的调用也建文档） | 30.5 s / 31.5 s | 442.1 MB |
+| M5（建索引时脱敏、外键列补索引 0011；490 个文件，数据比上一行多约 1%） | 31.9 s / 34.5 s | 461.2 MB |
 
 只看 Codex（466 个文件）：M3 21.0 s、283.5 MB；M4 27.4 s、347.8 MB。`search_bodies` 约 23 MB（6.6 万个文档里 4.7 千个存了正文）。剩下的成本基本都是 FTS5 的 trigram 分词和写段（`search_docs_data` 约 48 MB，补全部索引约 5.6 s），和每个文档的长度上限（4 Ki 与 16 Ki 字符几乎一样）、合并参数关系不大。
+
+**建索引时脱敏的代价**（同一份数据）：导入时每个文档多做一次 `redactValues`，导入耗时在噪声范围内（上表 M5 一行；新增的 1.3 s 主要是多出来的数据）；因脱敏而存正文的文档从 42 个变为 98 个，`search_bodies` 只多了约 0.3 MB；0011 的外键索引约 9.2 MB（其中 `context_items_block_id` 8.8 MB）。重新脱敏（账号值集合变大；实测加一个在 3155 个文档里出现的值）：8 片、共 0.65 s，最长一片 214 ms，改写 3155 个文档；集合不变时每次启动只算一次 hash（约 60 ms），之后为 0。隐私扫描（`~/.claude.json` 的账号值只在内存里）：被截断的账号值剩余 0 个，FTS 里能按 trigram 找到账号值的文档 0 个。
+
+**重建（`agent-observer rebuild`，全部 490 个会话）**：
+
+| | 墙钟 | user / sys |
+|---|---|---|
+| M4（逐个会话删行；删 `content_blocks` 时外键检查全表扫描没有索引的 `context_items.block_id`、`tool_calls.output_block_id`、`compactions.summary_block_id`） | 1318 s | 510 s / 802 s |
+| 0011 补外键索引（仍逐个会话删行再导入） | 68.4 s | 62.8 s / 8.1 s |
+| 全量重建走派生层重置（一个事务清空派生表、重置检查点，再一次扫描导入） | 31.3 s | 28.9 s / 3.4 s |
+
+全量重建只在什么都不会丢时走重置：先扫描，每个文件都属于启用的来源、在配置的根目录下，源已不在的都是存档完整的 Claude 文件（否则仍逐个会话重建，无法重新导入的会话保留，design §5.4 第 6 步）。单独重置派生层在这份 461 MB 的副本上约 1.3 s，之后重新导入 32.6 s。`learnPrivate`（在原始字节里找账号键名）先用 7 个带引号的前缀预筛，命中才查 18 个键名：全量导入里这一步的 CPU 从约 9.6 s 降到约 3.0 s（CPU profile）。外键索引由测试保证：每个外键列都必须是某个索引的第一列。
 
 ## 8. 测试策略
 
@@ -381,7 +402,9 @@ src/
 | source | 在临时目录里模拟追加、半行写入、改写、迁移成 `.zst`、文件删除 |
 | ingest | 用内存 SQLite 跑端到端：导入 fixture → 断言实体树；分多次追加后的结果必须和一次性导入完全一致（幂等性） |
 | storage | 契约测试，任何实现都跑同一套 |
-| server | 用 Hono 的 `app.request()` 直接测路由，不起真实端口 |
-| web | 关键组件（曲线、压缩详情）做组件测试；M1 之后再加 Playwright 冒烟测试 |
+| server | 用 Hono 的 `app.request()` 直接测路由，不起真实端口；SSE、ingest worker 宿主、账号来源用临时目录和 fixture 起真实的 server |
+| cli | `apps/cli/test/cli.test.ts`：在进程里调用 `run(argv, io)`（`src/cli.ts`；`main.ts` 只是可执行文件的包装），临时 home 里放 fixture 的副本，跑 `ingest --once`（再跑一次不变）、`rebuild`（全部 / 单个会话，行数不变）、`prune --dry-run`（有可清理的会话、数据库字节不变）、`doctor`、用法错误的退出码；`cli-rebuild.test.ts`：活动状态的 Codex 源文件被删、Codex 来源被停用时全量重建都不丢数据，`rebuild --reset-derived` 先报告再重置，`ingest --once` 之后旧文档已重新脱敏 |
+| web | 纯函数单元测试（曲线几何、跳转、行 diff、跟随最新的偏好和滚动判断）；组件测试用 happy-dom（`apps/web` 的 devDependency，精确版本）：`*.dom.test.tsx` 用文件头的 `// @vitest-environment happy-dom` 切换环境，`src/testing/` 提供渲染（新的 QueryClient）和按路径应答的 `fetch` 桩、带类型的 API 数据。覆盖上下文曲线（折线、压缩标记、窗口线、窗口未知时不画）、压缩详情（四个标签页的内容、占上下文窗口的比例，窗口未知时为“–”）、检索页（按会话分组、跳转链接、按游标翻页、空查询不发请求） |
+| 浏览器冒烟（可选） | `pnpm build && pnpm smoke:browser`（`scripts/smoke-browser.ts`），不在默认的 `pnpm test` 里：临时 home 里放 fixture 副本，在空闲端口（从不用 3090）起 `agent-observer serve`，用本机的 Chrome / Chromium（`$CHROME` 或常见路径）headless 运行，通过 DevTools 协议（Node 自带的 WebSocket）打开会话列表、一个会话（曲线和记录列表）、它的压缩详情（四个标签页、前后对比）、检索并点开一条命中。选 CDP 脚本而不是 Playwright：不用下载浏览器、不加依赖，检查项一样；结束时停掉 server 和 Chrome、删掉临时目录 |
 
 **fixture**：`scripts/collect-fixtures.ts` 从本机会话中挑样本，用脱敏规则处理：文本内容替换为等长占位符；邮箱、主机名、git 远端、用户目录和 Claude 项目目录用编号的规范占位符；agent 定义的结构保留字段名和数字，用户内容（文件内容、自定义工具参数、工具打印的 JSON）连字段名和数字一起打乱；结构和 ID 的关联关系保持不变，然后放进 `fixtures/claude-code/`、`fixtures/codex/`。每个 fixture 配一份 `README` 说明它覆盖了什么场景（压缩、子 agent、hook、加密推理……）。

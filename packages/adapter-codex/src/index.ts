@@ -11,7 +11,7 @@ export { CodexParser } from './parser';
 export { codexUsage } from './rules';
 
 /** Incremented whenever parsing rules change; stale sessions are rebuilt (design.md §4.3). */
-export const ADAPTER_VERSION = 1;
+export const ADAPTER_VERSION = 3;
 
 export const codexAdapter: Adapter = {
   agent: 'codex',

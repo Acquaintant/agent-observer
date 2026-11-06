@@ -129,6 +129,10 @@ ToolCall {
   nativeCallId; name; kind: 'builtin' | 'mcp' | 'custom' | 'shell' | 'subagent';
   input; output: preview + blobRef;
   status: 'pending' | 'ok' | 'error' | 'denied' | 'interrupted';
+                                         // 没有结果就结束的调用：所在的轮以 interrupted / error 结束时（Codex 的 turn_aborted，
+                                         // Claude Code 没收尾的轮被下一个提示词关掉），组装器把它改为 interrupted（结束时间取轮结束），
+                                         // 之后迟到的结果照常补全；会话已结束（ended / source_missing / pruned）时仍是 pending 的
+                                         // 调用（不论在哪一轮，通常是最后一轮没收尾）读取时显示为 interrupted，会话恢复后又显示 pending
   exitCode?; durationMs?; subagentSessionId?;
   extra?: preview + blobRef;             // 结构化补充（Codex：exec 的命令 / 退出码 / 耗时 / 输出，apply_patch 的文件改动和 diff），JSON
 }
@@ -340,7 +344,7 @@ interface Redactor {                                         // 写入远端前�
 
 | 层 | 表 | 内容 |
 |---|---|---|
-| 元数据 | `schema_migrations`、`app_state` | 迁移记录、派生层版本、最后一条变化的序号 |
+| 元数据 | `schema_migrations`、`app_state` | 迁移记录；`store_id`（建库时写一次的随机 ID，重置派生层也不变）、`derived_schema_version`（派生层版本）、change_log 截断位置、学到的账号值、补索引和重新脱敏的进度 |
 | 存档 | `sources` | 两个来源（claude / codex）及各自的存档策略 |
 | 存档 | `files` | 每个源文件的导入进度：`committed_offset`、`resume_offset`、文件头 hash 和尾部指纹（用来发现改写）、`adapter_version`、状态（active / missing / superseded） |
 | 存档 | `blobs` | 按 sha256 去重的大块内容，zstd 压缩（能省 10% 以上才压缩） |
@@ -355,10 +359,12 @@ interface Redactor {                                         // 写入远端前�
 
 **大块内容**：不超过 2 KiB 的文本直接存在行里；更大的存进 `blobs`，行里只留 512 字符的预览。列表和树查询不会碰 `blobs`，详情面板点开时才去取。
 
-**全文检索**：`search_docs` 是 contentless 的 FTS5 表（`contentless_delete=1`，不存正文；`detail=none`，不存位置——体积约为带位置时的四分之一），rowid 为 `content_blocks.id` 或 `tool_calls.id + 2^40`；`search_bodies` 每个文档一行：正文的 48 位 hash，以及在正文不能从行本身得到时（blob 里取的开头、被截断的输入）存的正文。其余文档的正文就是行的内联列（内容块的 `text`；工具调用的名称、输入摘要、输入 JSON、输出预览，用换行连起来），查询时用 SQL 拼出来。所有查询路径都读这同一份正文。
+**全文检索**：`search_docs` 是 contentless 的 FTS5 表（`contentless_delete=1`，不存正文；`detail=none`，不存位置——体积约为带位置时的四分之一），rowid 为 `content_blocks.id` 或 `tool_calls.id + 2^40`；`search_bodies` 每个文档一行：正文的 48 位 hash，以及在正文不能从行本身得到时（blob 里取的开头、被截断的输入、替换了账号值的文本）存的正文。其余文档的正文就是行的内联列（内容块的 `text`；工具调用的名称、输入摘要、输入 JSON、输出预览，用换行连起来），查询时用 SQL 拼出来。所有查询路径都读这同一份正文。
 - 收录：除 `tool_use`、`tool_result`、`image` 之外的内容块（提示词、回复、推理摘要、附件等），带 replayed / encrypted 标记的和 `developer` 角色的（Codex 每轮注入的权限、沙箱、指令文本）不收；正文取完整文本，每个文档最多 16 Ki 个字符（blob 只取开头这么多）。工具调用收名称、输入摘要、输入 JSON（最多 2 KiB）和输出预览，只在结果（或结束状态）已知后写入，所以每个调用通常只写一次；会话还在进行时 `pending` 的调用没有文档，会话结束（`ended` / `source_missing`）时还是 `pending` 的调用也写入文档，以免永远搜不到。
+- **建索引时脱敏**：文档正文和 FTS 词元都来自脱敏后的文本。写文档时用整组账号值（store 学到的、本批新学到的、server 的 `privacy.extraValues` 和账号来源）对正文做 `redactValues`（工具调用的名称、输入摘要、输入、输出预览各自替换，所以在各自上限处被切开的值也能识别），所以索引里没有账号值，`[redacted:email]`、`redacted` 这些占位符可以搜到。server 的值通过 worker 消息通道（`private-values`，worker 启动 / 重启后先于 `start` 发送，值变化时再发）交给写入方，只在 worker 内存里，从不写入数据库或日志；`ingest --once` / `rebuild` 在进程里自己读账号来源。
+- **重新脱敏**：`app_state.search_mask` 记下索引所用那组值的 SHA-256（只有整组的 hash，不存任何值）。这组值变了（导入学到新值、server 传来新值）时，补索引的后台分片接着做重新脱敏：对每个值（以及邮箱本地部分、值的前 8 个和后 8 个字符，用来找被截断切开的值）在索引里按 rowid 顺序查候选，正文在整组值下会变的文档重写，每片最多 500 个候选、一个事务，片间让出写队列；全部查完记下新的 hash，之后不再有开销。`serve` 里由 worker 的维护任务做；`ingest --once` 和 `rebuild` 不启动维护任务，所以在退出前把补索引和重新脱敏一次做完（每片一个事务，和后台做法相同）。进度（每个探针的 rowid 游标）只在内存里，崩溃后从头再查一遍（幂等：已经重写的文档不再含这些 trigram）。值从配置里删掉时，已脱敏的文档保持脱敏（只多不少）。真实数据副本上的开销见 architecture.md §7。
 - 写入：每批的文档按 100 行一条 INSERT 批量写；hash 没变的文档（从 `resume_offset` 重新解析时再次 upsert 的行）不重写。删除只留下 tombstone（`deletemerge = 0`，删除本身不触发段重写），段在插入时照常合并；清理之后执行一次 `optimize`。
-- 查询：≥ 3 个字符的词拆成 trigram，用 FTS5 MATCH 查它们的 AND（每个词最多取 24 个）；索引没有位置，所以每个候选都在正文上按所有词（不区分大小写的子串；希腊字母词尾的 ς 和 σ 视为相同，和索引的大小写折叠一致）再核对一遍：在被收录的文本里，结果和带位置的索引一致。不收录的文本（`developer` 块、带 replayed / encrypted 标记的块、进行中会话里的 `pending` 调用）搜不到。短于 3 个字符的词（中文两字词等）同样在正文上核对；全部是短词时对 `search_bodies` 的正文做 LIKE——和索引是同一份文本（包括 blob 里超出预览的部分），所以两字词和 ≥ 3 字的词命中一致（例如某个三字词的命中都包含在它前两个字的命中里）。已知限制：SQLite 的 LIKE 只对 ASCII 不区分大小写，两字的非 ASCII 词（如西里尔字母）大小写不同时不会命中。片段也从同一份正文截取，不再读 blob。已 `pruned` 的会话两条路径都跳过。`"…"` 表示短语，最多 16 个词。片段（snippet）按命中位置从行的正文重新截取，和其他输出一样脱敏。
+- 查询：≥ 3 个字符的词拆成 trigram，用 FTS5 MATCH 查它们的 AND（每个词最多取 24 个）；索引没有位置，所以每个候选都在正文上按所有词（不区分大小写的子串；希腊字母词尾的 ς 和 σ 视为相同，和索引的大小写折叠一致）再核对一遍：在被收录的文本里，结果和带位置的索引一致。不收录的文本（`developer` 块、带 replayed / encrypted 标记的块、进行中会话里的 `pending` 调用）搜不到。短于 3 个字符的词（中文两字词等）同样在正文上核对；全部是短词时对 `search_bodies` 的正文做 LIKE——和索引是同一份文本（包括 blob 里超出预览的部分），所以两字词和 ≥ 3 字的词命中一致（例如某个三字词的命中都包含在它前两个字的命中里）。已知限制：SQLite 的 LIKE 只对 ASCII 不区分大小写，两字的非 ASCII 词（如西里尔字母）大小写不同时不会命中。片段也从同一份正文截取，不再读 blob。已 `pruned` 的会话两条路径都跳过。`"…"` 表示短语，最多 16 个词。片段（snippet）按命中位置从行的正文重新截取，和其他输出一样脱敏（查询时脱敏是第二层）。
 - 迁移 0007 在 `app_state`（键 `search_backfill`）记下需要补索引的 id 上限（0009 重建索引表时重新记下）；ingest worker 启动后分片（每片 500 行、一个事务，片间让出写队列）补齐，已 `pruned` 的会话跳过，补完删掉这个键；某一片失败时按 1 秒起翻倍、最多 5 分钟的间隔重试。补齐之前，老数据搜不到，`/api/status` 的 `ingest.searchBackfill` 显示进度。
 
 **存档策略**：
@@ -373,14 +379,20 @@ interface Redactor {                                         // 写入远端前�
 4. **事务**：每批最多约 2000 行、8 MiB 或 50 毫秒，放在一个 `BEGIN IMMEDIATE` 事务里：写 blob → 写 raw_chunks（仅 Claude）→ 写派生数据 → 累加会话统计 → 增加会话的 `revision` → 写 `change_log` → 更新文件检查点 → `COMMIT`。进程崩溃后从上一个检查点重新读即可。
 5. **文件改写、迁移、删除**：
    - 文件变小、文件头 hash 变了、或尾部指纹对不上：说明文件被改写，删除对应会话的派生数据，从头重新导入。
-   - Codex 把 `.jsonl` 改写成 `.jsonl.zst`，或挪到 `archived_sessions/`：按文件名里的线程 ID 归组，每个线程只导入一份——解压后最长的那份，一样长时优先 `.zst`、再优先 `archived_sessions/`；其余副本只计数（doctor 的"duplicate"），不登记。例外：修改时间在 5 分钟内（live）且比最长副本更新的 `.jsonl` 排第一——它是正在写的会话，前缀检查再决定追加还是重建；但它比最长副本短、而且字节正好是最长副本的前缀时，最长副本已经包含它的全部内容，仍以最长副本为主（否则界面会在它 live 的 5 分钟里少掉后面的 Step）。只有不是前缀（分叉了）或更长时，live 的 `.jsonl` 才排第一。同一次扫描里已按某个 stat 解码校验过的 `.zst` 不再重复解码。要被读的 `.zst`（新文件或 stat 变了）在还有别的副本时先完整解码一遍校验（解码失败、截断、长度和帧头不符都算坏），坏的标为 `error`（`last_error` 以 "not used:" 开头）并改用下一个副本，所以损坏或写了一半的 `.zst` 不会顶替健康的 `.jsonl`；stat 不变的坏文件之后直接跳过，不再解码。检查点转移前同样先校验新主副本。主副本换了文件时，把该线程已导入的旧文件（还在或已删除/挪走）标为 `superseded`，检查点转移到新文件，再按普通规则判断：内容前缀一致就当追加（例如恢复的会话写出比旧 `.zst` 更长的 `.jsonl`），不一致就重建。旧文件消失不会让会话变成 `source_missing`。
+   - Codex 把 `.jsonl` 改写成 `.jsonl.zst`，或挪到 `archived_sessions/`：按文件名里的线程 ID 归组，每个线程只导入一份——解压后最长的那份，一样长时优先 `.zst`、再优先 `archived_sessions/`；其余副本只计数（doctor 的"duplicate"），不登记。例外：修改时间在 5 分钟内（live）且比最长副本更新的 `.jsonl` 排第一——它是正在写的会话，前缀检查再决定追加还是重建；但它比最长副本短、而且字节正好是最长副本的前缀时，最长副本已经包含它的全部内容，仍以最长副本为主（否则界面会在它 live 的 5 分钟里少掉后面的 Step）。只有不是前缀（分叉了）或更长时，live 的 `.jsonl` 才排第一。同一次扫描里已按某个 stat 解码校验过的 `.zst` 不再重复解码。要被读的 `.zst`（新文件或 stat 变了）在还有别的副本时先完整解码一遍校验（解码失败、截断、长度和帧头不符都算坏），坏的标为 `error`（`last_error` 以 "not used:" 开头）并改用下一个副本，所以损坏或写了一半的 `.zst` 不会顶替健康的 `.jsonl`；stat 不变的坏文件之后直接跳过，不再解码。检查点转移前同样先校验新主副本。主副本换了文件时，把该线程已导入的旧文件（还在或已删除/挪走）标为 `superseded`，检查点转移到新文件，再按普通规则判断：内容前缀一致就当追加（例如恢复的会话写出比旧 `.zst` 更长的 `.jsonl`），不一致就重建。旧文件消失不会让会话变成 `source_missing`。例外：已导入的那份副本消失了，剩下的副本（解压后）比已提交的位置短（例如 `archived_sessions/` 里更早的、只到中途的副本）时，不转移检查点、不从短副本重建：派生数据原样保留，消失的文件按普通规则标为 `missing`，会话读作 `source_missing`，短副本不登记（每次扫描都这样判断：`.jsonl` 看 stat 大小，`.zst` 读帧头里的解压后长度；帧头没写长度的 `.zst` 解码一次，长度按（路径、大小、mtime）在 coordinator 的生命周期里缓存，不变就不再解码）；之后同样长或更长的副本（例如原文件）回来时照常接管。已知限制：工具确实把文件改写得更短（不是旧副本）时，也会这样保留旧的行；目前的出路是 `agent-observer rebuild --reset-derived`，它会丢掉这个会话（下次导入时按改写后的文件重新建立）。
    - Codex 的 live 判断：`.jsonl` 在 5 分钟内修改过算 live，`.zst` 一律算已结束。
    - 文件错误的清除：`/api/status` 的 `lastError` 只在这个文件干净地导入、或以"未变"跳过且它的状态不是 `error`（确实可读）之后才清除；坏的 `.zst` 是唯一副本时，每次扫描都以"未变"跳过，错误一直保留。
    - 同一会话里重复出现的 `response_id`（之后的轮里又出现）：写入时第二个起加 `#2`、`#3`……（按 `seq` 顺序，重新解析结果不变），不会撞唯一索引让整个文件进入 `error`。
    - 导入 worker 的内存上限：`resourceLimits` 为 `{ maxOldGenerationSizeMb: 384, maxYoungGenerationSizeMb: 32 }`；1.4 GB rollout 的首次全量导入整个进程的实测峰值约 560–650 MB RSS。worker 内存不足（`ERR_WORKER_OUT_OF_MEMORY`），或连续两次在同一个当前文件（进度里的 `current`）上崩溃时，这个文件按当时的 stat 隔离：下一个 worker 把它标为 `error`（`last_error` 为 "too large / crashed the ingest worker"），stat 变之前都跳过，进程重启后也不再重试——而不是无限地重启、再崩溃。扫描循环结束后（标记消失的文件、存档重建、同步状态之前）进度里的 `current` 先清空，所以这些阶段崩溃时不隔离任何文件。解除隔离：文件变化，或停掉 server 后运行 `agent-observer rebuild <session>`（主线程、不受 worker 内存上限）。
    - Claude 的文件被清理：标记为 `missing`，数据保留。标记为 `missing` 的文件重新出现时，先把它改回 `active`，再按上面的规则判断（变短了就重建）；只有会话的**其他** missing 文件才会阻止重建。
    - 被改写的文件，它的 `raw_chunks` 在重建的同一事务里删掉，之后从头重新存档。
-6. **规则升级**：启动时，`adapter_version` 低于当前版本的会话逐个重建，源文件重建每个会话一个事务；存档重建按下文的崩溃恢复设计；存档层（包括 `raw_chunks`）不动。派生层的表结构有不兼容的变化时，丢弃整个派生层后从源文件和 `raw_chunks` 重新导入，存档层保持不动。
+6. **规则升级**：启动时，`adapter_version` 低于当前版本的会话逐个重建，源文件重建每个会话一个事务；存档重建按下文的崩溃恢复设计；存档层（包括 `raw_chunks`）不动。派生层的表结构有不兼容的变化时（迁移提高 `DERIVED_SCHEMA_VERSION`），丢弃整个派生层后从源文件和 `raw_chunks` 重新导入，存档层保持不动：
+   - 写入方 `migrate()` 发现 `app_state.derived_schema_version` 低于当前版本时，先算重置会丢掉哪些会话（`derivedResetLoss()`：有非 superseded 的文件源已不在——状态为 `missing` 或路径已不存在——且没有完整原始存档的会话；Codex 不写存档，所以源文件已删除的 Codex 会话都算）。有这样的会话时**拒绝自动重置**，什么都不改，抛 `DerivedResetBlockedError`（带会话列表）：`serve` 和 `ingest --once` 不启动并给出提示（不兼容的派生层没法只读地继续用，所以不做只读模式）；`doctor` 的 `derived layer` 一项显示会丢掉的会话数；`agent-observer rebuild --reset-derived` 先打印会丢掉多少个会话（列出前 10 个 ID），再强制重置（`migrate({ resetDerived: 'force' })`）并重新导入；丢掉的会话如果因为还在的子 agent 留下一行（没有步骤的占位行），这一行标为 `source_missing`（不删：子会话的父链接要用它），界面显示源文件已删除的说明，而不是一个空的已结束会话。判断有没有完整存档只看 `raw_chunks` 的起止偏移，不解压。没有会丢的会话时自动重置：在**一个事务**里（外键检查在事务外临时关掉，整表删除走 SQLite 的快速路径）清空所有派生表（会话、轮、步、内容块、工具调用、hook、请求快照、压缩、上下文条目、全文索引、`search_bodies`、`change_log`）和描述它们的 `app_state` 键（补索引、optimize、`search_mask`），把所有非 superseded 文件的检查点清零（大小、指纹、偏移、`adapter_version` 0；`missing` 保持 `missing`，其余改回 `active`），再写入新版本。崩溃时要么还是旧数据和旧版本（下次启动再重置），要么是空的派生层和新版本。461 MB 的真实数据副本上这一步约 1.3 s。
+   - 之后的重新导入不阻塞：就是 worker 的普通扫描（源文件还在的从头导入）和启动时的存档重建（`missing` 且版本落后的 Claude 文件从 `raw_chunks` 重放），都按检查点逐批提交、崩溃后接着做。界面期间显示正在导入的进度。
+   - 保留：`sources`、`files`（身份）、`blobs`、`raw_chunks`、学到的账号值、`store_id`。源文件已删除的 Codex 会话没有原始存档，重置后不再存在（只有 `--reset-derived` 会这样做，见下）。
+   - SSE：`change_log` 的自增序号跳过一个，并把截断位置记到跳过的那个序号，所以重置前拿到的任何游标重连时都会 `resync`。
+   - 只读连接（HTTP server）看到旧版本时拒绝打开并提示先运行导入进程；版本比程序新时（`SchemaMismatchError`）写入方和只读方都拒绝。
+   - 全量 `agent-observer rebuild` 也可以走这条路径，条件是什么都不会丢：先扫描一遍（让 `missing` 是最新的），然后每个非 superseded 的文件都属于启用的来源、在配置的根目录下，并且 `derivedResetLoss()` 为空（源已不在的都是存档完整的 Claude 文件）。否则逐个会话重建：源文件已删除又没有完整存档的会话跳过并保留，被停用的来源和不在配置里的根目录下的会话不动。`rebuild --reset-derived` 不看这些条件，按上一条先报告再重置。
    - 源文件还在：从源文件重建。
    - 源文件已删除（Claude 会在 30 天后清理 transcript）：`raw_chunks` 从 0 连续覆盖到 `committed_offset` 时，从存档原文重新解析（`readRawArchive` + `rebuildSession(…, { fromArchive: true })`）；启动时（进程的第一次扫描）对 `missing` 且版本落后的文件自动这样做，rebuild 时也一样；失败的（会话, 适配器版本）在进程内记住，不再重试。文件保持 `missing`；会话从重放的第一批起就是 `source_missing`，会话摘要的 `adapterVersion` 取它所有文件（不含 superseded 文件）的最小值，所以重放没走完（崩溃或抛错）时会话读作版本落后。删除行（`rebuildSession`）和重放不在同一个事务里，所以按崩溃恢复设计：`rebuildSession` 把文件的 `adapter_version` 清零，重放的每一批也写 0，只有最后一批写当前版本——中途崩溃后文件仍是"`missing` 且版本落后"，下次启动从存档完整重放一遍（`readRawArchive` 按存档本身的范围读，不受已清零的 `committed_offset` 影响）。存档替代不了时抛 `SourceMissingError`，`reason` 说明原因（`archive_gap`：某个缺失文件的存档为空、有缺口或短于已提交位置，消息里写明并列出文件；`no_archive`：没有可重放的存档）。`ingest --once` 的 `rebuilt` 计数包括这些存档重建，失败的进 `errors`；`doctor` 列出版本落后、下次启动会从存档重建的文件数，以及无法重建的会话和原因。结果和源文件还在时的重建相同（子 agent 的 `.meta.json` 也不在时除外）。
    - 存档有缺口：仍然不重建（CLI `rebuild` 和规则升级都跳过，并给出明确提示），以免删掉无法再导入的数据。
@@ -397,7 +409,7 @@ interface Redactor {                                         // 写入远端前�
 写入事务提交后，worker 把本批的变化发给主线程（50 ms 内的多批合并成一条 `changes` 消息，只带会话和最大序号，不带变化明细），主线程的 SSE hub（`packages/server/src/sse.ts`）收到后读一次 `change_log` 的新条目，按会话折叠成一个 `change` 事件推给所有客户端，不定时轮询数据库。
 - 事件：`change`（`StreamChange`：`seq`，`sessions[]` 每项为会话 ID、revision、变化种类、涉及的轮 seq），`resync`（`StreamResync`），`progress`（`IngestProgress`，最多每秒 4 次，不带 id），以及每 15 秒一行注释心跳（同时补读没有通知的写入，例如标记文件缺失、rebuild）。负载只有 ID 和计数，照样按 §6 脱敏。
 - 事件 ID 就是 `change_log` 的序号。重连时按 `Last-Event-ID`（或 `?lastEventId=`）补发；太旧、已被清理，或比日志末尾还大（换了数据库）时发 `resync`；一次折叠涉及超过 200 个会话时也发 `resync`。
-- 已知限制：Codex 的一步要等它的 usage 记录到了才发出（§4.2），所以单独的 `function_call` 在输出到达之前不会产生变化事件，运行中的工具调用不能实时看到。
+- 已知限制：Codex 的一步要等它的 usage 记录到了才发出（§4.2），所以单独的 `function_call` 在输出到达之前不会产生变化事件，运行中的工具调用不能实时看到。提前发出（先把调用挂到还没结束的步上、usage 到了再补）没有做，因为这一步的边界在 usage 到达之前还没确定：`unknown` 时代的文件在第一条 usage 是 `token_count` 时要按工具输出的位置把缓冲拆成几步（§4.2 的 `#marks`），`tur` 时代的 usage 记录还可能被随后的 `compacted` 拿走、这一步因此不存在；提前写入的步和调用的 seq 会和一次性导入的结果不一致，幂等矩阵（分块追加、CRLF）就不再成立。要做到需要一个不进派生数据的"进行中"通道（例如只经 SSE 发的临时事件），留作后续。
 - 上限：每个客户端最多缓冲 256 帧，读得太慢、超出时清空缓冲、只发一个 `resync`；同时最多 32 个连接，再多的返回 503。重连落后超过 2 万条时直接 `resync`，不翻页补发。
 - 客户端：`change` 只让涉及会话的查询失效（列表最多每秒一次），`resync` 让所有查询失效；连接断开期间退回每 5 秒轮询，重连后刷新一次。实测从追加到事件约 0.2–0.3 秒。
 
@@ -452,10 +464,12 @@ interface Redactor {                                         // 写入远端前�
   - 配置 `privacy.extraValues: string[]`（`~/.agent-observer/config.json`，zod 校验：每条 4–500 个字符，最多 1000 条），用于不在任何账号字段里的值，例如在提示词里亲手写过的邮箱。
   - Claude 账号：`~/.claude.json`（可用 `privacy.claudeJsonPath` 改路径）里 `oauthAccount` 的 `emailAddress`、`accountUuid`、`organizationUuid`，用同样的原子拆分，文件其余内容解析后立即丢弃。不论启用了哪些来源都读，所以只导入 Codex 的库也会替换 Claude 的账号值。启动时读一次，之后每个轮询周期只 stat，mtime 变了才重读。文件不存在时静默跳过（`doctor` 显示 found/missing 和条数）；读取或解析失败（例如写了一半）时保留上一次的值、不更新记下的 mtime，下个周期重试。
   - **刻意不读 `~/.codex/auth.json`**：它存的是 OAuth / API token，为了替换一个邮箱去打开凭据文件不值得这份暴露面；任何代码路径都不打开它（有测试断言）。所以 Codex 的登录邮箱不会被自动识别——只导入 Codex 而正文里出现了这个邮箱时，要把它写进 `privacy.extraValues`，`doctor` 会提示这一点。Codex 的账号 id / user id 在记录的账号字段里，照常由导入学到。
-- 被截断切开的值也替换：字符串以某个值的开头（≥ 8 个字符，可在结尾的 `…` / `...` 之前）结束，或以某个值的结尾开始时，这一段同样换成 `[redacted:…]`（预览、截断的正文和搜索片段都会在值的中间切开；邮箱、UUID 按同样的大小写规则，邮箱本地部分还要求开放一侧是词边界）。只看字符串两端，所以正文中间碰巧和某个值开头一样的一串字符不受影响。
+- 被截断切开的值也替换（只看字符串两端，所以正文中间碰巧和某个值开头一样的一串字符不受影响；预览、截断的正文和搜索片段都会在值的中间切开）：
+  - 字符串以某个值的开头（≥ 8 个字符，可在结尾的 `…` / `...` 之前）结束：UUID 等账号值总是替换；邮箱要包括 `@`（`jdoeexample@gm`）。只有邮箱本地部分的开头（`jane.roe.d`）只在字符串看起来被截断时替换——以 `…` / `...` 结尾，或长度正好是代码里的某个截断上限（`CUT_LENGTHS`：200 提示词预览 / 输入摘要 / hook 预览，500 第一条提示词，512 `PREVIEW_CHARS`，2000 错误信息，2048 文档里的工具输入，16 Ki 文档正文，64 Ki Codex 额外输出）——并且开放一侧是词边界。
+  - 字符串以某个值的结尾开始（可在开头的 `…` / `...` 之后）：UUID 等账号值 ≥ 8 个字符就替换；邮箱要越过 `@` 至少包含本地部分的一个字符（`e.dev@corp.example`），只是域名（`gmail.com…`）不替换。
+  - 邮箱、UUID 不区分大小写，其他值区分，和整值的规则一样。
 - 读取这组值失败、且本进程还没成功读到过时，`/api/*` 返回 500（"privacy filter unavailable"），不输出未脱敏的数据。
-- 搜索（`/api/search` 和 `/api/sessions?q=`）**按脱敏后的文本匹配**：只匹配 API 会显示的内容。server 把当前这组值（导入学到的、`privacy.extraValues`、账号来源）放进 `SearchFilter.privateValues`；store 对每个候选（trigram 候选和短词 LIKE 的候选都一样）先用 `redactValues` 替换正文，再按所有词核对，片段也从替换后的正文截取。所以账号值的任何一段（`<johndo`、`e.com>`、`jo hn do`、混合大小写、短语）都不命中——那段文字显示为 `[redacted:email]` 等；跨越值边界的部分匹配也不命中，不能逐个字符试出值。新并入的值对下一次查询立即生效（不需要重建索引）。占位符本身（`[redacted`）搜不到，因为索引里是原文。
-  - 已知限制（本机时间侧信道）：结果不会泄露值，但响应时间和一页能填多满仍取决于原文索引（候选多少），在 127.0.0.1 上用脚本反复查询可能据此推测。彻底消除要在建索引时就脱敏、值的集合变化时重建索引，留作后续工作。
+- 搜索（`/api/search` 和 `/api/sessions?q=`）**按脱敏后的文本匹配**：只匹配 API 会显示的内容。server 把当前这组值（导入学到的、`privacy.extraValues`、账号来源）放进 `SearchFilter.privateValues`；store 对每个候选（trigram 候选和短词 LIKE 的候选都一样）先用 `redactValues` 替换正文，再按所有词核对，片段也从替换后的正文截取。所以账号值的任何一段（`<johndo`、`e.com>`、`jo hn do`、混合大小写、短语）都不命中——那段文字显示为 `[redacted:email]` 等；跨越值边界的部分匹配也不命中，不能逐个字符试出值。新并入的值对下一次查询立即生效。索引本身也是脱敏后的文本（§5.3），所以重新脱敏做完之后，账号值的一段不会成为候选，响应时间和一页能填多满也不再取决于值在哪里出现，这条侧信道就关闭了。从一个值被学到（导入学到、配置里新加、账号来源变化）到重新脱敏做完之间有一个短窗口：旧文档还带着这个值的 trigram，查询结果仍按脱敏后的正文核对所以不显示也不命中，但候选数和响应时间可能还和值有关；窗口长度就是重新脱敏所需的时间（真实数据副本上一个出现在 3155 个文档里的值约 0.65 s，architecture.md §7）。`serve` 在 worker 里后台做，`ingest --once` 和 `rebuild` 在退出前做完。查询时脱敏是第二层，覆盖这个窗口。
   - 预检只拒绝包含完整账号值或邮箱本地部分的查询（直接返回空结果）；`test`、`mail`、`.com`、`example` 这类普通词照常搜索，只找到它们在值以外的出现。
   - 每页最多核对 25 × 200 个候选；候选大多落在账号值里时，这一页可能少于 `limit` 条（甚至为空），但仍带 `nextCursor`（store 返回的 `continueCursor`，指向最后核对过的候选之后），继续翻页就能找到更早的真实命中；只有 `nextCursor` 为 `null` 才表示没有更多命中。
 - 解析时 Claude 适配器也会在渲染的附件文本里替换同一文件里已见到的值；无法识别的记录（含 `system/*`）先去掉账号字段、替换这些值再存成文本。
@@ -492,12 +506,12 @@ interface Redactor {                                         // 写入远端前�
 ```
 
 **压缩详情**分四个标签页：
-1. **触发**：自动还是手动，压缩前 token 数占上下文窗口的比例，耗时
+1. **触发**：自动还是手动，压缩前 token 数占上下文窗口的比例，耗时。窗口大小：Codex 取记录里的 `model_context_window`；Claude Code 的记录里没有，读取时按模型 ID 查一张小表（`packages/model/src/context-window.ts`，取最长前缀匹配，带日期的 ID 和 `us.anthropic.` 这类云厂商前缀也能匹配；Fable 5/5.1、Mythos 5.1、Opus 4.6–5.5、Sonnet 4.6/5/5.5、Haiku 5.5 为 1M，Haiku 4.5、Opus 4–4.5、Sonnet 4/4.5、Claude 3.x 为 200K）。1M 变体：模型 ID 带 `[1m]` 后缀即 1M；`context-1m` beta 请求头不进记录，所以观测到的上下文超过表中窗口（或未知模型超过 200K）时按 1M 算。查不到就显示“–”。按读取时推导，不需要重新导入
 2. **被压掉的内容**：被遮蔽的那段上下文，在记录列表中淡化显示，可以跳转
 3. **摘要**：Claude Code 显示摘要原文；Codex 标注"加密，未记录"；压缩提示词标注"未记录（v2 可补）"
 4. **前后对比**：两侧并排显示压缩前后的上下文，标出原样保留的内容，以及 token 的变化
 
-**实时模式**：会话还在运行时，新的步骤会自动追加到列表末尾，可以选择是否自动滚动。
+**实时模式**：会话还在运行时（状态 `live`），新的步骤会自动追加到列表末尾。记录列表顶上有“跟随最新”开关：打开时 SSE 带来的新行会滚动到可见处；手动向上滚动（离开末尾）会自动关掉。开关按浏览器记在 localStorage（读写都包在 try/catch 里，存储不可用时默认打开）。
 
 ## 8. 里程碑
 

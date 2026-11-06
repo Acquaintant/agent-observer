@@ -1,10 +1,11 @@
 /** Ledger (design.md §7): Turn / Step / ToolCall / Compaction / header-change rows, virtualized. */
 import type { Turn, TurnDetail } from '@agent-observer/model';
 import { useVirtualizer } from '@tanstack/react-virtual';
-import { type KeyboardEvent, useEffect, useMemo, useRef } from 'react';
+import { type KeyboardEvent, useEffect, useMemo, useRef, useState } from 'react';
 import { useTurnDetails, useTurnsOf } from '../api/client';
 import { useUi } from '../state/selection';
 import { Badge, ToolStatus } from './common';
+import { readFollow, scrolledAwayUp, writeFollow } from './follow';
 import { duration, shortModel, tokens, totalTokens, turnIdOf } from './format';
 import { buildRows, defaultExpanded, type LedgerRow } from './ledger-rows';
 
@@ -256,9 +257,15 @@ function RowView({ row }: { row: LedgerRow }) {
   }
 }
 
-export function Ledger({ rootId }: { rootId: string }) {
+export function Ledger({ rootId, live = false }: { rootId: string; live?: boolean }) {
   const rows = useLedgerRows(rootId);
   const parent = useRef<HTMLDivElement>(null);
+  const [follow, setFollowState] = useState(readFollow);
+  const setFollow = (on: boolean) => {
+    setFollowState(on);
+    writeFollow(on);
+  };
+  const lastTop = useRef(0);
   const v = useVirtualizer({
     count: rows.length,
     getScrollElement: () => parent.current,
@@ -284,50 +291,81 @@ export function Ledger({ rootId }: { rootId: string }) {
       setFocus(null);
     }
   }, [focus, rows, v, setFocus]);
+  // 跟随最新: keep the newest row in view while live rows arrive over SSE (design.md §7).
+  const lastKey = rows[rows.length - 1]?.key;
+  useEffect(() => {
+    if (!live || !follow || lastKey === undefined || focus) return;
+    v.scrollToIndex(rows.length - 1, { align: 'end' });
+  }, [live, follow, lastKey, rows.length, v, focus]);
+  const onScroll = () => {
+    const el = parent.current;
+    if (!el) return;
+    const now = { top: el.scrollTop, height: el.scrollHeight, client: el.clientHeight };
+    if (live && follow && scrolledAwayUp(lastTop.current, now)) setFollow(false);
+    lastTop.current = now.top;
+  };
   return (
-    <div ref={parent} className="h-full overflow-auto" role="tree" aria-label="session ledger">
-      <div style={{ height: v.getTotalSize(), position: 'relative' }}>
-        {v.getVirtualItems().map((item) => {
-          const row = rows[item.index];
-          if (!row) return null;
-          return (
-            <div
-              key={item.key}
-              style={{
-                position: 'absolute',
-                top: 0,
-                left: 0,
-                right: 0,
-                height: item.size,
-                transform: `translateY(${item.start}px)`,
-              }}
-            >
+    <div className="flex h-full flex-col">
+      {live ? (
+        <label className="flex shrink-0 items-center gap-1.5 border-b border-zinc-200 px-3 py-1 text-xs text-zinc-600 dark:border-zinc-800 dark:text-zinc-400">
+          <input
+            type="checkbox"
+            checked={follow}
+            onChange={(e) => setFollow(e.currentTarget.checked)}
+          />
+          跟随最新
+        </label>
+      ) : null}
+      <div
+        ref={parent}
+        className="min-h-0 flex-1 overflow-auto"
+        role="tree"
+        aria-label="session ledger"
+        onScroll={onScroll}
+      >
+        <div style={{ height: v.getTotalSize(), position: 'relative' }}>
+          {v.getVirtualItems().map((item) => {
+            const row = rows[item.index];
+            if (!row) return null;
+            return (
               <div
-                className={
-                  shade &&
-                  row.kind !== 'turn' &&
-                  'sessionId' in row &&
-                  row.sessionId === shade.sessionId &&
-                  epochOf(row, epochs) === shade.epoch
-                    ? 'h-full opacity-40'
-                    : 'h-full'
-                }
-                title={
-                  shade &&
-                  'sessionId' in row &&
-                  row.sessionId === shade.sessionId &&
-                  epochOf(row, epochs) === shade.epoch
-                    ? 'compacted away (shadowed)'
-                    : undefined
-                }
+                key={item.key}
+                style={{
+                  position: 'absolute',
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  height: item.size,
+                  transform: `translateY(${item.start}px)`,
+                }}
               >
-                <RowView row={row} />
+                <div
+                  className={
+                    shade &&
+                    row.kind !== 'turn' &&
+                    'sessionId' in row &&
+                    row.sessionId === shade.sessionId &&
+                    epochOf(row, epochs) === shade.epoch
+                      ? 'h-full opacity-40'
+                      : 'h-full'
+                  }
+                  title={
+                    shade &&
+                    'sessionId' in row &&
+                    row.sessionId === shade.sessionId &&
+                    epochOf(row, epochs) === shade.epoch
+                      ? 'compacted away (shadowed)'
+                      : undefined
+                  }
+                >
+                  <RowView row={row} />
+                </div>
               </div>
-            </div>
-          );
-        })}
+            );
+          })}
+        </div>
+        {rows.length === 0 ? <p className="p-4 text-sm text-zinc-500">No turns.</p> : null}
       </div>
-      {rows.length === 0 ? <p className="p-4 text-sm text-zinc-500">No turns.</p> : null}
     </div>
   );
 }

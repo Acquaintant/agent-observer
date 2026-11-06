@@ -1,6 +1,6 @@
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { emptySessionStats, type SessionId } from '@agent-observer/model';
+import { claudeContextWindow, emptySessionStats, type SessionId } from '@agent-observer/model';
 import { expect, it } from 'vitest';
 import { emptyBatch, type IngestBatch } from '../src/batch';
 import { NotFoundError, SourceMissingError } from '../src/errors';
@@ -13,9 +13,13 @@ const SUB = 'claude-code-subagent' as const;
 /** Session stats a single-pass ingest implies: summed deltas, last absolute values. */
 function expectedStats(batches: IngestBatch[], id: SessionId) {
   const s = emptySessionStats();
+  let agent: string | undefined;
+  let model: string | undefined;
   for (const b of batches) {
     for (const u of b.sessions) {
       if (u.id !== id) continue;
+      agent = u.agent;
+      if (u.model !== undefined) model = u.model;
       const d = u.statsDelta ?? {};
       s.turnCount += d.turnCount ?? 0;
       s.stepCount += d.stepCount ?? 0;
@@ -37,6 +41,9 @@ function expectedStats(batches: IngestBatch[], id: SessionId) {
       if (u.contextWindow !== undefined) s.contextWindow = u.contextWindow;
     }
   }
+  // Claude Code records no window: the store derives it from the model id (design.md §7)
+  if (s.contextWindow === null && agent === 'claude-code')
+    s.contextWindow = claudeContextWindow(model, s.peakContextTokens);
   return s;
 }
 
@@ -221,7 +228,12 @@ export function ingestSpecs(ctx: ContractContext, fixtures = true): void {
     await ctx.storage().ingest.rebuildSession(main);
     expect(await ctx.storage().query.getTurns(main)).toEqual([]);
     const s = await statsOf(ctx, main);
-    if (s) expect(s.stats).toEqual(emptySessionStats());
+    // the window is derived from the (kept) model id, not stored
+    if (s)
+      expect(s.stats).toEqual({
+        ...emptySessionStats(),
+        contextWindow: claudeContextWindow(s.model, null),
+      });
     const cp = (await ctx.storage().ingest.listFiles()).find((f) => f.fileId === fileId);
     expect(cp).toMatchObject({ committedOffset: 0, resumeOffset: 0, committedLine: 0 });
   });

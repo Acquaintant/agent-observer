@@ -15,7 +15,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { Coordinator, ingestFile } from '@agent-observer/ingest';
+import { Coordinator, DEFAULT_ADAPTERS, ingestFile } from '@agent-observer/ingest';
 import type {
   CompactionDetail,
   ContextCurve,
@@ -35,6 +35,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../src/app';
 import { ConfigError, parseConfig, resolveConfig } from '../src/config';
 import { containsPrivateValue, redactValues, scrubPrivate, stripPrivate } from '../src/privacy';
+
+const CLAUDE_VERSION = DEFAULT_ADAPTERS.find((a) => a.agent === 'claude-code')?.version;
 
 const FIXTURES = join(import.meta.dirname, '../../../fixtures/claude-code');
 const MAIN = '3edfb073-612d-47e8-bb06-e4dd942889a3';
@@ -651,7 +653,7 @@ describe('rebuild from the raw archive when the source is gone', () => {
       await cb2.scanOnce();
       await cb2.stop();
       const after = (await b.storage.ingest.listFiles())[0];
-      expect(after).toMatchObject({ status: 'missing', adapterVersion: 2 });
+      expect(after).toMatchObject({ status: 'missing', adapterVersion: CLAUDE_VERSION });
       const [sa, sb] = [await full(a.storage), await full(b.storage)];
       expect(sb).toEqual(sa);
       expect(sb.contexts.at(-1)?.items.length).toBeGreaterThan(100);
@@ -712,7 +714,7 @@ describe('rebuild from the raw archive when the source is gone', () => {
       expect(await full(b.storage)).toEqual(ref);
       expect((await b.storage.ingest.listFiles())[0]).toMatchObject({
         status: 'missing',
-        adapterVersion: 2,
+        adapterVersion: CLAUDE_VERSION,
       });
     } finally {
       await b.storage.close();
@@ -759,7 +761,7 @@ describe('rebuild from the raw archive when the source is gone', () => {
       const done = (await b.storage.query.listSessions({ rootsOnly: false }, { limit: 5 })).find(
         (s) => s.id === FULL,
       );
-      expect(done).toMatchObject({ adapterVersion: 2, status: 'source_missing' });
+      expect(done).toMatchObject({ adapterVersion: CLAUDE_VERSION, status: 'source_missing' });
     } finally {
       await b.storage.close();
     }

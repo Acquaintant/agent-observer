@@ -96,8 +96,13 @@ describe('redactValues: values cut off by truncation', () => {
       '[redacted:account] was the org',
     );
     expect(redactValues(`…${email.slice(6)} wrote`, values)).toBe('…[redacted:email] wrote');
-    // The bare local part, cut: word-bounded on its open side.
-    expect(redactValues('by jane.roe.d', values)).toBe('by [redacted:email]');
+    // The bare local part, cut: only where the string looks cut (a marker or a cap length),
+    // and word-bounded on its open side.
+    expect(redactValues('by jane.roe.d…', values)).toBe('by [redacted:email]…');
+    expect(redactValues('by jane.roe.d', values)).toBe('by jane.roe.d');
+    const capped = `${'y'.repeat(512 - 'by jane.roe.d'.length)}by jane.roe.d`;
+    expect(capped).toHaveLength(512);
+    expect(redactValues(capped, values).endsWith('by [redacted:email]')).toBe(true);
     // Letter-adjacent: another word, as for whole local parts.
     expect(redactValues('xjane.roe.d', values)).toBe('xjane.roe.d');
     // A cut e-mail inside an identifier keeps the id (no local-part masking there).
@@ -111,5 +116,20 @@ describe('redactValues: values cut off by truncation', () => {
     // Shorter than 8 characters at an end: kept.
     expect(redactValues(`build ${uuid.slice(0, 7)}`, values)).toBe(`build ${uuid.slice(0, 7)}`);
     expect(redactValues(`${email.slice(-7)} rocks`, values)).toBe(`${email.slice(-7)} rocks`);
+  });
+  it('reviewer examples: no bare domains, no mid-sentence local-part prefixes', async () => {
+    const { redactValues } = await import('../src/privacy');
+    const vs = ['jdoeexample@gmail.com', 'jane.roe.dev@corp.example'];
+    // A start of the string must reach past the `@` into the local part.
+    expect(redactValues('gmail.com… is a mail host', vs)).toBe('gmail.com… is a mail host');
+    expect(redactValues('…gmail.com is a mail host', vs)).toBe('…gmail.com is a mail host');
+    expect(redactValues('@corp.example handles it', vs)).toBe('@corp.example handles it');
+    expect(redactValues('e.dev@corp.example handles it', vs)).toBe('[redacted:email] handles it');
+    expect(redactValues('e@gmail.com wrote', vs)).toBe('[redacted:email] wrote');
+    // Local-part prefixes at the end only where the string looks cut.
+    expect(redactValues('run jdoeexamp', vs)).toBe('run jdoeexamp');
+    expect(redactValues('run jdoeexamp...', vs)).toBe('run [redacted:email]...');
+    // The address itself, cut after the `@`, is masked anywhere at the end.
+    expect(redactValues('mail jdoeexample@gm', vs)).toBe('mail [redacted:email]');
   });
 });

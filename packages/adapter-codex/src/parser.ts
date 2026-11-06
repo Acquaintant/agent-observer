@@ -128,6 +128,8 @@ export class CodexParser implements Parser {
   #openCalls: OpenCall[] = [];
   /** Web search ids seen (response_item web_search_call or item_completed WebSearch). */
   #webSearches = new Set<string>();
+  /** Image generations still running (no output record follows; see `#imageResult`). */
+  #generating = new Map<string, string | undefined>();
   /** A fork's inherited history, emitted once it is complete (an inherited `compacted` resets it). */
   #inheritedBlocks: { time: number; raw: RawRef; blocks: ContentBlockInput[] }[] = [];
   #extras = new Map<string, CallExtra>();
@@ -398,6 +400,11 @@ export class CodexParser implements Parser {
     status: 'completed' | 'interrupted' | 'error',
     p?: Obj,
   ): boolean {
+    // Image generations that never reported completion end with their turn.
+    for (const [callId, id] of this.#generating) {
+      this.#steps.defer(out, this.#result(callId, 'interrupted', '', id, at, raw));
+    }
+    this.#generating.clear();
     this.#steps.endTurn(out);
     if (!this.#inTurn && !this.#pendingTurn) return false;
     this.#ensureTurn(out);
@@ -746,6 +753,12 @@ export class CodexParser implements Parser {
       name = str(p.name) ?? 'unknown';
       text = str(p.input) ?? '';
       input = name === 'apply_patch' ? { patch: text } : { command: text };
+    } else if (type === 'image_generation_call') {
+      name = 'image_generation';
+      // `result` is the base64 image itself: never part of the input / text.
+      input =
+        str(p.revised_prompt) !== undefined ? { revised_prompt: str(p.revised_prompt) } : null;
+      text = JSON.stringify(input);
     } else {
       name = type === 'local_shell_call' ? 'local_shell' : type.replace(/_call$/, '');
       input = p.action ?? p.arguments ?? null;
@@ -782,6 +795,7 @@ export class CodexParser implements Parser {
     );
     this.#openCalls.push({ id: callId, name, text });
     if (this.#openCalls.length > 256) this.#openCalls.shift();
+    if (type === 'image_generation_call') this.#imageResult(callId, p, at, raw, out);
     // Web search has no separate output record: it is complete when logged (and does not end
     // the request: the model keeps generating).
     if (type === 'web_search_call') {
@@ -793,6 +807,31 @@ export class CodexParser implements Parser {
         this.#result(callId, str(p.status) === 'failed' ? 'error' : 'ok', '', str(p.id), at, raw),
       );
     }
+  }
+
+  /**
+   * Image generation has no output record either: the call item carries its end state and the
+   * image (`result`, base64). Complete it when the item says it is done; one still generating
+   * is completed as `interrupted` when its turn ends.
+   */
+  #imageResult(callId: string, p: Obj, at: number, raw: RawRef, out: ObsEvent[]): void {
+    const status = str(p.status);
+    if (status === 'in_progress' || status === 'generating') {
+      this.#generating.set(callId, str(p.id));
+      return;
+    }
+    this.#generating.delete(callId);
+    const image = str(p.result);
+    const output =
+      status === 'failed'
+        ? 'image generation failed'
+        : image !== undefined
+          ? `[image: ${Math.round((image.length * 3) / 4 / 1024)} KiB]`
+          : '[image]';
+    this.#steps.defer(
+      out,
+      this.#result(callId, status === 'failed' ? 'error' : 'ok', output, str(p.id), at, raw),
+    );
   }
 
   #toolOutput(p: Obj, at: number, raw: RawRef, out: ObsEvent[]): void {

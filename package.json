@@ -15,7 +15,8 @@
     "lint": "biome check . && node scripts/check-deps.ts",
     "lint:fix": "biome check --write .",
     "typecheck": "tsc -p tsconfig.json && tsc -p apps/web/tsconfig.json",
-    "collect-fixtures": "node scripts/collect-fixtures.ts"
+    "collect-fixtures": "node scripts/collect-fixtures.ts",
+    "smoke:browser": "node scripts/smoke-browser.ts"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.4",

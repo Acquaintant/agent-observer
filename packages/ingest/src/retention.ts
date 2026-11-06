@@ -37,6 +37,8 @@ export class Maintenance {
   #stopped = false;
   #backfilling: Promise<void> | null = null;
   #wake: (() => void) | null = null;
+  /** The backfill loop finished (`kick` restarts it). */
+  #idle = false;
 
   constructor(hooks: MaintenanceHooks, schedule?: RetentionSchedule) {
     this.#hooks = hooks;
@@ -82,6 +84,16 @@ export class Maintenance {
     });
   }
 
+  /**
+   * Runs the backfill loop again after it finished (the account-value set changed, so docs may
+   * need remasking). No-op while it is running or before `start`.
+   */
+  kick(): void {
+    if (this.#stopped || !this.#idle) return;
+    this.#idle = false;
+    this.#backfilling = this.#backfill();
+  }
+
   async #backfill(): Promise<void> {
     let indexed = 0;
     let failures = 0;
@@ -98,7 +110,10 @@ export class Maintenance {
       }
       indexed += r.indexed;
       if (r.indexed > 0 || r.done) this.#hooks.onBackfill?.({ indexed, done: r.done });
-      if (r.done) return;
+      if (r.done) {
+        this.#idle = true;
+        return;
+      }
       // Let watcher events in between slices.
       await this.#sleep(5);
     }

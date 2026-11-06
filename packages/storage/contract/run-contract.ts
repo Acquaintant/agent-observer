@@ -5,9 +5,9 @@
  *
  *   runStorageContract('sqlite', () => createSqliteStorage({ path: ':memory:' }));
  *
- * Each test gets a fresh, migrated store and closes it afterwards. Specs that need real ingest
- * behaviour are `it.todo` until the milestone that implements it (M1+); the empty-store
- * invariants run today against any implementation.
+ * Each test gets a fresh, migrated store and closes it afterwards. Specs that replay golden
+ * fixture data only run with `fixtures` (the default); the empty-store invariants run against
+ * any implementation, including test doubles that cannot store anything.
  */
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe } from 'vitest';

@@ -21,6 +21,23 @@ export class SchemaMismatchError extends StorageError {
   }
 }
 
+/**
+ * The derived layer is older than this build and must be reset (design.md §5.4 step 6), but the
+ * reset would lose sessions whose sources are gone and that have no complete raw archive (Codex
+ * keeps none). `migrate()` refuses instead of losing them silently; `migrate({ resetDerived:
+ * 'force' })` (`agent-observer rebuild --reset-derived`) resets anyway.
+ */
+export class DerivedResetBlockedError extends StorageError {
+  override readonly name: string = 'DerivedResetBlockedError';
+  readonly sessions: readonly string[];
+  constructor(sessions: readonly string[]) {
+    super(
+      `the derived layer must be rebuilt for this version, which would lose ${sessions.length} session(s) whose source files are gone without a complete raw archive; run \`agent-observer rebuild --reset-derived\` to reset anyway (those sessions are lost), or keep using the previous version`,
+    );
+    this.sessions = sessions;
+  }
+}
+
 /** A requested entity (session, turn, blob, header, …) does not exist. */
 export class NotFoundError extends StorageError {
   override readonly name: string = 'NotFoundError';

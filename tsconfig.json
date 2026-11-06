@@ -10,6 +10,7 @@
     "packages/*/test/**/*.ts",
     "packages/*/contract/**/*.ts",
     "apps/*/src/**/*.ts",
+    "apps/*/test/**/*.ts",
     "scripts/**/*.ts",
     "vitest.config.ts",
     "packages/*/tsdown.config.ts",

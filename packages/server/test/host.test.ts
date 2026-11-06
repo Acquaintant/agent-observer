@@ -8,6 +8,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   rmSync,
   symlinkSync,
   utimesSync,
@@ -257,5 +258,47 @@ parentPort.postMessage({ type: 'ready' });
     expect(errors.join()).toMatch(/exited with code 3; restarting/);
     await host.stop();
     expect(host.status.running).toBe(false);
+  });
+
+  it('sends the account values to the worker before start, and again after a restart', async () => {
+    const dir = tmp();
+    const log = join(dir, 'messages.log');
+    const marker = join(dir, 'crashed-once');
+    const entry = join(dir, 'worker.mjs');
+    // Logs every message type (and value count); crashes after its first start.
+    writeFileSync(
+      entry,
+      `import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
+import { parentPort, workerData } from 'node:worker_threads';
+parentPort.on('message', (m) => {
+  appendFileSync(${JSON.stringify(log)}, m.type + (m.values ? ':' + m.values.length : '') + '\\n');
+  if (m.type === 'start' && !existsSync(workerData.dbPath)) { writeFileSync(workerData.dbPath, ''); process.exit(3); }
+  if (m.type === 'stop') { parentPort.postMessage({ type: 'stopped' }); parentPort.close(); }
+});
+parentPort.postMessage({ type: 'ready' });
+`,
+    );
+    const host = new IngestHost({
+      dbPath: marker,
+      config: { roots: { claudeCode: [], codex: [] } },
+      mode: 'worker',
+      workerUrl: pathToFileURL(entry),
+      restartBaseMs: 10,
+    });
+    host.setPrivateValues(['a@b.example', 'acct-1']);
+    await host.start();
+    await until(() => host.status.restarts === 1 && host.status.running);
+    await until(() => readFileSync(log, 'utf8').split('\n').filter(Boolean).length >= 4);
+    host.setPrivateValues(['a@b.example', 'acct-1', 'new@b.example']);
+    await until(() => readFileSync(log, 'utf8').includes('private-values:3'));
+    await host.stop();
+    expect(readFileSync(log, 'utf8').split('\n').filter(Boolean)).toEqual([
+      'private-values:2',
+      'start',
+      'private-values:2',
+      'start',
+      'private-values:3',
+      'stop',
+    ]);
   });
 });

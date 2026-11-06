@@ -18,6 +18,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { Coordinator } from '@agent-observer/ingest';
 import type {
   CleanupReminder,
@@ -348,6 +349,39 @@ describe('SSE live updates (serve, in-thread ingest)', () => {
     const bad = await fetch(new URL('/api/search?q=needle&kind=x', srv.url));
     expect(bad.status).toBe(400);
     expect((await fetch(new URL('/api/search', srv.url))).status).toBe(400);
+  });
+
+  it("the writer masks search docs with the account sources' values (index time)", async () => {
+    const path = join(home, 'db', 'observer.db');
+    const db = new DatabaseSync(path, { readOnly: true });
+    try {
+      const n = (q: string) =>
+        (
+          db
+            .prepare(
+              `SELECT count(*) AS n FROM search_bodies g
+               LEFT JOIN content_blocks b ON b.id = g.rowid
+               WHERE lower(coalesce(g.body, b.text, '')) LIKE ?`,
+            )
+            .get(`%${q}%`) as { n: number }
+        ).n;
+      expect(n('secret.example')).toBe(0);
+      expect(n('zzq.private')).toBe(0);
+      expect(n('[redacted:email]')).toBeGreaterThan(0);
+      const fts = (q: string) =>
+        (
+          db.prepare('SELECT count(*) AS n FROM search_docs WHERE search_docs MATCH ?').get(q) as {
+            n: number;
+          }
+        ).n;
+      expect(fts('"zzq" AND "q.p" AND "riv"')).toBe(0);
+      expect(fts('"red" AND "act"')).toBeGreaterThan(0);
+    } finally {
+      db.close();
+    }
+    const get = async (q: string) =>
+      (await (await fetch(new URL(`/api/search?q=${q}`, srv.url))).json()) as SearchResponse;
+    expect((await get('redacted')).hits.length).toBeGreaterThan(0);
   });
 });
 

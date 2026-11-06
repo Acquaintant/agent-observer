@@ -2,6 +2,7 @@
  * Write side (design.md §5.1, §5.4). Every write runs in `BEGIN IMMEDIATE` on the single write
  * connection; a batch's rows, session stats, revision, change_log and checkpoint commit together.
  */
+import { existsSync } from 'node:fs';
 import {
   agentOf,
   type Change,
@@ -35,15 +36,27 @@ import { dropSessionRows, recomputeAggregates, truncateRows } from './derived-sq
 import { pruneStore } from './prune';
 import { type FileRow, fileFromRow, rawCols, summaryFromRow } from './rows';
 import type { Database } from './schema';
-import { backfill, blobReader, indexBlocks, indexEndedPending, indexToolCalls } from './search';
+import {
+  backfill,
+  docContext,
+  indexBlocks,
+  indexEndedPending,
+  indexToolCalls,
+  maskValues,
+  remask,
+} from './search';
 
 type Db = Kysely<Database>;
 
 /** change_log keeps roughly this many entries (design.md §5.5). */
 export const CHANGE_LOG_KEEP = 10_000;
 export const TRIMMED_KEY = 'change_log_trimmed_through';
+
+import { resetDerived } from './derived-reset';
 /** app_state key holding the learned account values (JSON array; never served). */
-export const PRIVATE_VALUES_KEY = 'private_values';
+import { PRIVATE_VALUES_KEY } from './search';
+
+export { PRIVATE_VALUES_KEY };
 
 function excluded(cols: readonly string[]) {
   return Object.fromEntries(cols.map((c) => [c, sql.ref(`excluded.${c}`)]));
@@ -55,6 +68,23 @@ function fileQuery(db: Db) {
     .innerJoin('sources', 'sources.id', 'files.source_id')
     .selectAll('files')
     .select(['sources.kind', 'sources.root_path']);
+}
+
+/**
+ * End of a raw archive that covers [0, end) without gaps and reaches `committed`, else null. The
+ * archive's own extent counts, not committed_offset: a rebuild resets that to 0 (and an
+ * interrupted one leaves a prefix), while the chunks still hold the whole file.
+ */
+function archiveEnd(
+  chunks: readonly { start_offset: number; end_offset: number }[],
+  committed: number,
+): number | null {
+  let end = 0;
+  for (const c of chunks) {
+    if (c.start_offset > end) return null; // gap
+    end = Math.max(end, c.end_offset);
+  }
+  return end === 0 || end < committed ? null : end;
 }
 
 /** Runs `fn` in a write transaction on the single connection. */
@@ -347,7 +377,12 @@ function sessionFingerprint(row: { revision: number }): string {
   );
 }
 
-async function writeRows(db: Db, b: IngestBatch, now: number): Promise<void> {
+async function writeRows(
+  db: Db,
+  b: IngestBatch,
+  now: number,
+  mask: readonly string[],
+): Promise<void> {
   const keys = new Keys(db);
   for (const blob of b.blobs) {
     keys.blobs.set(
@@ -832,16 +867,16 @@ async function writeRows(db: Db, b: IngestBatch, now: number): Promise<void> {
     const id = keys.blobs.get(blob.hash);
     if (id !== undefined) batchBytes.set(id, blob.bytes);
   }
-  const blob = blobReader(db, batchBytes);
-  await indexBlocks(db, blockIds, blob);
-  await indexToolCalls(db, toolIds, blob);
+  const ctx = docContext(db, mask, batchBytes);
+  await indexBlocks(db, blockIds, ctx);
+  await indexToolCalls(db, toolIds, ctx);
   // A session that ends with calls still pending: they get their docs now.
   await indexEndedPending(
     db,
     b.sessions
       .filter((x) => x.status === 'ended' || x.status === 'source_missing')
       .map((x) => x.id),
-    blob,
+    ctx,
   );
 }
 
@@ -1070,6 +1105,14 @@ async function changeSet(
 export class SqliteIngestRepository implements IngestRepository {
   readonly #db: Db;
   readonly #now: () => number;
+  /** The server's account values (design.md §6): in memory only, never written. */
+  #extra: readonly string[] = [];
+  /** Remask progress per probe (`remask`); restarts from scratch after a crash. */
+  readonly #remaskCursors = new Map<string, number>();
+
+  setExtraPrivateValues(values: readonly string[]): void {
+    this.#extra = [...values];
+  }
 
   constructor(db: Db, now: () => number = Date.now) {
     this.#db = db;
@@ -1143,8 +1186,15 @@ export class SqliteIngestRepository implements IngestRepository {
     const now = this.#now();
     return writeTx(this.#db, async (db) => {
       const touched = new Set<string>();
+      // Docs are written masked with every known account value, this batch's too (§5.3, §6).
+      const mask = await maskValues(db, this.#extra, batch.privateValues ?? []);
       if (batch.truncateFrom !== undefined) {
-        const s = await truncateRows(db, batch.file.fileId, batch.truncateFrom);
+        const s = await truncateRows(
+          db,
+          batch.file.fileId,
+          batch.truncateFrom,
+          docContext(db, mask),
+        );
         await recomputeAggregates(db, s);
       }
       const before = new Map<string, string>();
@@ -1156,7 +1206,7 @@ export class SqliteIngestRepository implements IngestRepository {
           .executeTakeFirst();
         if (row) before.set(s.id, sessionFingerprint(row));
       }
-      await writeRows(db, batch, now);
+      await writeRows(db, batch, now, mask);
       const own = new Set(batch.sessions.map((x) => x.id as string));
       const rerooted = await fixCodexRoots(db, [
         ...own,
@@ -1247,7 +1297,8 @@ export class SqliteIngestRepository implements IngestRepository {
 
   truncateDerived(fileId: number, fromOffset: number): Promise<void> {
     return writeTx(this.#db, async (db) => {
-      const s = await truncateRows(db, fileId, fromOffset);
+      const mask = await maskValues(db, this.#extra);
+      const s = await truncateRows(db, fileId, fromOffset, docContext(db, mask));
       await recomputeAggregates(db, s);
     });
   }
@@ -1265,14 +1316,8 @@ export class SqliteIngestRepository implements IngestRepository {
       .where('file_id', '=', fileId)
       .orderBy('start_offset')
       .execute();
-    // The archive's own extent, never committed_offset: a rebuild resets that to 0 (and an
-    // interrupted one leaves a prefix), while the chunks still hold the whole file.
-    let end = 0;
-    for (const c of chunks) {
-      if (c.start_offset > end) return null; // gap
-      end = Math.max(end, c.end_offset);
-    }
-    if (end === 0 || end < f.committed_offset) return null;
+    const end = archiveEnd(chunks, f.committed_offset);
+    if (end === null) return null;
     const out = new Uint8Array(end);
     let at = 0;
     for (const c of chunks) {
@@ -1283,6 +1328,45 @@ export class SqliteIngestRepository implements IngestRepository {
       at = c.end_offset;
     }
     return out;
+  }
+
+  resetDerived(): Promise<void> {
+    return resetDerived(this.#db);
+  }
+
+  async derivedResetLoss(): Promise<SessionId[]> {
+    const files = await this.#db
+      .selectFrom('files')
+      .innerJoin('sources', 'sources.id', 'files.source_id')
+      .select(['files.id', 'files.path', 'files.status', 'files.committed_offset', 'sources.kind'])
+      .where('files.status', '!=', 'superseded')
+      .execute();
+    const lost: number[] = [];
+    for (const f of files) {
+      const gone = f.status === 'missing' || !existsSync(f.path);
+      if (!gone) continue;
+      // Only Claude sources keep a raw archive; it must cover the file (offsets only, the
+      // same rule as readRawArchive, without decoding the chunks).
+      if (f.kind === 'claude-code') {
+        const chunks = await this.#db
+          .selectFrom('raw_chunks')
+          .select(['start_offset', 'end_offset'])
+          .where('file_id', '=', f.id)
+          .orderBy('start_offset')
+          .execute();
+        if (archiveEnd(chunks, f.committed_offset) !== null) continue;
+      }
+      lost.push(f.id);
+    }
+    if (lost.length === 0) return [];
+    const rows = await this.#db
+      .selectFrom('session_files')
+      .select('session_id')
+      .distinct()
+      .where('file_id', 'in', lost)
+      .orderBy('session_id')
+      .execute();
+    return rows.map((r) => r.session_id as SessionId);
   }
 
   rebuildSession(
@@ -1392,17 +1476,17 @@ export class SqliteIngestRepository implements IngestRepository {
     const now = this.#now();
     return writeTx(this.#db, async (db) => {
       if (sessionIds.length === 0) return changeSet(db, [], []);
-      const changed = (
-        await db
-          .selectFrom('sessions')
-          .select('id')
-          .where('id', 'in', sessionIds)
-          .where('status', '!=', status)
-          // Pruned stays pruned: only new writes (a resume) or a rebuild leave it (§5.6).
-          .where('status', '!=', 'pruned')
-          .where('adapter_version', '>', 0)
-          .execute()
-      ).map((r) => r.id);
+      let q = db
+        .selectFrom('sessions')
+        .select('id')
+        .where('id', 'in', sessionIds)
+        .where('status', '!=', status)
+        // Pruned stays pruned: only new writes (a resume) or a rebuild leave it (§5.6).
+        .where('status', '!=', 'pruned');
+      // Liveness is not set on rows still being (re)imported; `source_missing` is always true
+      // of a session whose sources are gone, including a placeholder row a subagent created.
+      if (status !== 'source_missing') q = q.where('adapter_version', '>', 0);
+      const changed = (await q.execute()).map((r) => r.id);
       if (changed.length === 0) return changeSet(db, [], []);
       await db
         .updateTable('sessions')
@@ -1410,7 +1494,7 @@ export class SqliteIngestRepository implements IngestRepository {
         .where('id', 'in', changed)
         .execute();
       if (status === 'ended' || status === 'source_missing') {
-        await indexEndedPending(db, changed, blobReader(db));
+        await indexEndedPending(db, changed, docContext(db, await maskValues(db, this.#extra)));
       }
       const entries = [];
       for (const id of changed) {
@@ -1497,6 +1581,13 @@ export class SqliteIngestRepository implements IngestRepository {
   }
 
   backfillSearchIndex(maxRows: number): Promise<{ indexed: number; done: boolean }> {
-    return writeTx(this.#db, (db) => backfill(db, maxRows));
+    return writeTx(this.#db, async (db) => {
+      const mask = await maskValues(db, this.#extra);
+      const r = await backfill(db, maxRows, mask);
+      if (!r.done) return r;
+      // Then docs written before the account-value set last changed (design.md §5.3).
+      const m = await remask(db, mask, this.#remaskCursors, maxRows);
+      return { indexed: r.indexed + m.indexed, done: m.done };
+    });
   }
 }

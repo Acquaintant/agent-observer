@@ -199,7 +199,11 @@ export function SessionView({ sessionId, jump }: { sessionId: string; jump?: Jum
       {tab === 'ledger' ? (
         <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
           <div className="min-h-0 border-r border-zinc-200 dark:border-zinc-800">
-            <Ledger key={node.session.id} rootId={node.session.id} />
+            <Ledger
+              key={node.session.id}
+              rootId={node.session.id}
+              live={node.session.status === 'live'}
+            />
           </div>
           <div className="min-h-0">
             <Inspector />

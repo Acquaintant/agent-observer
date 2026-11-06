@@ -357,3 +357,15 @@ describe('coordinator', () => {
     rmSync(sessionsDir, { recursive: true, force: true });
   });
 });
+
+describe('learnPrivate prefilter', () => {
+  it('every private key starts with one of the quoted prefixes', async () => {
+    const { PRIVATE_KEYS } = await import('@agent-observer/model');
+    const { PRIVATE_PREFIXES } = await import('../src/file-task');
+    for (const k of PRIVATE_KEYS)
+      expect(
+        PRIVATE_PREFIXES.some((p) => `"${k}"`.startsWith(p)),
+        k,
+      ).toBe(true);
+  });
+});

@@ -15,6 +15,7 @@ import {
   SourceWatcher,
   statFile,
   statUnchanged,
+  zstdContentSize,
   zstdValidate,
 } from '@agent-observer/source';
 import {
@@ -118,6 +119,10 @@ export class Coordinator {
   #queuedScan: Promise<ScanReport> | null = null;
   /** The startup check for outdated sessions with missing sources ran (`#rebuildStaleMissing`). */
   #archiveChecked = false;
+  /** Codex copies not used this scan because they are shorter than what was imported. */
+  #held = new Set<string>();
+  /** Decoded lengths of `.zst` copies without a content size (see `#lengthOf`). */
+  readonly #decodedLength = new Map<string, { key: string; len: number }>();
   /** `<session>@<adapter version>` archive rebuilds that failed in this process. */
   readonly #archiveFailed = new Set<string>();
 
@@ -137,6 +142,15 @@ export class Coordinator {
       },
       opts.retention,
     );
+  }
+
+  /**
+   * The server's account values (design.md §6; in memory only): docs are masked with them, and
+   * docs written before are remasked in the background.
+   */
+  setPrivateValues(values: readonly string[]): void {
+    this.#opts.repo.setExtraPrivateValues(values);
+    this.#maintenance.kick();
   }
 
   /**
@@ -293,7 +307,7 @@ export class Coordinator {
    * superseded by the primary, which inherits its checkpoint. The file task then appends when
    * the primary extends the committed prefix, or rebuilds the session when it does not.
    */
-  async #supersedeCopies(primary: DiscoveredFile): Promise<void> {
+  async #supersedeCopies(primary: DiscoveredFile): Promise<'held' | undefined> {
     const repo = this.#opts.repo;
     const cur = await repo.getFileCheckpoint(primary.path);
     if (cur && cur.status !== 'superseded' && cur.committedOffset > 0) return;
@@ -312,6 +326,17 @@ export class Coordinator {
       (cp) => cp.path !== primary.path && cp.status !== 'superseded' && cp.committedOffset > 0,
     );
     if (ingested.length === 0) return;
+    // The ingested copy is gone and what is left is shorter than what was already imported
+    // (e.g. an older copy in archived_sessions): keep the derived rows instead of rebuilding
+    // from less. The gone file is then marked missing (the session reads `source_missing`);
+    // when a copy at least as long reappears it takes over as usual (design.md §5.4 step 5).
+    const best = ingested.reduce((a, b) => (b.committedOffset > a.committedOffset ? b : a));
+    if (!(await statFile(best.path))) {
+      // Checked before decoding for validity: a held copy is not read again while its stat
+      // stays the same (a corrupt one is left to the usual check below).
+      const len = await this.#lengthOf(primary).catch(() => null);
+      if (len !== null && len < best.committedOffset) return 'held';
+    }
     // Never move the checkpoint onto a copy that does not decode.
     if (primary.codec === 'zstd' && !(await this.#zstdUsable(primary))) return;
     this.#codexFiles = null;
@@ -336,11 +361,33 @@ export class Coordinator {
     }
   }
 
+  /**
+   * Decompressed length of a copy: the stat size of a `.jsonl`, the header's content size of a
+   * `.zst`, or (no size in the header) a full decode, cached by (path, size, mtime) for the life
+   * of the coordinator so a held copy is not decoded again on every scan.
+   */
+  async #lengthOf(f: DiscoveredFile): Promise<number> {
+    const st = await statFile(f.path);
+    if (!st) return 0;
+    if (f.codec !== 'zstd') return st.size;
+    const declared = await zstdContentSize(f.path);
+    if (declared !== null) return declared;
+    const key = `${st.size}:${st.mtimeMs}`;
+    const hit = this.#decodedLength.get(f.path);
+    if (hit?.key === key) return hit.len;
+    const len = await zstdValidate(f.path);
+    this.#decodedLength.set(f.path, { key, len });
+    return len;
+  }
+
   async #ingest(file: DiscoveredFile): Promise<FileTaskResult> {
     const q = await this.#quarantined(file);
     if (q) return q;
     if (file.agent === 'codex') {
-      await this.#supersedeCopies(file);
+      if ((await this.#supersedeCopies(file)) === 'held') {
+        this.#held.add(file.path);
+        return { outcome: 'unchanged', batches: 0, lines: 0 };
+      }
       const st = await statFile(file.path);
       if (st) this.#mtimes.set(file.path, st.mtimeMs);
     }
@@ -409,6 +456,7 @@ export class Coordinator {
       await this.#refreshLive();
       this.#codexFiles = null;
       this.#validated = new Map();
+      this.#held = new Set();
       const files = await this.#discover();
       const withTime = await Promise.all(
         files.map(async (f) => ({ f, mtime: (await statFile(f.path))?.mtimeMs ?? 0 })),
@@ -436,7 +484,8 @@ export class Coordinator {
       await this.#markVanished(new Set(files.map((f) => f.path)));
       // At startup only (the first scan of this process); `rebuild` covers explicit requests.
       const archiveRebuilt = this.#archiveChecked ? 0 : await this.#rebuildStaleMissing();
-      await this.#syncStatuses(files);
+      // A held shorter copy does not speak for the session's liveness (it stays source_missing).
+      await this.#syncStatuses(files.filter((f) => !this.#held.has(f.path)));
       this.#opts.onProgress?.({ phase: 'idle', filesDone: done, filesTotal: total });
       return { files: total, results, archiveRebuilt };
     });

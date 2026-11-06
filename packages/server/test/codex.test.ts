@@ -15,7 +15,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { zstdCompressSync } from 'node:zlib';
+import { constants as zlibConstants, zstdCompressSync } from 'node:zlib';
 import { Coordinator } from '@agent-observer/ingest';
 import type { SessionId } from '@agent-observer/model';
 import { dump } from '@agent-observer/storage/contract';
@@ -170,6 +170,52 @@ describe('Codex sources', () => {
     const r = await runIngestOnce(cfg);
     expect(r.errors).toEqual([]);
     expect(r.outcomes.rebuilt).toBe(1);
+  });
+
+  it('the imported copy is deleted and only a shorter copy is left: rows kept, source_missing, resumed when it returns', async () => {
+    const { home, archived, cfg } = setup();
+    await runIngestOnce(cfg);
+    const full = await snapshot(cfg);
+    const plain = join(home, DAY, PARENT_FILE);
+    const bytes = readFileSync(plain);
+    // An older, shorter copy in archived_sessions (a strict prefix), then the primary goes.
+    const head = bytes.toString('utf8').split('\n').slice(0, 20).join('\n');
+    for (const [name, data] of [
+      [PARENT_FILE, Buffer.from(`${head}\n`)],
+      [`${PARENT_FILE}.zst`, zstdCompressSync(Buffer.from(`${head}\n`))],
+      // no content size in the frame header: decoded once, then cached by (path, size, mtime)
+      [
+        `${PARENT_FILE}.zst`,
+        zstdCompressSync(Buffer.from(`${head}\n`), {
+          params: { [zlibConstants.ZSTD_c_contentSizeFlag]: 0 },
+        }),
+      ],
+    ] as const) {
+      const copy = join(archived, name);
+      writeFileSync(copy, data);
+      renameSync(plain, `${plain}.away`);
+      const r = await runIngestOnce(cfg);
+      expect(r.errors).toEqual([]);
+      expect(r.outcomes.rebuilt ?? 0).toBe(0);
+      const s = await snapshot(cfg);
+      expect(s.dump).toEqual(full.dump);
+      const parent = await createSqliteStorage({ path: cfg.dbPath, readOnly: true });
+      const sum = (await parent.query.listSessions({}, { limit: 50 })).find((x) => x.id === PARENT);
+      await parent.close();
+      expect(sum?.status).toBe('source_missing');
+      expect(s.files.find((f) => f.name === PARENT_FILE && f.status === 'missing')).toBeDefined();
+      // the shorter copy is not registered (it never took the checkpoint)
+      expect(s.files).toHaveLength(full.files.length);
+      // a second scan changes nothing
+      await runIngestOnce(cfg);
+      expect((await snapshot(cfg)).dump).toEqual(full.dump);
+      // the full copy comes back: normal again
+      renameSync(`${plain}.away`, plain);
+      const back = await runIngestOnce(cfg);
+      expect(back.errors).toEqual([]);
+      expect((await snapshot(cfg)).dump).toEqual(full.dump);
+      rmSync(copy);
+    }
   });
 
   // Lifecycle cases with a restart (a new coordinator: `runIngestOnce`) between steps.

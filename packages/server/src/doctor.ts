@@ -13,6 +13,7 @@ import {
   discoverCodex,
   pickCodexPrimaries,
 } from '@agent-observer/source';
+import { DerivedResetBlockedError } from '@agent-observer/storage';
 import { accountSources, learnAccountValues } from './account-sources';
 import { cleanupReminder, cleanupSettingsPaths, readCleanupPeriod } from './cleanup';
 import { LISTEN_HOST, type ResolvedConfig } from './config';
@@ -125,7 +126,23 @@ export async function runDoctor(config: ResolvedConfig): Promise<DoctorCheck[]> 
     try {
       const s = await openStorage(config, { readOnly: true });
       try {
-        await s.migrate();
+        try {
+          await s.migrate();
+        } catch (e) {
+          if (!(e instanceof DerivedResetBlockedError)) throw e;
+          out.push({
+            name: 'derived layer',
+            status: 'fail',
+            detail: `needs a reset for this version that would lose ${e.sessions.length} session(s) (sources gone without a complete raw archive); serve and ingest refuse to start — run \`agent-observer rebuild --reset-derived\` to reset anyway`,
+          });
+          throw e;
+        }
+        const lost = await s.ingest.derivedResetLoss();
+        out.push({
+          name: 'derived layer',
+          status: 'ok',
+          detail: `current; a reset (\`rebuild --reset-derived\`, or an incompatible upgrade, which then waits for that command) would lose ${lost.length} session(s) whose sources are gone without a complete raw archive`,
+        });
         const files = await s.ingest.listFiles();
         const errors = files.filter((f) => f.status === 'error');
         const sessions = await s.query.listSessions({ rootsOnly: false }, { limit: 500 });
@@ -220,7 +237,9 @@ export async function runDoctor(config: ResolvedConfig): Promise<DoctorCheck[]> 
         await s.close();
       }
     } catch (e) {
-      out.push({ name: 'database', status: 'fail', detail: (e as Error).message });
+      // A blocked derived reset is reported once, under "derived layer".
+      if (!(e instanceof DerivedResetBlockedError))
+        out.push({ name: 'database', status: 'fail', detail: (e as Error).message });
     }
   }
   out.push({

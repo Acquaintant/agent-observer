@@ -178,9 +178,26 @@ function newState(
 
 const PRIVATE_NEEDLES: readonly Buffer[] = [...PRIVATE_KEYS].map((k) => Buffer.from(`"${k}"`));
 
+/**
+ * Quoted prefixes that every private key starts with (checked by a test): 7 scans of a chunk
+ * instead of 18 for the common case where none occurs; `"user` alone would match every
+ * `"role":"user"`, hence `"userE` / `"user_e`.
+ */
+export const PRIVATE_PREFIXES: readonly string[] = [
+  '"creator',
+  '"organization',
+  '"account',
+  '"email',
+  '"userE',
+  '"user_e',
+  '"oauth',
+];
+const PREFIX_NEEDLES: readonly Buffer[] = PRIVATE_PREFIXES.map((p) => Buffer.from(p));
+
 /** Learns account values from records whose bytes mention a private key (design.md §6). */
 function learnPrivate(state: FileState, chunk: LineChunk): void {
   const buf = Buffer.from(chunk.bytes.buffer, chunk.bytes.byteOffset, chunk.bytes.byteLength);
+  if (!PREFIX_NEEDLES.some((n) => buf.includes(n))) return;
   if (!PRIVATE_NEEDLES.some((n) => buf.includes(n))) return;
   for (const r of chunk.records) {
     if (r.json !== undefined) privateValues(r.json, state.privateValues);

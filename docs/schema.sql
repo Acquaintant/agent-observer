@@ -25,7 +25,7 @@ CREATE TABLE schema_migrations(
   applied_at INTEGER NOT NULL
 ) STRICT;
 
-CREATE TABLE app_state(  -- store_id, derived_schema_version, private_values, change_log_trimmed_through, search_backfill, search_optimize
+CREATE TABLE app_state(  -- store_id（建库时写一次的随机 UUID）, derived_schema_version（派生层版本；低于 DERIVED_SCHEMA_VERSION 时 migrate 清空派生层并重置检查点，design.md §5.4 第 6 步；没有这个键的旧库按 1）, private_values, change_log_trimmed_through, search_backfill, search_optimize, search_mask（索引所用账号值集合的 SHA-256）
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
 ) STRICT;
@@ -357,6 +357,14 @@ CREATE INDEX hook_runs_stdout_blob_id ON hook_runs(stdout_blob_id) WHERE stdout_
 CREATE INDEX hook_runs_stderr_blob_id ON hook_runs(stderr_blob_id) WHERE stderr_blob_id IS NOT NULL;
 CREATE INDEX request_headers_system_blob_id ON request_headers(system_blob_id) WHERE system_blob_id IS NOT NULL;
 CREATE INDEX request_headers_tools_blob_id ON request_headers(tools_blob_id) WHERE tools_blob_id IS NOT NULL;
+
+-- 迁移 0011：其余外键列的部分索引（删除父行时的外键检查要用；没有时 rebuild 删每个内容块都要全表扫描）
+CREATE INDEX tool_calls_output_block_id ON tool_calls(output_block_id) WHERE output_block_id IS NOT NULL;
+CREATE INDEX compactions_summary_block_id ON compactions(summary_block_id) WHERE summary_block_id IS NOT NULL;
+CREATE INDEX context_items_block_id ON context_items(block_id) WHERE block_id IS NOT NULL;
+CREATE INDEX session_files_file_id ON session_files(file_id) WHERE file_id IS NOT NULL;
+CREATE INDEX files_superseded_by ON files(superseded_by) WHERE superseded_by IS NOT NULL;
+CREATE INDEX files_source_id ON files(source_id) WHERE source_id IS NOT NULL;
 
 -- 全文检索：contentless FTS5（contentless_delete = 1，不存正文；detail = none，不存位置），trigram 分词支持中文和代码片段
 -- rowid = content_blocks.id，或 tool_calls.id + 2^40；写入、截断、删除都和对应的行在同一事务里（design.md §5.3）

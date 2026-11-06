@@ -41,7 +41,9 @@ export type HostToWorker =
   | { type: 'scan' }
   | { type: 'rebuild'; sessionId: SessionId }
   | { type: 'prune'; id: number; policy: RetentionPolicy }
-  | { type: 'stop' };
+  | { type: 'stop' }
+  /** The server's account values (design.md §6): memory only, never persisted. */
+  | { type: 'private-values'; values: string[] };
 
 export type WorkerToHost =
   | { type: 'ready' }
@@ -136,6 +138,9 @@ export async function serveIngest(
           (e: unknown) =>
             send({ type: 'pruned', id: m.id, error: e instanceof Error ? e.message : String(e) }),
         );
+        break;
+      case 'private-values':
+        coordinator.setPrivateValues(m.values);
         break;
       case 'stop':
         coordinator

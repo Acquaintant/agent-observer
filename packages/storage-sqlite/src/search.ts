@@ -39,6 +39,11 @@ export const BLOCK_BODY_MAX: number = 16 * 1024;
 export const TOOL_INPUT_MAX: number = 2048;
 /** app_state key of the pending backfill (migration 0007). */
 export const SEARCH_BACKFILL_KEY: string = 'search_backfill';
+/** Learned account values (a JSON array; design.md §6). */
+export const PRIVATE_VALUES_KEY = 'private_values';
+/** Hash of the account-value set the index is masked with (never the values themselves). */
+export const SEARCH_MASK_KEY: string = 'search_mask';
+
 /** Set while a prune's deleted docs still await the index merge (`optimize`). */
 export const SEARCH_OPTIMIZE_KEY: string = 'search_optimize';
 
@@ -114,6 +119,44 @@ function blockIndexed(r: BlockRow): boolean {
 /** Blob bytes by row id: the batch's own blobs first (`known`), else the database. */
 export type BlobBytes = (id: number) => Promise<Uint8Array | null>;
 
+/**
+ * What writing docs needs: blob bytes, and the account values to mask (design.md §5.3, §6).
+ * Bodies and index tokens come from the masked text, so a value is never in the index.
+ */
+export interface DocContext {
+  blob: BlobBytes;
+  mask: readonly string[];
+}
+
+/** Learned account values (app_state) plus `extra` (the server's, held in memory only). */
+export async function maskValues(
+  db: Db,
+  extra: readonly string[] = [],
+  more: readonly string[] = [],
+): Promise<string[]> {
+  const row = await db
+    .selectFrom('app_state')
+    .select('value')
+    .where('key', '=', PRIVATE_VALUES_KEY)
+    .executeTakeFirst();
+  const set = new Set<string>(row ? (JSON.parse(row.value) as string[]) : []);
+  for (const v of extra) set.add(v);
+  for (const v of more) set.add(v);
+  return [...set].filter((v) => v.length > 0).sort();
+}
+
+/** A doc context reading blobs from `db` (and `known`) and masking `mask`. */
+export function docContext(
+  db: Db,
+  mask: readonly string[],
+  known?: ReadonlyMap<number, Uint8Array>,
+): DocContext {
+  return { blob: blobReader(db, known), mask };
+}
+
+const masker = (mask: readonly string[]) => (text: string) =>
+  mask.length > 0 ? redactValues(text, mask) : text;
+
 export function blobReader(db: Db, known?: ReadonlyMap<number, Uint8Array>): BlobBytes {
   return async (id) => {
     const k = known?.get(id);
@@ -143,18 +186,21 @@ interface Doc {
   stored: boolean;
 }
 
-async function blockDoc(r: BlockRow, blob: BlobBytes): Promise<Doc | null> {
+async function blockDoc(r: BlockRow, ctx: DocContext): Promise<Doc | null> {
   if (!blockIndexed(r)) return null;
+  const redact = masker(ctx.mask);
   const text = r.text ?? '';
   if (r.blob_id !== null) {
-    const bytes = await blob(r.blob_id);
-    const body = (bytes ? textPrefix(bytes, BLOCK_BODY_MAX) : text.slice(0, BLOCK_BODY_MAX)).trim();
+    const bytes = await ctx.blob(r.blob_id);
+    const raw = bytes ? textPrefix(bytes, BLOCK_BODY_MAX) : text.slice(0, BLOCK_BODY_MAX);
+    const body = redact(raw).trim();
     return body.length > 0 ? { body, stored: true } : null;
   }
   if (text.trim().length === 0) return null;
-  return text.length <= BLOCK_BODY_MAX
-    ? { body: text, stored: false }
-    : { body: text.slice(0, BLOCK_BODY_MAX), stored: true };
+  const cut = text.length <= BLOCK_BODY_MAX ? text : text.slice(0, BLOCK_BODY_MAX);
+  const body = redact(cut);
+  // Stored unless it is exactly the row's text (nothing cut, nothing masked).
+  return { body, stored: body !== text };
 }
 
 /** Final statuses: a call still pending then will not get a result any more. */
@@ -164,18 +210,25 @@ const ENDED = ['ended', 'source_missing', 'pruned'];
  * A pending call gets its doc once its result (or end state) is known — one write per call — or
  * once its session has ended, so a call that never got a result is still findable.
  */
-async function toolDoc(r: ToolRow, blob: BlobBytes): Promise<Doc | null> {
+async function toolDoc(r: ToolRow, ctx: DocContext): Promise<Doc | null> {
   if (r.status === 'pending' && !ENDED.includes(r.session_status)) return null;
-  const parts = (input: string) =>
-    [r.name, r.input_summary ?? '', input, r.output_preview ?? ''].join('\n');
+  const redact = masker(ctx.mask);
   const inline = r.input_json ?? '';
+  let input = inline;
+  let derived = true;
   if (inline === '' && r.input_blob_id !== null) {
-    const bytes = await blob(r.input_blob_id);
-    return { body: parts(bytes ? textPrefix(bytes, TOOL_INPUT_MAX) : ''), stored: true };
+    const bytes = await ctx.blob(r.input_blob_id);
+    input = bytes ? textPrefix(bytes, TOOL_INPUT_MAX) : '';
+    derived = false;
+  } else if (inline.length > TOOL_INPUT_MAX) {
+    input = inline.slice(0, TOOL_INPUT_MAX);
+    derived = false;
   }
-  return inline.length <= TOOL_INPUT_MAX
-    ? { body: parts(inline), stored: false }
-    : { body: parts(inline.slice(0, TOOL_INPUT_MAX)), stored: true };
+  // Each part is masked on its own, so a value cut at a part's cap is caught at its end.
+  const raw = [r.name, r.input_summary ?? '', input, r.output_preview ?? ''];
+  const parts = raw.map(redact);
+  if (parts.some((x, i) => x !== raw[i])) derived = false;
+  return { body: parts.join('\n'), stored: !derived };
 }
 
 /**
@@ -288,9 +341,9 @@ async function toolRows(db: Db, ids: readonly number[]): Promise<ToolRow[]> {
 }
 
 /** (Re)writes the docs of these content blocks; blocks that are not searchable lose theirs. */
-export async function indexBlocks(db: Db, ids: readonly number[], blob: BlobBytes): Promise<void> {
+export async function indexBlocks(db: Db, ids: readonly number[], ctx: DocContext): Promise<void> {
   const docs: [number, Doc | null][] = [];
-  for (const r of await blockRows(db, ids)) docs.push([r.id, await blockDoc(r, blob)]);
+  for (const r of await blockRows(db, ids)) docs.push([r.id, await blockDoc(r, ctx)]);
   await writeDocs(db, docs);
 }
 
@@ -298,11 +351,11 @@ export async function indexBlocks(db: Db, ids: readonly number[], blob: BlobByte
 export async function indexToolCalls(
   db: Db,
   ids: readonly number[],
-  blob: BlobBytes,
+  ctx: DocContext,
 ): Promise<void> {
   const docs: [number, Doc | null][] = [];
   for (const r of await toolRows(db, ids))
-    docs.push([r.id + TOOL_ROWID_BASE, await toolDoc(r, blob)]);
+    docs.push([r.id + TOOL_ROWID_BASE, await toolDoc(r, ctx)]);
   await writeDocs(db, docs);
 }
 
@@ -310,7 +363,7 @@ export async function indexToolCalls(
 export async function indexEndedPending(
   db: Db,
   sessionIds: readonly string[],
-  blob: BlobBytes,
+  ctx: DocContext,
 ): Promise<void> {
   for (const part of chunks([...new Set(sessionIds)])) {
     const ids = await sql<{ id: number }>`SELECT c.id FROM tool_calls c
@@ -324,7 +377,7 @@ export async function indexEndedPending(
       await indexToolCalls(
         db,
         ids.rows.map((r) => r.id),
-        blob,
+        ctx,
       );
   }
 }
@@ -369,6 +422,7 @@ interface BackfillState {
 export async function backfill(
   db: Db,
   maxRows: number,
+  mask: readonly string[],
 ): Promise<{ indexed: number; done: boolean }> {
   const row = await db
     .selectFrom('app_state')
@@ -377,7 +431,7 @@ export async function backfill(
     .executeTakeFirst();
   if (!row) return { indexed: 0, done: true };
   const st = JSON.parse(row.value) as BackfillState;
-  const blob = blobReader(db);
+  const ctx = docContext(db, mask);
   let indexed = 0;
   let budget = Math.max(1, maxRows);
   if (st.block < st.blockMax) {
@@ -387,7 +441,7 @@ export async function backfill(
         AND ${INDEXED_BLOCK}
       ORDER BY b.id LIMIT ${budget}`.execute(db);
     const list = ids.rows.map((r) => r.id);
-    await indexBlocks(db, list, blob);
+    await indexBlocks(db, list, ctx);
     indexed += list.length;
     budget -= list.length;
     st.block = list.length < Math.max(1, maxRows) ? st.blockMax : (list.at(-1) ?? st.blockMax);
@@ -398,7 +452,7 @@ export async function backfill(
       WHERE c.id > ${st.tool} AND c.id <= ${st.toolMax} AND s.status != 'pruned'
       ORDER BY c.id LIMIT ${budget}`.execute(db);
     const list = ids.rows.map((r) => r.id);
-    await indexToolCalls(db, list, blob);
+    await indexToolCalls(db, list, ctx);
     indexed += list.length;
     st.tool = list.length < budget ? st.toolMax : (list.at(-1) ?? st.toolMax);
   }
@@ -610,4 +664,91 @@ export async function search(
   // The candidate budget ran out before the page filled: go on after the last one checked.
   if (pos) out.continueCursor = searchCursor(pos.at, pos.sessionId, pos.kind, pos.seq);
   return out;
+}
+
+/** Hash of a mask set (order and case do not matter). */
+export function maskHash(mask: readonly string[]): string {
+  const norm = [...new Set(mask.map((v) => v.toLowerCase()))].sort();
+  return createHash('sha256').update(norm.join('\u0000')).digest('hex');
+}
+
+/**
+ * Index probes for a value: the value, its e-mail local part and its first / last
+ * `EDGE_PROBE` characters (cut-off pieces at the ends of previews). Only ≥ 3 characters have a
+ * trigram.
+ */
+const EDGE_PROBE = 8;
+function probesOf(v: string): string[] {
+  const out = [v, v.slice(0, EDGE_PROBE), v.slice(-EDGE_PROBE)];
+  const at = v.indexOf('@');
+  if (at >= 6) out.push(v.slice(0, at));
+  return [...new Set(out)].filter((p) => [...p].length >= 3);
+}
+
+/**
+ * Remasking (design.md §5.3): after the account-value set changed (a learned value, the
+ * server's extra values), docs written before the change may hold a new value unmasked. Each
+ * call looks up candidates for every value in the index (rowid order, from `cursors`; held in
+ * memory — after a crash it starts over, which is idempotent), keeps those whose body changes
+ * under the full mask and rewrites them, `maxRows` candidates per call. Once every probe is
+ * exhausted the set's hash is recorded and later calls are free.
+ */
+export async function remask(
+  db: Db,
+  mask: readonly string[],
+  cursors: Map<string, number>,
+  maxRows: number,
+): Promise<{ indexed: number; done: boolean }> {
+  const hash = maskHash(mask);
+  const row = await db
+    .selectFrom('app_state')
+    .select('value')
+    .where('key', '=', SEARCH_MASK_KEY)
+    .executeTakeFirst();
+  if (row?.value === hash) return { indexed: 0, done: true };
+  const ctx = docContext(db, mask);
+  const redact = masker(mask);
+  let budget = Math.max(1, maxRows);
+  let indexed = 0;
+  for (const probe of [...new Set(mask.flatMap(probesOf))]) {
+    const from = cursors.get(probe) ?? 0;
+    if (from === Number.POSITIVE_INFINITY) continue;
+    const hits = await sql<{ r: number }>`SELECT rowid AS r FROM search_docs
+      WHERE search_docs MATCH ${ftsExpr([probe])} AND rowid > ${from}
+      ORDER BY rowid LIMIT ${budget}`.execute(db);
+    const rowids = hits.rows.map((h) => Number(h.r));
+    if (rowids.length === 0) {
+      cursors.set(probe, Number.POSITIVE_INFINITY);
+      continue;
+    }
+    const changed: number[] = [];
+    for (const part of chunks(rowids)) {
+      const got = await sql<{ rowid: number; body: string }>`SELECT g.rowid AS rowid,
+        ${docBody('g')} AS body FROM search_bodies g WHERE g.rowid IN (${sql.join(part)})`.execute(
+        db,
+      );
+      for (const g of got.rows) if (redact(g.body) !== g.body) changed.push(Number(g.rowid));
+    }
+    await indexBlocks(
+      db,
+      changed.filter((r) => r < TOOL_ROWID_BASE),
+      ctx,
+    );
+    await indexToolCalls(
+      db,
+      changed.filter((r) => r >= TOOL_ROWID_BASE).map((r) => r - TOOL_ROWID_BASE),
+      ctx,
+    );
+    indexed += changed.length;
+    cursors.set(probe, rowids.at(-1) ?? Number.POSITIVE_INFINITY);
+    budget -= rowids.length;
+    if (budget <= 0) return { indexed, done: false };
+  }
+  await db
+    .insertInto('app_state')
+    .values({ key: SEARCH_MASK_KEY, value: hash })
+    .onConflict((oc) => oc.column('key').doUpdateSet({ value: hash }))
+    .execute();
+  cursors.clear();
+  return { indexed, done: true };
 }
