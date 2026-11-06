@@ -3,7 +3,7 @@
 import { existsSync } from 'node:fs';
 import { resolve, sep } from 'node:path';
 import { Coordinator, type FileTaskOutcome } from '@agent-observer/ingest';
-import { type SessionId, toSessionId } from '@agent-observer/model';
+import { toSessionId } from '@agent-observer/model';
 import {
   type MigrateOptions,
   type PruneReport,
@@ -131,14 +131,13 @@ export function runRebuild(
   opts: RebuildOptions = {},
 ): Promise<OnceReport> {
   const t0 = Date.now();
-  let lost: SessionId[] = [];
   const resetAll = async (x: Session): Promise<OnceReport> => {
     // Same result as rebuilding each session, without deleting rows one session at a time.
     await x.storage.ingest.resetDerived();
+    // A lost session can come back as a row without steps (a surviving subagent links to it):
+    // that placeholder is written `source_missing` in the batch that creates it, so no later
+    // step (one a crash could skip) has to fix its status.
     const r = await x.coordinator().scanOnce();
-    // `--reset-derived` only: a lost session can come back as a row without steps (a surviving
-    // subagent links to it); it reads as source_missing, not as an empty ended session.
-    if (lost.length > 0) await x.storage.ingest.setSessionStatus(lost, 'source_missing');
     const ids = new Set(r.results.map((y) => y.sessionId).filter(Boolean));
     const outcomes: OnceReport['outcomes'] = { rebuilt: ids.size + r.archiveRebuilt };
     return {
@@ -156,7 +155,7 @@ export function runRebuild(
       (_c, x) => resetAll(x),
       { resetDerived: 'force' },
       async (s) => {
-        lost = await s.ingest.derivedResetLoss();
+        const lost = await s.ingest.derivedResetLoss();
         opts.notice?.(
           `resetting the derived layer: ${lost.length} session(s) will be lost (sources gone without a complete raw archive)${lost.length > 0 ? `: ${lost.slice(0, 10).join(', ')}${lost.length > 10 ? ', …' : ''}` : ''}`,
         );

@@ -366,6 +366,8 @@ CREATE INDEX session_files_file_id ON session_files(file_id) WHERE file_id IS NO
 CREATE INDEX files_superseded_by ON files(superseded_by) WHERE superseded_by IS NOT NULL;
 CREATE INDEX files_source_id ON files(source_id) WHERE source_id IS NOT NULL;
 
+-- 迁移 0012：只改数据，不改结构——旧版本写成 'ended' 的占位会话行（adapter_version = 0、没有 session_files）改为 'source_missing'（design.md §5.4 step 6）
+
 -- 全文检索：contentless FTS5（contentless_delete = 1，不存正文；detail = none，不存位置），trigram 分词支持中文和代码片段
 -- rowid = content_blocks.id，或 tool_calls.id + 2^40；写入、截断、删除都和对应的行在同一事务里（design.md §5.3）
 -- 迁移 0007：app_state('search_backfill') = {"block","blockMax","tool","toolMax"}，worker 分片补齐已有行后删除

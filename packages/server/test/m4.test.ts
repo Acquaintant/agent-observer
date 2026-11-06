@@ -181,7 +181,7 @@ describe('SSE live updates (serve, in-thread ingest)', () => {
   beforeAll(async () => {
     home = tmp();
     // The root path holds an account value: it reaches clients only masked (progress events).
-    const root = join(home, 'projects-zzqprivate');
+    const root = join(home, 'projects-zzq.private');
     file = join(root, 'proj', `${SID}.jsonl`);
     mkdirSync(dirname(file), { recursive: true });
     const t0 = Date.now() - 60_000;
@@ -250,7 +250,7 @@ describe('SSE live updates (serve, in-thread ingest)', () => {
     expect(kinds).toContain('session_upsert');
     // Progress events carry the root path, masked.
     const all = JSON.stringify(stream.frames);
-    expect(all).not.toContain('zzqprivate');
+    expect(all).not.toContain('zzq.private');
     expect(all).not.toContain('secret.example');
     await stream.close();
 

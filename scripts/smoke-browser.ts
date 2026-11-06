@@ -5,32 +5,159 @@
  * Starts `agent-observer serve` on a temp home whose projects / sessions roots hold copies of
  * `fixtures/`, on a free port (never 3090), then drives headless Chrome over the DevTools
  * protocol (no Playwright download; Node's built-in WebSocket): open the session list, a
- * session, its compaction detail, and run a search. Chrome: `$CHROME`, else the usual paths.
+ * session, its compaction detail, and run a search.
+ *
+ * Browser: `$CHROME` when set; else a separate bundle when one is installed (chrome-headless-shell
+ * on PATH, Chrome for Testing in /Applications, or either in the puppeteer / playwright caches;
+ * nothing is downloaded); else the regular Chrome / Chromium. Chrome runs with the real
+ * environment (under the temp HOME, Chrome 157 never answers Page.navigate) and a temp
+ * --user-data-dir, so no profile data is touched; but the regular Chrome still updates its
+ * Crashpad files (`~/Library/Application Support/Google/Chrome/Crashpad/`) under the real HOME,
+ * and the script says so when it falls back to it.
  *
  * Exit code 0 = all checks passed; the server, Chrome and the temp dir are always cleaned up.
  */
 import { type ChildProcess, spawn } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  cpSync,
+  type Dirent,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { createServer } from 'node:net';
-import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
+import { delimiter, join, resolve } from 'node:path';
 
 const repo = resolve(import.meta.dirname, '..');
 const cli = join(repo, 'apps/cli/dist/main.mjs');
 const TIMEOUT_MS = 20_000;
+/** Every DevTools command must answer within this (a hung Page.navigate fails, not stalls). */
+const CDP_TIMEOUT_MS = 15_000;
 
-function chromePath(): string {
-  const candidates = [
-    process.env.CHROME,
+const executable = (p: string | undefined): p is string => {
+  if (!p) return false;
+  try {
+    return statSync(p).isFile();
+  } catch {
+    return false;
+  }
+};
+
+/** File names of a separate (non-everyday) browser bundle's executable. */
+const SEPARATE_NAMES = new Set([
+  'chrome-headless-shell',
+  'headless_shell',
+  'Google Chrome for Testing',
+]);
+
+/** Newest-first matches of `SEPARATE_NAMES` up to `depth` levels below `dir`. */
+function findIn(dir: string, depth: number): string[] {
+  let entries: Dirent[];
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const out: string[] = [];
+  for (const e of entries.sort((a, b) => b.name.localeCompare(a.name, 'en', { numeric: true }))) {
+    const p = join(dir, e.name);
+    if (e.isFile() && SEPARATE_NAMES.has(e.name)) out.push(p);
+    else if (e.isDirectory() && depth > 0) out.push(...findIn(p, depth - 1));
+  }
+  return out;
+}
+
+interface Browser {
+  path: string;
+  /** chrome-headless-shell is headless already and takes no --headless flag. */
+  shell: boolean;
+  /** The user's everyday Chrome / Chromium (its Crashpad files under the real HOME get updated). */
+  regular: boolean;
+}
+
+/** Browsers to try, in order: `$CHROME` alone, else separate bundles, then the regular one. */
+function browsers(): Browser[] {
+  const of = (path: string, regular: boolean): Browser => ({
+    path,
+    shell: /headless.shell$/.test(path),
+    regular,
+  });
+  if (process.env.CHROME) {
+    if (!executable(process.env.CHROME))
+      throw new Error(`CHROME=${process.env.CHROME} is not a file`);
+    return [of(process.env.CHROME, false)];
+  }
+  const home = homedir();
+  const separate = [
+    ...(process.env.PATH ?? '').split(delimiter).map((d) => join(d, 'chrome-headless-shell')),
+    '/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing',
+    ...findIn(join(home, '.cache', 'puppeteer'), 6),
+    ...findIn(join(home, 'Library', 'Caches', 'ms-playwright'), 6),
+    ...findIn(join(home, '.cache', 'ms-playwright'), 6),
+  ].filter(executable);
+  const regular = [
     '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
     '/Applications/Chromium.app/Contents/MacOS/Chromium',
     '/usr/bin/google-chrome',
     '/usr/bin/chromium',
     '/usr/bin/chromium-browser',
+  ].filter(executable);
+  const all = [
+    ...[...new Set(separate)].map((p) => of(p, false)),
+    ...regular.slice(0, 1).map((p) => of(p, true)),
   ];
-  const p = candidates.find((c) => c && existsSync(c));
-  if (!p) throw new Error('no Chrome found: set CHROME=/path/to/chrome');
-  return p;
+  if (all.length === 0) throw new Error('no Chrome found: set CHROME=/path/to/chrome');
+  return all;
+}
+
+/**
+ * Starts `b` and checks that its DevTools endpoint answers (an old cached bundle can crash on
+ * a newer OS); resolves the debugging port, or rejects after killing it.
+ */
+async function launch(b: Browser, userDataDir: string, procs: ChildProcess[]): Promise<number> {
+  const chrome = spawn(
+    b.path,
+    [
+      ...(b.shell ? [] : ['--headless=new']),
+      '--disable-gpu',
+      '--no-first-run',
+      '--no-default-browser-check',
+      `--user-data-dir=${userDataDir}`,
+      '--remote-debugging-port=0',
+      'about:blank',
+    ],
+    { env: process.env, stdio: ['ignore', 'pipe', 'pipe'] },
+  );
+  procs.push(chrome);
+  try {
+    const m = await waitForLine(chrome, /DevTools listening on ws:\/\/[^:]+:(\d+)\//, 'chrome');
+    const port = Number(m[1]);
+    const end = Date.now() + 3000;
+    for (;;) {
+      if (chrome.exitCode !== null || chrome.signalCode !== null)
+        throw new Error(`exited (${chrome.exitCode ?? chrome.signalCode})`);
+      const ok = await fetch(`http://127.0.0.1:${port}/json/version`).then(
+        (r) => r.ok,
+        () => false,
+      );
+      if (ok) {
+        // still alive a moment later (the crash comes from its first child process)
+        await new Promise((r) => setTimeout(r, 500));
+        if (chrome.exitCode === null && chrome.signalCode === null) return port;
+        throw new Error(`exited (${chrome.exitCode ?? chrome.signalCode})`);
+      }
+      if (Date.now() > end) throw new Error('DevTools endpoint does not answer');
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  } catch (e) {
+    chrome.kill('SIGKILL');
+    throw e;
+  }
 }
 
 function freePort(): Promise<number> {
@@ -94,8 +221,27 @@ class Page {
   }
   send(method: string, params: Record<string, unknown> = {}): Promise<unknown> {
     const id = ++this.#id;
-    this.#ws.send(JSON.stringify({ id, method, params }));
-    return new Promise((ok, fail) => this.#pending.set(id, { ok, fail }));
+    return new Promise((ok, fail) => {
+      const t = setTimeout(() => {
+        this.#pending.delete(id);
+        fail(
+          new Error(
+            `CDP ${method} got no answer within ${CDP_TIMEOUT_MS / 1000} s (params: ${JSON.stringify(params)})`,
+          ),
+        );
+      }, CDP_TIMEOUT_MS);
+      this.#pending.set(id, {
+        ok: (v) => {
+          clearTimeout(t);
+          ok(v);
+        },
+        fail: (e) => {
+          clearTimeout(t);
+          fail(e);
+        },
+      });
+      this.#ws.send(JSON.stringify({ id, method, params }));
+    });
   }
   async eval<T>(expr: string): Promise<T> {
     const r = (await this.send('Runtime.evaluate', {
@@ -185,22 +331,27 @@ async function main(): Promise<void> {
     const withCompaction = list.sessions.find((s) => s.stats.compactionCount > 0);
     if (!withCompaction) throw new Error('no fixture session with a compaction');
 
-    const chrome = spawn(
-      chromePath(),
-      [
-        '--headless=new',
-        '--disable-gpu',
-        '--no-first-run',
-        '--no-default-browser-check',
-        `--user-data-dir=${join(home, 'chrome')}`,
-        '--remote-debugging-port=0',
-        'about:blank',
-      ],
-      { env, stdio: ['ignore', 'pipe', 'pipe'] },
-    );
-    procs.push(chrome);
-    const m = await waitForLine(chrome, /DevTools listening on ws:\/\/[^:]+:(\d+)\//, 'chrome');
-    const page = await Page.open(Number(m[1]));
+    // Chrome gets the real environment: under the temp HOME, Chrome 157 on macOS never answers
+    // Page.navigate. The profile still stays out of the user's: --user-data-dir is a temp dir.
+    let debugPort: number | undefined;
+    for (const [i, b] of browsers().entries()) {
+      try {
+        debugPort = await launch(b, join(home, `chrome-${i}`), procs);
+      } catch (e) {
+        process.stdout.write(
+          `skip ${b.path}: ${e instanceof Error ? e.message.split('\n')[0] : String(e)}\n`,
+        );
+        continue;
+      }
+      process.stdout.write(`browser: ${b.path}\n`);
+      if (b.regular)
+        process.stdout.write(
+          'note: using your regular Chrome; its Crashpad files under your real HOME get updated (set CHROME= or install chrome-headless-shell / Chrome for Testing to avoid that)\n',
+        );
+      break;
+    }
+    if (debugPort === undefined) throw new Error('no browser started: set CHROME=/path/to/chrome');
+    const page = await Page.open(debugPort);
     try {
       await page.send('Page.enable');
       await page.send('Runtime.enable');
