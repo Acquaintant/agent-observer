@@ -96,10 +96,10 @@ const POLICY: Record<string, Policy> = {
     why: 'storage holds interfaces and the contract suite only; dialect code belongs in implementations',
   },
   'packages/storage-sqlite': {
-    workspace: ['packages/model', 'packages/storage'],
+    workspace: ['packages/model', 'packages/storage', 'packages/source'],
     denyImports: ['pg', 'postgres'],
     allowDeps: ['kysely', 'better-sqlite3'],
-    why: 'storage-sqlite implements the storage interfaces with node:sqlite + Kysely',
+    why: 'storage-sqlite implements the storage interfaces with node:sqlite + Kysely; it opens source files (raw records) only through source',
   },
   'packages/ingest': {
     workspace: [

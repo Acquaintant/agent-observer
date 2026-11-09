@@ -1,7 +1,8 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { type FormEvent, useEffect, useState } from 'react';
 import { useCleanup, useIngestProgress } from './api/client';
-import { useEventStream, useLiveConnected } from './api/live';
+import { useEventStream } from './api/live';
+import { IngestControls, IngestNotice } from './components/IngestControls';
 import { SearchPage } from './pages/SearchPage';
 import { SessionList } from './pages/SessionList';
 import { SessionView } from './pages/SessionView';
@@ -11,22 +12,12 @@ import { searchHref, sessionHref, useRoute } from './router';
 function IngestProgress() {
   const q = useIngestProgress();
   const p = q.data?.ingest?.progress;
+  // A requested scan shows its progress on the button (IngestControls).
+  if (q.data?.job?.state === 'running') return null;
   if (p?.phase !== 'scan' || p.filesTotal === 0) return null;
   return (
     <span className="text-xs text-zinc-500" role="status">
       importing {p.filesDone}/{p.filesTotal} files…
-    </span>
-  );
-}
-
-function LiveIndicator() {
-  const live = useLiveConnected();
-  return (
-    <span
-      className={`text-xs ${live ? 'text-emerald-600' : 'text-zinc-400'}`}
-      title={live ? 'live updates over SSE' : 'event stream unavailable: refreshing every 5 s'}
-    >
-      {live ? '● live' : '○ polling'}
     </span>
   );
 }
@@ -110,11 +101,12 @@ export function App() {
         <a href="#/" className="font-semibold tracking-tight">
           agent-observer
         </a>
-        <span className="text-xs text-zinc-500">local · read-only</span>
-        <LiveIndicator />
+        <span className="text-xs text-zinc-500">local</span>
+        <IngestControls />
         <IngestProgress />
         <SearchBox initial={route.page === 'search' ? route.q : ''} />
       </header>
+      <IngestNotice />
       <CleanupBanner />
       <RetentionNotice />
       <main className="min-h-0 flex-1">

@@ -12,22 +12,39 @@ import { createRoot, type Root } from 'react-dom/client';
 export interface Rendered {
   container: HTMLElement;
   requests: string[];
+  /** Every non-GET request, as sent. */
+  posts: { path: string; method: string; headers: Record<string, string>; body: string }[];
+  /** The page's QueryClient (tests push what an SSE event would). */
+  client: QueryClient;
   unmount(): void;
 }
 
-/** `routes`: request path (with query) → response body; a function may compute it. */
+/**
+ * `routes`: request path (with query) → response body; a function may compute it, or return a
+ * `Response` (an error status).
+ */
 export async function render(
   ui: ReactNode,
   routes: Record<string, unknown | ((url: URL) => unknown)>,
 ): Promise<Rendered> {
   const requests: string[] = [];
-  globalThis.fetch = (async (input: RequestInfo | URL) => {
+  const posts: Rendered['posts'] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input), 'http://localhost');
     const key = url.pathname + url.search;
     requests.push(key);
+    const method = init?.method ?? 'GET';
+    if (method !== 'GET')
+      posts.push({
+        path: key,
+        method,
+        headers: Object.fromEntries(new Headers(init?.headers).entries()),
+        body: typeof init?.body === 'string' ? init.body : '',
+      });
     const hit = key in routes ? routes[key] : routes[url.pathname];
     if (hit === undefined) return new Response('{"error":"not found"}', { status: 404 });
     const body = typeof hit === 'function' ? (hit as (u: URL) => unknown)(url) : hit;
+    if (body instanceof Response) return body;
     return new Response(JSON.stringify(body), {
       status: 200,
       headers: { 'content-type': 'application/json' },
@@ -45,6 +62,8 @@ export async function render(
   return {
     container,
     requests,
+    posts,
+    client,
     unmount() {
       act(() => root?.unmount());
       container.remove();

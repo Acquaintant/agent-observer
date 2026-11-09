@@ -46,7 +46,7 @@ import type {
 
 type Sel<T> = { [K in keyof T]: T[K] extends import('kysely').Generated<infer U> ? U : T[K] };
 
-export type FileRow = Sel<FilesTable> & { kind: string; root_path: string };
+export type FileRow = Sel<FilesTable> & { kind: string; root_path: string; origin: string };
 export type SessionRow = SessionsTable;
 export type BlobMeta = Pick<BlobsTable, 'raw_len' | 'media_type'> & { hash: Uint8Array };
 
@@ -97,6 +97,7 @@ export function fileFromRow(r: FileRow): FileCheckpoint {
     fileId: r.id,
     agent: r.kind as AgentKind,
     rootPath: r.root_path,
+    imported: r.origin === 'import',
     path: r.path,
     role: r.role as FileRole,
     nativeSessionId: r.native_session_id,

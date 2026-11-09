@@ -80,6 +80,7 @@ describe('sqlite storage', () => {
       DROP INDEX tool_calls_extra_blob_id;
       ALTER TABLE tool_calls DROP COLUMN extra_blob_id;
       ALTER TABLE tool_calls DROP COLUMN extra_bytes;
+      ALTER TABLE sources DROP COLUMN origin;
       DELETE FROM schema_migrations WHERE version > 4;
       INSERT INTO sessions(id, agent, native_id, root_session_id, adapter_version)
         VALUES ('claude:00000000-0000-4000-8000-000000000001', 'claude-code', 'n', 'claude:00000000-0000-4000-8000-000000000001', 1);
@@ -112,6 +113,7 @@ describe('sqlite storage', () => {
       DROP INDEX tool_calls_extra_blob_id;
       ALTER TABLE tool_calls DROP COLUMN extra_blob_id;
       ALTER TABLE tool_calls DROP COLUMN extra_bytes;
+      ALTER TABLE sources DROP COLUMN origin;
       DELETE FROM schema_migrations WHERE version > 5;
       INSERT INTO sessions(id, agent, native_id, root_session_id, adapter_version)
         VALUES ('codex:00000000-0000-4000-8000-000000000001', 'codex', 'n', 'codex:00000000-0000-4000-8000-000000000001', 1);
@@ -161,7 +163,7 @@ describe('sqlite storage', () => {
     const blobIndexes = idx(db);
     expect(blobIndexes).toHaveLength(7);
     for (const n of blobIndexes) db.exec(`DROP INDEX ${n}`);
-    db.exec(`DELETE FROM search_docs; DELETE FROM schema_migrations WHERE version > 6;
+    db.exec(`DELETE FROM search_docs; ALTER TABLE sources DROP COLUMN origin; DELETE FROM schema_migrations WHERE version > 6;
       DELETE FROM app_state WHERE key = 'search_backfill';`);
     db.close();
     const up = await createSqliteStorage({ path });

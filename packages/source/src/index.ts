@@ -7,7 +7,9 @@ export type { DiscoveredFile, FileCodec, FileRole, RawRecord } from '@agent-obse
 export * from './discover';
 export * from './fingerprint';
 export * from './identity';
+export * from './import';
 export * from './liveness';
+export * from './open';
 export * from './reader';
 export * from './roots';
 export * from './watcher';

@@ -1,13 +1,18 @@
-/** `agent-observer serve`: migrate, start ingest, serve the API (and web UI) on loopback. */
+/**
+ * `agent-observer serve`: migrate, start ingest in its mode (live or manual; design.md §5.4
+ * step 8), serve the API (and web UI) on loopback.
+ */
 import type { AddressInfo } from 'node:net';
 import { DEFAULT_ADAPTERS } from '@agent-observer/ingest';
-import type { CleanupReminder } from '@agent-observer/model';
+import type { CleanupReminder, IngestMode } from '@agent-observer/model';
 import { serve } from '@hono/node-server';
 import { accountSources, learnAccountValues } from './account-sources';
 import { createApp, loopbackHosts } from './app';
 import { cleanupReminder } from './cleanup';
 import { LISTEN_HOST, type ResolvedConfig } from './config';
+import { IngestControl } from './ingest-control';
 import { IngestHost } from './ingest-host';
+import { createServerToken, type ServerToken } from './server-token';
 import { EventHub } from './sse';
 import { migrateStorage, openStorage } from './storage';
 import { acquireWriterLock, WriterLockError } from './writer-lock';
@@ -16,7 +21,9 @@ export interface ServeOptions {
   config: ResolvedConfig;
   /** Built web UI directory. */
   webDir?: string;
-  /** Skip ingest (serve what is already in the database). */
+  /** Start in manual mode whatever the config says (`serve --manual`). */
+  manual?: boolean;
+  /** Older name of `manual` (`serve --no-ingest`). */
   noIngest?: boolean;
   /** Force where ingest runs (default: worker when built). */
   ingestMode?: 'worker' | 'thread';
@@ -26,7 +33,9 @@ export interface ServeOptions {
 export interface RunningServer {
   url: string;
   port: number;
-  ingest: IngestHost | null;
+  ingest: IngestHost;
+  /** Mode switch and requested scans / imports. */
+  control: IngestControl;
   close(): Promise<void>;
 }
 
@@ -36,10 +45,12 @@ const REMINDER_MAX_AGE_MS = 3_600_000;
 export async function startServer(opts: ServeOptions): Promise<RunningServer> {
   const { config } = opts;
   const log = opts.log ?? (() => {});
-  // The ingest worker is this process's writer. A read-only server (--no-ingest) holds the lock
-  // only while it migrates; when another writer holds it, that writer has migrated already, and
-  // an outdated schema is refused by the read-only check below.
-  const lock = opts.noIngest ? null : acquireWriterLock(config.dbPath);
+  const mode: IngestMode = opts.manual || opts.noIngest ? 'manual' : config.ingestMode;
+  // The ingest worker is this process's writer. In manual mode the server holds the lock only
+  // while it migrates (and later while a requested scan runs); when another writer holds it
+  // now, that writer has migrated already, and an outdated schema is refused by the read-only
+  // check below.
+  const lock = mode === 'manual' ? null : acquireWriterLock(config.dbPath);
   let reader: Awaited<ReturnType<typeof openStorage>>;
   try {
     if (lock) await migrateStorage(config);
@@ -64,38 +75,64 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
     lock?.release();
     throw e;
   }
+  // What `agent-observer import` must present to hand an import to this server (design.md §6).
+  let token: ServerToken;
+  try {
+    token = createServerToken(config.dbPath);
+  } catch (e) {
+    await reader.close();
+    lock?.release();
+    throw e;
+  }
   // Live updates (design.md §5.5): every coalesced commit pokes the hub.
   const events = new EventHub({ query: reader.query, onError: (m) => log(m) });
-  const ingest = opts.noIngest
-    ? null
-    : new IngestHost({
-        dbPath: config.dbPath,
-        config: {
-          roots: { claudeCode: config.claudeRoots, codex: config.codexRoots },
-          claudeSessionsDirs: config.claudeSessionsDirs,
-          pollIntervalMs: config.pollIntervalMs,
-          // Automatic retention in the writer (design.md §5.6).
-          ...(config.retentionSchedule
-            ? {
-                retention: {
-                  policy: config.retention,
-                  intervalMs: config.retentionSchedule.intervalMs,
-                },
-              }
-            : {}),
-        },
-        ...(opts.ingestMode ? { mode: opts.ingestMode } : {}),
-        onChanges: () => events.notify(),
-        onPrune: (r) => {
-          events.notify();
-          if (r.prunedSessions.length > 0)
-            log(
-              `retention: pruned ${r.prunedSessions.length} session(s), ${r.blobsRemoved} blobs, ${r.rawChunksRemoved} raw chunks`,
-            );
-        },
-        onProgress: (p) => events.progress(p),
-        onError: (m) => log(`ingest: ${m}`),
-      });
+  const ingest = new IngestHost({
+    dbPath: config.dbPath,
+    config: {
+      roots: { claudeCode: config.claudeRoots, codex: config.codexRoots },
+      claudeSessionsDirs: config.claudeSessionsDirs,
+      pollIntervalMs: config.pollIntervalMs,
+      // Automatic retention in the writer (design.md §5.6).
+      ...(config.retentionSchedule
+        ? {
+            retention: {
+              policy: config.retention,
+              intervalMs: config.retentionSchedule.intervalMs,
+            },
+          }
+        : {}),
+    },
+    ...(opts.ingestMode ? { mode: opts.ingestMode } : {}),
+    onChanges: () => events.notify(),
+    onPrune: (r) => {
+      events.notify();
+      if (r.prunedSessions.length > 0)
+        log(
+          `retention: pruned ${r.prunedSessions.length} session(s), ${r.blobsRemoved} blobs, ${r.rawChunksRemoved} raw chunks`,
+        );
+    },
+    onProgress: () => pushState(),
+    onError: (m) => log(`ingest: ${m}`),
+  });
+  const control = new IngestControl({
+    dbPath: config.dbPath,
+    host: ingest,
+    mode,
+    lock,
+    onState: () => {
+      pushState();
+      // A finished job's rows are in the change log (also when the writer told us nothing).
+      events.notify();
+    },
+    log,
+  });
+  // The page follows progress, the mode and the job through one SSE event (design.md §5.5).
+  const pushState = () =>
+    events.progress({
+      ...(ingest.status.progress ?? { phase: 'idle', filesDone: 0, filesTotal: 0 }),
+      mode: control.mode,
+      job: control.job,
+    });
   // Claude cleanup reminder and retention notice (design.md §5.6). Recomputed only when the
   // data changed (change_log head) — at most once a minute — or after an hour (ages move on);
   // the dry run behind it yields to the event loop between trees.
@@ -146,7 +183,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
     if (masked.size !== before) {
       extraPrivate = [...masked];
       // The writer masks search docs with them too (design.md §5.3), in its memory only.
-      ingest?.setPrivateValues(extraPrivate);
+      ingest.setPrivateValues(extraPrivate);
     }
   };
   await learn();
@@ -161,9 +198,21 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
     blobs: reader.blobs,
     events,
     cleanup,
+    ingest: {
+      scan: () => control.request({ kind: 'scan' }),
+      import: (paths, agent) =>
+        control.request({ kind: 'import', paths, ...(agent ? { agent } : {}) }),
+      importReport: (id) => control.importReport(id),
+      setMode: (m) => control.setMode(m),
+      token: token.token,
+    },
     status: () => ({
       startedAt,
-      ingest: ingest?.status ?? null,
+      // Lets `agent-observer import` check that the server it found is the lock's owner.
+      pid: process.pid,
+      ingestMode: control.mode,
+      job: control.job,
+      ingest: ingest.status,
       // Current parser versions: sessions below them were parsed by an older adapter.
       adapterVersions: Object.fromEntries(DEFAULT_ADAPTERS.map((a) => [a.agent, a.version])),
     }),
@@ -178,25 +227,29 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
     clearInterval(relearn);
     events.close();
     await reader.close();
+    token.remove();
     lock?.release();
     throw e;
   });
   const port = (server.address() as AddressInfo).port;
   hosts = loopbackHosts(port);
-  await ingest?.start();
+  await control.start();
   const url = `http://${LISTEN_HOST}:${port}/`;
-  log(`listening on ${url} (db ${config.dbPath}, ingest ${ingest?.status.mode ?? 'off'})`);
+  log(
+    `listening on ${url} (db ${config.dbPath}, ingest ${mode}${mode === 'live' ? `, ${ingest.status.mode}` : ''})`,
+  );
   return {
     url,
     port,
     ingest,
+    control,
     async close() {
       clearInterval(relearn);
       events.close();
-      await ingest?.stop();
+      await control.close();
       await new Promise<void>((resolve) => server.close(() => resolve()));
       await reader.close();
-      lock?.release();
+      token.remove();
     },
   };
 }

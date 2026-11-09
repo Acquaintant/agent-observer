@@ -21,7 +21,7 @@
 | Q11 | 测试数据取自本机真实会话，用脚本脱敏后提交进仓库 |
 | Q12 | Claude Code 存原始行和完整内容；Codex 只存完整内容，查看原始记录时回源文件读 |
 | Q13 | 本地数据库位于 `~/.agent-observer/observer.db` |
-| Q14 | 只在服务运行时导入；最旧的 Claude transcript 离 30 天清理期限不足 7 天时，界面顶部提醒 |
+| Q14 | 默认只在服务运行时导入（实时模式）；也可以让服务不监视、只在要求时扫描（手动模式），或用 `agent-observer import` 一次性导入任意位置的文件（§5.4 第 8 步）。最旧的 Claude transcript 离 30 天清理期限不足 7 天时，界面顶部提醒 |
 | Q15 | 结构和统计永久保留；超过 180 天或超出大小上限的会话，删掉大块内容和全文索引（天数和上限可配置） |
 | Q16 | 不修改用户的 Claude Code 配置 |
 | Q17 | 远端数据库：v1 先把接口留好 |
@@ -242,8 +242,8 @@ interface Storage {
 
 interface IngestRepository {
   getFileCheckpoint(path): Promise<FileCheckpoint | null>;
-  ensureFile(file): Promise<FileCheckpoint>;  // 没有记录时创建 files 行，返回 fileId
-  listFiles(filter): Promise<FileCheckpoint[]>;
+  ensureFile(file): Promise<FileCheckpoint>;  // 没有记录时创建 files 行，返回 fileId；file.imported 时挂在该 agent 的导入来源下（§5.4 第 8 步）
+  listFiles(filter): Promise<FileCheckpoint[]>;  // filter.imported：只要导入的 / 只要根目录下的
   // 一批数据和检查点在同一个事务里提交；返回本批变化，供 SSE 推送。
   // batch.truncateFrom 有值时，先在同一事务里执行 truncateDerived(fileId, truncateFrom)，
   // 这样从 resume_offset 重新解析时，读者不会看到删了一半的状态
@@ -259,9 +259,14 @@ interface IngestRepository {
   // 存档为空、有缺口或短于 committed_offset 时返回 null
   readRawArchive(fileId): Promise<Uint8Array | null>;
   markFileMissing(fileId): Promise<void>;
+  // 导入的路径上换成了另一个会话的文件（§5.4 第 8 步）：同 markFileMissing，并把登记的 path 改成
+  // 'replaced:<fileId>:<path>'，让这个路径可以重新登记
+  markFileReplaced(fileId): Promise<void>;
   // 文件没变、但进程状态变了（例如 CLI 退出）时更新会话的 live / idle / ended；
   // 只给状态真正变化的会话加 revision，返回这些变化
   setSessionStatus(sessionIds, status): Promise<ChangeSet>;
+  // 检查点、session_files、派生行的 raw_file_id 和原始存档（raw_chunks，仅 Claude）都转到新文件；
+  // 旧文件标为 superseded
   markFileSuperseded(oldFileId, newFileId): Promise<void>;
   // 只有 Claude 来源会调用。低于该文件已存档末尾的字节跳过（重建后的重新导入不会重复存档）；
   // 紧接在一个小的最后块之后的块并入该块，直到约 512 KiB
@@ -335,7 +340,7 @@ interface Redactor {                                         // 写入远端前�
   - 只在建库时设一次：`page_size=8192`、`auto_vacuum=INCREMENTAL`
   - 每次打开时设：`journal_mode=WAL`、`synchronous=NORMAL`、`foreign_keys=ON`、`busy_timeout=5000`、`temp_store=MEMORY`
   - 用 `application_id` 识别这是 agent-observer 的数据库；检查 schema 版本放在 `BEGIN IMMEDIATE` 事务里做
-- **连接**：导入跑在一个 `worker_thread` 里，用唯一的写连接；HTTP 和 SSE 用一个只读连接。WAL 模式下读写互不阻塞。同一个数据库同时只允许一个写进程（`serve`、`ingest --once`、`rebuild`），由数据库旁边的锁文件保证，见 architecture.md §4。
+- **连接**：导入跑在一个 `worker_thread` 里，用唯一的写连接；HTTP 和 SSE 用一个只读连接。WAL 模式下读写互不阻塞。同一个数据库同时只允许一个写进程（`live` 模式的 `serve`、`manual` 模式下正在扫描或导入的 `serve`、`ingest --once`、`import`、`rebuild`），由数据库旁边的锁文件保证，见 architecture.md §4。
 - **迁移**：`migrations/` 里每个迁移是一个 Kysely `Migration` 对象；`migrateToLatest()` 先做只读的快速检查（已是最新就直接返回），否则在一个 `BEGIN IMMEDIATE` 事务里重新检查版本、依次执行待办迁移、写 `schema_migrations`。比本程序新的版本或别的程序的数据库直接拒绝，不做任何修改。
 
 ### 5.3 表结构
@@ -369,11 +374,11 @@ interface Redactor {                                         // 写入远端前�
 
 **存档策略**：
 - **Claude Code**：存原始行（`raw_chunks`）和解析后的完整内容。源文件被删后，会话状态改为 `source_missing`，数据全部保留，原始 JSON 从 `raw_chunks` 读。
-- **Codex**：只存解析后的完整内容（blob），不写 `raw_chunks`，查看原始 JSON 时回源文件读（`.zst` 流式解压到所需偏移）。源文件不在时显示"原始记录不可用"。
+- **Codex**：只存解析后的完整内容（blob），不写 `raw_chunks`，查看原始 JSON 时回源文件读（`.zst` 流式解压到所需偏移；能读哪些范围见 §6「原始记录」）。源文件不在时显示「原始记录不可用：源文件已删除…」；文件在、但上次导入之后变了时显示「源文件在上次导入之后有变化，下一次扫描后可以查看原始记录」。
 
 ### 5.4 增量导入
 
-1. **发现**：用 `fs.watch` 监听两个根目录，同时每 2–5 秒轮询一次 stat 兜底（macOS 的文件事件可能被合并或漏掉）。对比每个文件的 `(dev, ino, size, mtime, ctime)` 和 `files` 表中的记录；都相同就直接跳过，不读文件、不算 hash（ctime 让只改了权限的文件也会被重试，例如修好了权限的出错文件）。导入出错的文件在每次进程启动后重试一次，之后只在 stat 变化后才重试。`.meta.json` 按 stat 缓存，不变就不重读。新增的内容里没有完整的一行（只追加了半行，或只改了 mtime）时只记下新的 stat，不重新解析。
+1. **发现**：用 `fs.watch` 监听两个根目录，同时每 2–5 秒轮询一次 stat 兜底（macOS 的文件事件可能被合并或漏掉）。对比每个文件的 `(dev, ino, size, mtime, ctime)` 和 `files` 表中的记录；都相同就直接跳过，不读文件、不算 hash（ctime 让只改了权限的文件也会被重试，例如修好了权限的出错文件）。导入出错的文件在每次进程启动后重试一次，之后只在 stat 变化后才重试。`.meta.json` 按 stat 缓存，不变就不重读。新增的内容里没有完整的一行（只追加了半行，或只改了 mtime）时只记下新的 stat，不重新解析。 源文件只按普通文件打开：路径本身是符号链接的 transcript 不跟过去、按不存在处理（§6「打开源文件」）。
 2. **读取**：从 `resume_offset` 读到文件末尾，每次读 1–4 MiB，只处理到最后一个换行符为止，没写完的半行留到下次再读。缓冲区按需扩容，以容纳最长 6.4 MB 的单行。`.zst` 文件不会被追加：stat 不变就不再解压；变了就流式重新判断：有已提交前缀时先流式读过前缀算 head hash / 尾部指纹（读到前缀后的第一个换行为止），再流式解析（RawRef 的偏移指解压后的位置）。
 3. **从安全点重新解析**：一个 Step 会跨多行记录，一轮要等后面的记录出现才知道是否结束。所以检查点存两个偏移：`committed_offset` 是已读到的位置，`resume_offset` 是最早一个还没结束的轮的起点。导入进程内缓存每个文件的解析器状态：上次 `flush()` 没有产出事件（Claude Code 总是如此；Codex：.zst 和创建解析器时已不 live 的 .jsonl（ParseContext.final）在 flush 发出缓存的 Step；live 的 .jsonl 会继续追加，所以不发）时，缓存停在 `committed_offset`，追加的内容直接从那里接着解析，不删数据、不重放。没有缓存（冷启动、重启）或 `flush()` 产出过事件时，先删掉 `resume_offset` 之后的派生数据，再从那里重新解析写入。因为 ID 是确定性的，重复解析结果不变。CRLF 行尾也支持：每条记录带下一行的偏移（`nextOffset`），`resume_offset` 不会差一个字节。
 4. **事务**：每批最多约 2000 行、8 MiB 或 50 毫秒，放在一个 `BEGIN IMMEDIATE` 事务里：写 blob → 写 raw_chunks（仅 Claude）→ 写派生数据 → 累加会话统计 → 增加会话的 `revision` → 写 `change_log` → 更新文件检查点 → `COMMIT`。进程崩溃后从上一个检查点重新读即可。
@@ -403,11 +408,33 @@ interface Redactor {                                         // 写入远端前�
      
      文案按情况：源文件还在时"由旧版解析器导入（源文件还在时会自动重新导入）"；源文件已删除且是第一或第三种情况时"从原始归档重新导入未完成或无法进行（启动时重试；doctor 列出无法重建的会话）"；其余"由旧版解析器导入且源文件已删除"。
 7. **首次导入**：本机现有约 1.42 GB 数据，预计需要几分钟，进度通过 SSE 推到界面上。
+8. **导入模式、立即扫描、手动导入**：
+   - **两种模式**：`live`（默认）就是上面 1–7 步——`serve` 监视根目录、轮询，进程一直持有写锁。`manual`：`serve` 什么都不监视，空闲时**不持有写锁**，所以另一个终端里的 `ingest --once`、`rebuild`、`import`、`prune` 照常能跑；只有被要求扫描或导入时才拿锁，做完就放。配置 `ingest.mode: "live" | "manual"`（默认 `live`），`serve --manual` 强制手动；`--no-ingest` 是同一个开关的旧名字，保留。定时清理（`retention.auto`）和后台补索引只在 `live` 下运行（它们属于常驻的写入方）；`manual` 加 `retention.auto: true` 时不会自动清理，`doctor` 对此给出警告。
+   - **立即扫描** `POST /api/ingest/scan`：立刻返回 202（`IngestJobResponse`：`started`、`job`），进度走已有的通道（SSE `progress`、`/api/status`），结果在 `job.scan`（`ScanSummary`：文件数、各结果的个数、会话数、出错的文件）。`live` 下把一次完整扫描排进正在运行的写入方（不等下一次轮询）。`manual` 下：拿写锁 → 打开写入方（和 `live` 用同一个 worker，HTTP 线程不解析文件）→ 扫描一遍 → 把补索引和重新脱敏做完（和 `ingest --once` 一样，因为之后没有后台任务接着做）→ 关掉写入方 → 放锁；结果和 `ingest --once` 相同（有测试对比两边的派生数据）。写锁被别的进程占着时返回 409（`writer_locked`，消息里有占用者的 pid），什么都不启动。
+   - **一次只跑一个任务**：扫描进行中再请求扫描，不另起一个，返回正在跑的那个（`started: false`）；扫描和导入互相排斥，后来的返回 409（`busy`）。每次 `manual` 任务用一个新的写入方，但崩溃文件的隔离（第 5 步里的 worker 内存上限一条）记在常驻的 host 上，跨任务有效。手动模式的一次性写入方崩溃时不重启（任务记为失败，锁照常释放）；实时模式下 worker 崩溃后的重启定时器在停止和下一次启动时取消，所以崩溃后切换模式不会出现两个写入方。
+   - **运行中切换** `POST /api/ingest/mode`（`{ "mode": "live" | "manual" }`，返回 `{ mode }`）：切到 `manual` 时停止监视，等正在读的那个文件提交完（最多 5 秒，之后终止 worker；事务保证不留半批），再放锁；切到 `live` 时拿锁（被占用返回 409，模式不变）并像启动时一样开始监视。`manual` 任务进行中切到 `live` 返回 409（`busy`）。**不持久化**：切换只对这次运行有效，下次启动仍按配置和启动参数——运行中的状态不该悄悄改掉用户写下的配置，而且 server 本来就不写配置文件。 扫描到一半被切走时，状态里的进度改回 `idle`，不留「扫描中」。
+   - **手动导入** `agent-observer import <路径>...`（文件或目录，任意位置；`POST /api/ingest/import` 是同一件事）：
+     - 只读 `.jsonl` / `.jsonl.zst` 的普通文件（`collectImportFiles`）：给的路径先解析符号链接，按**真实目标**的名字判断，所以名叫 `x.jsonl` 却指向别的文件的链接被拒绝；目录向下最多 8 层，只收这两种扩展名，目录里的符号链接一律不跟；一次最多 5000 个文件。没收进来的都有说明，不悄悄丢掉：深度限制之外有多少个目录没有搜、超出个数上限的有多少个文件，各记一条跳过。除此之外只读一种文件：子 agent transcript 文件名还是 `agent-<id>.jsonl` 时，它旁边的 `agent-<id>.meta.json`（同样只按普通文件打开，最大 1 MiB）。其余文件不打开。登记的路径是文件的 realpath。
+     - 按**内容**识别是哪个 agent 的哪个会话（`sniffSessionFile`，读解压后开头最多 1 MiB、64 条记录）：有 `session_meta` 且 `payload.id` 是 UUID 的是 Codex rollout；记录带 `sessionId` 和 `type` 的是 Claude Code transcript，其中带 `isSidechain: true` 和 `agentId` 的是子 agent（文件名还是 `agent-<id>.jsonl` 时读旁边的 `.meta.json`）。文件名是 agent 自己的格式（`rollout-…-<uuid>.jsonl[.zst]`、`<uuid>.jsonl`）时会话 ID 取文件名里的，和在根目录下发现时一样，所以同一个会话的副本能认出来。`--agent claude-code|codex` 强制指定 agent（仍要能从内容或文件名得到会话 ID）。认不出来的文件跳过并说明原因（固定的几句话，不引用文件内容），不算失败。已知限制：第一条记录超过 1 MiB（例如开头就贴了大图）的文件认不出来，要用 `--agent` 并保持原文件名。
+     - **怎么记**：`sources` 多一列 `origin`（`root` / `import`，迁移 0013）。每个 agent 有一个"导入来源"行（`root_path = 'import:<agent>'`，`origin = 'import'`），导入的文件挂在它下面；`FileCheckpoint.imported` / `DiscoveredFile.imported` 就是这一列。没有放在文件行上，是因为"这些文件从哪来"本来就是来源的属性：配置的根目录是一种来源，逐个点名导入是另一种，文件行的其余字段（role、codec、`native_session_id`）已经足够在以后还原出 `DiscoveredFile`（`fileOfCheckpoint`：根目录下的文件按路径分类，导入的文件按登记的字段），不需要再看路径形状。`rebuild`、从存档重建、doctor 都走这个函数。
+     - 走普通流水线导入一次（Claude 写原始存档，建索引时脱敏，和扫描到的文件完全一样）。**不监视**：没有 `fs.watch`，状态固定为 `ended`（复制出来的文件 mtime 是新的，不能据此当成 live）。已知限制：导入的文件即使还在被写、每次扫描都读到新内容，会话也一直显示 `ended`，不会变成 `live`（想看 live 状态就把它所在的目录配成根目录）。之后的每次扫描都会带上它们：路径上还是那个文件就按 stat 判断，追加了内容就接着读；路径不在了、或者不再是它自己 realpath 上的普通文件（被换成符号链接、FIFO、目录，或上层目录被换成链接，见 §6 的「打开源文件」）时标 `missing`（会话读作 `source_missing`，数据保留，Claude 的还能从存档重建）；不因为它在配置的根目录之外。
+     - **路径上换了内容**：导入的文件没有人跟着写，所以 stat 变了就重新读一遍开头、重新识别（明确再导入一次时不看 stat 也重新识别）：
+       - 还是同一个会话、内容接着已导入的部分：照常追加。
+       - 还是同一个会话、但已导入的前缀对不上了（被改写）：**扫描不接受**。登记标 `missing`（`last_error` 记 `the path no longer holds the file that was imported`，并记下这次的 stat，同样的字节之后不再看），已有的行和存档原样保留；只有用户明确再 `import` 这个路径时才按新内容重建这个会话。配置根目录下的文件没有这一条（它们本来就会被 agent 改写）。
+       - 是**另一个会话**：旧登记让出路径（`markFileReplaced`：标 `missing`，路径改写成 `replaced:<文件 id>:<原路径>`，这不是文件系统路径，从不打开，也从不显示给用户：错误信息和 doctor 里显示原路径，doctor 把这类登记单独计数；它的会话读作 `source_missing`，行和存档保留），新内容作为它自己的文件和会话导入。Codex 也一样。
+       - 不再是会话文件：登记标 `missing`，不读。
+     - **只登记读过的文件**：导入时认出来、但已有别的文件代表这个会话的副本，只报告 `duplicate`，不留下登记（所以删掉这份副本不会影响以后的扫描；代表文件以后没了，要再导入一次这份副本才会接手）。从没读过内容的登记（`last_ingest_at` 为空）不参与「源文件缺失、版本落后时从存档重建」的检查。
+     - **副本身份**沿用第 5 步的规则。Codex：导入的文件和根目录下发现的文件一起按线程 ID 归组，选一份主副本（最长的；一样长时根目录下的优先于导入的，再按原来的顺序），其余算重复（导入的副本不参与「live 的 `.jsonl` 优先」）。Claude（只对有导入文件参与的会话，包括导入的那份已经不在、但行还在的会话）用同一条规则：最长的那份代表这个会话；一样长时根目录下的优先，再是已经导入过的，再是最早登记的；所以根目录下出现一份更短的副本不会顶替更长的导入副本，而会话在根目录下继续写、超过导入副本时由根目录的文件接手。换了文件时和 Codex 一样把检查点转给新文件（`markFileSuperseded`，原始存档 `raw_chunks` 跟着检查点一起转），内容前缀一致就不重读；所以同一个会话导入两次、或导入之后又出现在根目录下，都不会重复计数；已导入的那份不在了、剩下的副本比它短时同样 held（不登记、不读，会话保持 `source_missing`）。没有导入文件参与的 Claude 会话行为不变。报告里这类文件记为 `duplicate`，并给出代表该会话的那个文件。
+     - `rebuild`：导入的文件按登记的路径重读；全量 rebuild 的"整层重置"条件里，导入的文件不要求在配置的根目录下。
+     - **serve 正占着写锁时**，CLI 不失败，而是把请求转给它：读配置里的端口，先看 `/api/status` 的 `pid` 是不是锁文件里的那个进程（不是就说明那个端口上是别的库的 server，不转），读数据库目录下的导入令牌 `server.token`（§6；读不到就报错。**同一个数据库目录下同时跑两个 server 不受支持**：后启动的会覆盖令牌文件，先启动的那个从此不再接受转交的导入），再 `POST /api/ingest/import`（绝对路径，带令牌），轮询 `/api/status` 等任务结束，最后用 `POST /api/ingest/import/report` 取完整的逐文件报告并打印。没有 server 应答时报错并说明谁占着锁。
+     - **报告的大小**：任务状态（`/api/status` 的 `job.import`、每个 `progress` 事件）只留个数和前 50 条没有导入的文件（`skipped` / `duplicate` / `error`，每条原因最多 300 个字符），其余的条数记在 `omitted`；完整报告只保留最近一次导入的，只给带令牌来取的调用方（CLI）。
+     - 给的路径在某个配置的根目录下、只是还没被扫描登记时，按那个根目录的文件登记（等于提前扫到它），不算导入来源。
+     - 输出：找到的文件数、导入 / 未变 / 重复 / 跳过（带原因）/ 出错的个数、会话数。有出错的文件时退出码 1，只有跳过时是 0。`doctor` 显示配置的导入模式；配置的端口上有这个数据库的 server 在运行时（它持有写锁，或者——手动模式空闲时没有锁——认数据库目录下的令牌），在 `port` 一项里显示它**现在**的模式（运行中切换过、或用 `--manual` 启动时和配置不同）；以及导入的文件有多少个、其中多少个路径已不存在。CLI 转交导入后轮询时，server 连续 5 次不应答就报错退出（不会一直等），每次轮询都核对 `pid`，server 中途重启也报错，不会把新 server 的同号任务当成自己的。
 
 ### 5.5 实时推送
 
 写入事务提交后，worker 把本批的变化发给主线程（50 ms 内的多批合并成一条 `changes` 消息，只带会话和最大序号，不带变化明细），主线程的 SSE hub（`packages/server/src/sse.ts`）收到后读一次 `change_log` 的新条目，按会话折叠成一个 `change` 事件推给所有客户端，不定时轮询数据库。
-- 事件：`change`（`StreamChange`：`seq`，`sessions[]` 每项为会话 ID、revision、变化种类、涉及的轮 seq），`resync`（`StreamResync`），`progress`（`IngestProgress`，最多每秒 4 次，不带 id），以及每 15 秒一行注释心跳（同时补读没有通知的写入，例如标记文件缺失、rebuild）。负载只有 ID 和计数，照样按 §6 脱敏。
+- 事件：`change`（`StreamChange`：`seq`，`sessions[]` 每项为会话 ID、revision、变化种类、涉及的轮 seq），`resync`（`StreamResync`），`progress`（最多每秒 4 次，不带 id；模式或任务状态变化时也发一次，并顺带读一次 `change_log`。负载是 `IngestProgress`（`phase`、`filesDone`、`filesTotal`、正在读的文件路径 `current`）加上当前的导入模式 `mode` 和被要求的任务 `job`（`IngestJobState`，§5.4 第 8 步）：扫描的任务带 `ScanSummary`（个数和出错文件的「路径: 原因」）；导入的任务带个数和最多 50 条没有导入的文件的路径、状态、原因，不带完整报告），以及每 15 秒一行注释心跳（同时补读没有通知的写入，例如标记文件缺失、rebuild）。`change` / `resync` 的负载只有 ID 和计数；`progress` 如上所述还带文件路径。都照样按 §6 脱敏。
 - 事件 ID 就是 `change_log` 的序号。重连时按 `Last-Event-ID`（或 `?lastEventId=`）补发；太旧、已被清理，或比日志末尾还大（换了数据库）时发 `resync`；一次折叠涉及超过 200 个会话时也发 `resync`。
 - 已知限制：Codex 的一步要等它的 usage 记录到了才发出（§4.2），所以单独的 `function_call` 在输出到达之前不会产生变化事件，运行中的工具调用不能实时看到。提前发出（先把调用挂到还没结束的步上、usage 到了再补）没有做，因为这一步的边界在 usage 到达之前还没确定：`unknown` 时代的文件在第一条 usage 是 `token_count` 时要按工具输出的位置把缓冲拆成几步（§4.2 的 `#marks`），`tur` 时代的 usage 记录还可能被随后的 `compacted` 拿走、这一步因此不存在；提前写入的步和调用的 seq 会和一次性导入的结果不一致，幂等矩阵（分块追加、CRLF）就不再成立。要做到需要一个不进派生数据的"进行中"通道（例如只经 SSE 发的临时事件），留作后续。
 - 上限：每个客户端最多缓冲 256 帧，读得太慢、超出时清空缓冲、只发一个 `resync`；同时最多 32 个连接，再多的返回 503。重连落后超过 2 万条时直接 `resync`，不翻页补发。
@@ -420,7 +447,7 @@ interface Redactor {                                         // 写入远端前�
 - **默认不自动清理**：清理删掉的内容无法再导入（源文件没变就不会重新读，raw_chunks 也删了），所以只在 `retention.auto: true` 或手动 `prune` 时执行。没有开启而 dry run 能释放空间时，界面顶部和 `doctor` 显示一行"清理可释放 X MiB（N 个会话）— 在配置中开启 retention.auto 或运行 agent-observer prune"。
 - **`pruned` 状态**：只有新的写入（会话被续写）或 rebuild 才会离开 `pruned`；重启后第一次扫描、live / idle / ended 的状态同步都不改它（`setSessionStatus` 跳过），所以不会被反复清理，也不写 change_log。适配器升级触发的重建（§5.4.6）在源文件还在时从源文件重新导入，被清理的内容因此恢复一次（之后按策略可能再被清理）；源文件已删除的被清理会话没有存档可重放（raw_chunks 已删），保持 `pruned`。
 - 以会话树（同一个 `root_session_id`）为单位：树里最后的事件早于期限才清理；超过上限时从最旧的树开始，直到估计的占用低于上限，live / idle 的树和 1 天内有事件的树不清理；某一批释放的空间不到上限的 1% 时停下（剩下的主要是永久保留的结构，继续清理没有意义）。没有任何时间戳的树按"现在"算，不当作最旧的。每 25 棵树一个事务：删掉文档、把内容块和工具调用的 blob 引用置空（预览保留）、删掉只属于这棵树的文件的 `raw_chunks`、状态改为 `pruned`（revision 加 1，写 `change_log`），再回收没有引用的 blob。源文件从不改动。
-- `agent-observer prune [--dry-run]`：真正执行时拿写锁（`serve` 开着导入时它会拒绝，由 `serve` 按 `intervalHours` 定时在写队列里执行）；`--dry-run` 只读、不拿锁，输出条数和字节数。`doctor` 显示一次 dry run 的结果。
+- `agent-observer prune [--dry-run]`：真正执行时拿写锁（`serve` 在 `live` 模式下它会拒绝，由 `serve` 按 `intervalHours` 定时在写队列里执行）；`--dry-run` 只读、不拿锁，输出条数和字节数。`doctor` 显示一次 dry run 的结果。
 - **Claude 清理提醒**：只读取 `cleanupPeriodDays` 这一个键，按 Claude Code 的优先级取第一个设置了它的文件：managed settings（macOS 为 `/Library/Application Support/ClaudeCode/managed-settings.json`）> `settings.local.json` > `settings.json`（后两个在 projects 根目录的上一级，即 `~/.claude/`）；都没有时按默认 30 天。从不写入、不修改这些设置（Q16）。按每个 Claude 会话文件的修改时间加上这个期限算出删除时间，7 天内到期（或已过期、等 Claude Code 下次启动删除）的会话和源文件已删除的会话数显示在界面顶部（`/api/cleanup`）和 `doctor` 里，并说明归档里的内容会保留。提醒和清理提示只在数据变化（`change_log` 的最新序号变了）时重新计算，最多每分钟一次，此外每小时一次（期限随时间推移）；背后的 dry run 在只读连接上执行，每棵树之间让出事件循环，不会让服务卡住。
 - 每次真正清理了文档之后，对 `search_docs` 执行一次 `optimize`（真实数据副本上约 0.8 秒），而不是让每个清理事务里的删除都去重写大段——后者在同一份数据上要 6 分钟以上。删除文档的事务同时在 `app_state` 记下 `search_optimize`，`optimize` 之后清掉；如果在两者之间崩溃，下一个打开数据库的写入方（`serve`、`ingest --once`、`prune`、`rebuild`，都先执行 `migrate`）先执行 `optimize`。
 - dry run 的字节数是估计：树引用的 blob 和 raw_chunks 的存储大小，加上按文档数分摊的全文索引大小；和别的树共用的 blob 也算在内，所以可能偏大。真正执行时按大小清理的循环每个事务后重新量 `page_count - freelist_count`。迁移 0008 给所有 blob 引用列建了部分索引（否则删除每个 blob 的外键检查都要全表扫描；本机副本上从 4 分钟以上降到约 29 秒）；`PRAGMA incremental_vacuum` 要一直 step 到结束才释放全部空闲页（SQLite 方言把它当作有结果的语句执行）。
@@ -447,13 +474,48 @@ interface Redactor {                                         // 写入远端前�
 | `GET /api/sessions/:id/context?step=<seq>` | 第 N 步发出时模型实际看到的上下文 |
 | `GET /api/headers/:id`、`GET /api/headers/diff?a=&b=` | 请求快照及其差异 |
 | `GET /api/blobs/:ref` | 按需加载的大块内容 |
-| `GET /api/raw?file=&offset=&len=` | 原始 JSON 记录 |
+| `GET /api/raw?file=&offset=&len=` | 一条原始 JSON 记录：范围必须正好是一条已导入的记录（见下面「原始记录」），不是任意字节范围；不是已知记录或源文件已删除 404，源文件在上次导入之后变了 409 `source_changed` |
 | `GET /api/stream`（别名 `/api/events`） | SSE（§5.5）：`change`、`resync`、`progress` 事件和心跳 |
 | `GET /api/search?q=&agent=&cwd=&session=&kind=&from=&to=&limit=&cursor=` | 全文检索，返回 `SearchResponse`（`hits`、命中所在的 `sessions`、`nextCursor`）；`kind` 为 `block` 或 `tool_call`，`limit` 1–200（默认 50） |
 | `GET /api/cleanup` | Claude 清理提醒 `CleanupReminder`（§5.6） |
-| `GET /api/status` | 服务和导入状态 `ingest`：`mode`（worker / 线程内）、`running`、`progress`（`IngestProgress`：`phase` 为 `scan` / `idle`、`filesDone`、`filesTotal`、`current`；启动后第一次扫描前为 null）、`lastError`（出错的文件之后成功导入时清空）、`restarts`、`searchBackfill`（补索引的进度）、`lastPrune`（最近一次清理的时间、会话数、释放的字节）；当前各适配器版本（`adapterVersions`） |
+| `POST /api/ingest/scan` | 立即扫描一遍（§5.4 第 8 步）；202 `IngestJobResponse`；写锁被占 / 已有任务时 409 |
+| `POST /api/ingest/mode` | 运行中切换导入模式，body `{ "mode": "live" \| "manual" }`；不持久化 |
+| `POST /api/ingest/import` | 导入任意位置的会话文件，body `{ "paths": [绝对路径…], "agent"?: … }`；**要求导入令牌**（`authorization: Bearer <token>`，没有或不对 401）；202 `IngestJobResponse`，结果的个数和前 50 条在 `/api/status` 的 `job.import` |
+| `POST /api/ingest/import/report` | body `{ "id": 任务号 }`，同样要求令牌；返回最近一次导入的完整 `ImportReport`（不是最近一次或还没结束时 404） |
+| `GET /api/status` | `pid`；导入模式 `ingestMode`（`live` / `manual`）；`job`（正在跑或最近一次的扫描 / 导入：`IngestJobState`，`state` 为 `running` / `done` / `error`，没跑过为 null）；服务和导入状态 `ingest`（`manual` 空闲时 `running` 为 false）：`mode`（worker / 线程内）、`running`、`progress`（`IngestProgress`：`phase` 为 `scan` / `idle`、`filesDone`、`filesTotal`、`current`；启动后第一次扫描前为 null）、`lastError`（出错的文件之后成功导入时清空）、`restarts`、`searchBackfill`（补索引的进度）、`lastPrune`（最近一次清理的时间、会话数、释放的字节）；当前各适配器版本（`adapterVersions`） |
 
-只监听 `127.0.0.1`，不向外发出任何请求；`Host` 头不是 `127.0.0.1:<port>` 或 `localhost:<port>` 的请求返回 403（防 DNS rebinding）。显示时隐藏 `creator_user_id`、`creator_account_id`（Codex `session_meta`）、`userEmail` 这类账号字段（键列表 `PRIVATE_KEYS` 在 `packages/model`）：
+只监听 `127.0.0.1`，不向外发出任何请求；`Host` 头不是 `127.0.0.1:<port>` 或 `localhost:<port>` 的请求返回 403（防 DNS rebinding）。
+
+**除了 `POST /api/ingest/*` 这几个接口，所有接口都是只读的 GET。** 在它们出现之前，浏览器里的任何网页最多只能让 server 读数据（而且读不到响应）；这几个接口会让 server 做事（扫描、切换模式、读指定路径的文件），所以必须保证别的网站的页面发不出来。浏览器允许跨站页面不经询问就发"简单请求"（GET，或 `text/plain` / 表单类型的 POST），所以下面每一条都是这种请求满足不了的：
+- 只接受 POST，其他方法 405（`Allow: POST`）；
+- `content-type` 必须是 `application/json`，否则 415；
+- 必须带自定义头 `x-agent-observer: 1`，否则 403。JSON 类型和自定义头都会让浏览器先发 CORS 预检，而 server **不发任何 CORS 头**（预检得到 405、没有 `access-control-*`），跨源请求在浏览器里就被拦下；
+- 带了 `Origin` 而它不是 server 自己的源（`http://127.0.0.1:<port>` / `http://localhost:<port>`；`null` 也不算）的 403；`Sec-Fetch-Site` 不是 `same-origin` / `none` 的 403。浏览器之外的客户端（CLI）两个头都不发；
+- `Host` 白名单照常生效；
+- body 最大 256 KiB，必须是 JSON 对象。**边收边限**：`content-length` 超过上限的在读 body 之前就返回 413；没有 `content-length`（分块传输）的逐块读，超过上限的部分不保留；再多读（并丢弃）最多 1 MiB，body 在这之内结束就正常返回 413，否则带 `connection: close` 返回 413 并不再读（还在发送的客户端可能先看到连接被重置）。内存占用不随 body 大小增长；
+- `/api/ingest/import`（和 `/api/ingest/import/report`）另外**要求导入令牌**（见下面「信任边界」）：先查令牌，再读 body、再看任何路径，所以没有令牌的调用方对文件系统什么都探测不到（文件存在与否、是不是会话文件，回答都是同一个 401）。`paths` 是 1–1000 个**绝对路径**（相对路径、`~` 开头的整个请求 400）；只打开 `.jsonl` / `.jsonl.zst` 的普通文件，以及名叫 `agent-<id>.jsonl` 的子 agent transcript 旁边的 `agent-<id>.meta.json`（§5.4 第 8 步的规则，所以不会读 `~/.codex/auth.json` 或任何别的文件，名字像 `.jsonl` 的符号链接也骗不过去）；响应里只有个数和每个文件的状态（`imported` / `unchanged` / `duplicate` / `skipped` / `error` 和原因：识别失败的原因是固定的几句话，流水线出错的原因和 `status.lastError` 一样是错误消息），**从不返回文件内容**；路径和其他字符串一样经过脱敏；
+- 同一时间只跑一个扫描或导入。
+
+每条都有测试（跨源 `Origin`、缺自定义头、错误的 content-type、错误的 `Host`、对这些路由发 GET、预检没有 CORS 头、分块的超大 body、没有令牌的导入）。页面自己的请求是同源的 JSON POST 加自定义头。
+
+**信任边界。** 上面的防护挡的是浏览器里别的网站的页面；本机的非浏览器进程（任何能连 `127.0.0.1` 的本地用户）不受它们限制。所以按接口能做什么分两级：
+- **读，以及触发扫描 / 切换模式**：信任回环上的客户端，和以前一样（读接口本来就对它们开放；扫描和切换不接受模式以外的任何输入，做的事和 `serve` 自己会做的一样）。
+- **导入**会让 server 去读调用方指定的路径，所以要求调用方证明自己读得了这个用户的文件：`serve` 启动时生成一个随机令牌（32 字节），写到数据库目录下的 `server.token`（权限 0600；先用 `wx` 写一个新文件再 rename 过去，所以文件从不为空、从不对别人可读；每次启动换新，正常退出时删除，只删内容还是自己那个令牌的文件）。`POST /api/ingest/import` 和 `/api/ingest/import/report` 要求 `authorization: Bearer <令牌>`，按常数时间比较，不对就 401。`agent-observer import` 转交时读这个文件；网页不提供导入，也拿不到令牌。同一个数据库目录下先后启动两个 server 时，后启动的覆盖令牌文件，先启动的那个就不再接受转交（重启它即可）。
+
+**打开源文件**（`packages/source/src/open.ts`，导入、之后的每次扫描、查看原始记录都只走这一个入口，配置根目录下的文件和导入的文件都一样）：一个路径登记时是 transcript，之后可能被换成别的东西，所以每次打开都重新检查：`lstat` 必须是普通文件；用 `O_NOFOLLOW`（lstat 之后才换上来的符号链接不跟）和 `O_NONBLOCK`（换上来的 FIFO 不会卡住 open）打开；对打开的描述符 `fstat`，必须是普通文件，而且就是 lstat 看到的那个（dev / ino 相同）；导入的文件还要求 `realpath(路径) === 路径`（登记的就是 realpath，所以上层目录被换成链接也通不过）。通不过的文件按不存在处理：标 `missing`、会话读作 `source_missing`、数据保留，**从不读取**。副作用：配置根目录下本身是符号链接的 transcript 文件不再被导入（根目录自己或上层目录是链接不受影响）。
+
+**原始记录**（`/api/raw`）只给已导入的整条记录，不能当成按偏移读文件的接口：
+- 先查原始存档（Claude）：存档里有这一段就只从存档给，源文件根本不打开；
+- 否则（Codex，或存档已被清理）回源文件读，要同时满足：
+  - 请求的范围是数据库里**某一行记下的 raw ref**（同一个文件、同样的偏移和长度；在这个文件所属会话的各张派生表里查），而且落在已提交的偏移之内；
+  - 文件登记的状态是在的（`missing` 的不读：它的路径上可能是别的东西，拒绝它的那次扫描记下的正是那个东西的 stat；`superseded` 的 ref 已经转到接手的副本上）；
+  - 文件通过上面的打开检查，并且 dev / ino 还是检查点里记下的那个文件（路径上换成另一个普通文件，不论是复制的还是硬链接的，都不读）；
+  - 再按文件的来源分两种：
+    - **配置根目录下的文件**：只要求文件不短于已提交的偏移。agent 一直在往这些文件里追加，追加不能挡住已经读过的记录（按「和检查点完全一致」来要求时实测：每 2 秒追加一次有 4% 的请求失败，每秒 2 次 20%，每秒 10 次 61%，手动模式下到下一次扫描之前 100%）。代价：根目录下的文件被**原地改写**后，在下一次扫描把这个会话重建之前，已知 ref 上读到的是这个文件自己的新字节（和加这些规则之前一样）。另外，配置的根目录是被信任的位置：根目录下 transcript 路径上换成了别的文件（另一个 inode）时，扫描之前不读它，但下一次扫描会把它当作被改写的 transcript 重新导入（一直如此），之后它的内容就是这个会话的内容。
+    - **导入的文件**：必须和检查点**完全一致**（大小、mtime、ctime 都和导入最后一次看到它时相同）。导入的文件没有人跟着，变了就不能假定偏移上还是原来的记录；同一个 inode 被原地改写也不读，即使把 mtime 改回去（ctime 会变）。所以导入的文件在上次导入之后有任何变化（包括追加）时，它的原始记录在下一次扫描（或再导入）之前取不到；手动模式下没有自动的扫描，要等用户点「立即扫描」。
+  - 两种来源都有的残留情况：文件中间某一行被原地改成**等长**的另一行，大小不变、开头 4 KiB 和已提交位置之前的 4 KiB 也没变，扫描判定为没有新内容（只记下新的 stat），之后这条 ref 上给出的是改写后的那一行。读到的仍然只是这个登记文件自己的内容，不会是别的文件。
+- **取不到时说明原因**：记录是已知的、文件也在，只是和上次导入时不一样了（上面两种来源里任何一条没通过，或者 ref 上现在不是完整的一行）→ `409`，code `source_changed`，消息「源文件在上次导入之后有变化，下一次扫描后可以查看原始记录」。范围不是已知的记录、源文件已删除（且没有存档）→ `404`，消息以「原始记录不可用」开头。页面按原样显示这两句；409 时带「重试」按钮，手动模式下加一句「点『立即扫描』」；不自动重试，但收到变化事件或一次扫描 / 导入结束时，会重新请求正显示着错误的原始记录，所以通常不用手动点。
+- 两种情况下范围都必须**正好是一行**：起点是行首（偏移 0 或前一个字节是换行）、中间没有换行、后面紧跟行结束符；行内的一段、跨行的范围、猜出来的长度都返回 404。（从存档给的只要求这一条：存档里的字节就是导入时读到的原文，不会再变。）显示时隐藏 `creator_user_id`、`creator_account_id`（Codex `session_meta`）、`userEmail` 这类账号字段（键列表 `PRIVATE_KEYS` 在 `packages/model`）：
 - 返回的 JSON 删掉这些键。
 - 从这些字段的值里提取**原子值**：其中的邮箱地址和 UUID；整个值是单个 token（不含空白）时取整个值。Claude Code 的 `session_context.userEmail` 是一整段话，只取其中的地址。
 - 导入时把学到的值随批次提交（`IngestBatch.privateValues`），存储按并集保存在 `app_state`（键 `private_values`），跨所有文件和会话（包括子 agent）有效，不经任何 API 返回。
@@ -478,7 +540,9 @@ interface Redactor {                                         // 写入远端前�
 
 ## 7. 界面
 
-**会话列表**：按项目（cwd）分组，用 agent 标签区分来源，显示状态（live / 已结束 / 源文件已删除 / 已清理）、模型、轮数、总 token、压缩次数。支持过滤（状态、agent）。首次导入时顶栏显示导入进度（已处理 / 总文件数），以及实时状态（● live / ○ polling）。
+**会话列表**：按项目（cwd）分组，用 agent 标签区分来源，显示状态（live / 已结束 / 源文件已删除 / 已清理）、模型、轮数、总 token、压缩次数。支持过滤（状态、agent）。首次导入时顶栏显示导入进度（已处理 / 总文件数），以及实时状态（● live / ○ polling；手动模式下显示“手动”）。
+
+**导入控制**（顶栏，§5.4 第 8 步）：状态指示旁边是“实时 / 手动”开关，切换即 `POST /api/ingest/mode`；悬停提示写明切换只对这次运行有效、不保存，下次启动仍按配置 `ingest.mode` 和 `serve --manual`。再旁边是“立即扫描”按钮：扫描进行中禁用并显示进度（“扫描中 4/12…”），结束后显示结果（已导入 / 未变 / 错误的个数）；被拒绝时（写锁被别的进程占着、已有任务）或任务失败时，原因完整地显示在顶栏下面的一条可关闭的横幅里（不截断、可换行）。顶栏的标签只写“local”（页面现在能触发扫描，不再标 read-only）；手动模式下空的会话列表提示去点“立即扫描”。任务结束时页面刷新一次数据，所以手动模式下扫描完也能看到新内容。
 
 **全文搜索**：顶栏的搜索框跳到结果页（`#/search?q=`），可按 agent 和种类（文本 / 工具调用）过滤，按会话分组显示脱敏后的片段；点一条命中打开会话并跳到那一轮、那一步或那个工具调用（`#/session/<id>?turn=&step=&call=`）。
 

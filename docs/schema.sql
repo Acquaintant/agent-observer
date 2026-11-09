@@ -37,13 +37,16 @@ CREATE TABLE sources(
   id             INTEGER PRIMARY KEY,
   kind           TEXT NOT NULL CHECK (kind IN ('claude-code', 'codex')),
   root_path      TEXT NOT NULL UNIQUE,
-  archive_policy TEXT NOT NULL CHECK (archive_policy IN ('raw', 'blobs'))  -- claude-code=raw, codex=blobs
+  archive_policy TEXT NOT NULL CHECK (archive_policy IN ('raw', 'blobs')), -- claude-code=raw, codex=blobs
+  -- 0013：文件从哪来。'root' = 配置的根目录（会被扫描）；'import' = 手动导入的文件所属的来源，
+  -- 每个 agent 一行，root_path 为 'import:<agent>'（不是文件系统路径）。design.md §5.4 第 8 步
+  origin         TEXT NOT NULL DEFAULT 'root' CHECK (origin IN ('root', 'import'))
 ) STRICT;
 
 CREATE TABLE files(
   id                INTEGER PRIMARY KEY,
   source_id         INTEGER NOT NULL REFERENCES sources(id),
-  path              TEXT    NOT NULL UNIQUE,
+  path              TEXT    NOT NULL UNIQUE,                    -- 导入的文件存 realpath；路径被另一个会话的文件占用后改为 'replaced:<id>:<原路径>'（不是路径，从不打开）
   role              TEXT    NOT NULL CHECK (role IN ('main', 'subagent', 'subagent_meta')),
   native_session_id TEXT,                               -- 用于识别改写/迁移后的同一会话
   codec             TEXT    NOT NULL DEFAULT 'none' CHECK (codec IN ('none', 'zstd')),

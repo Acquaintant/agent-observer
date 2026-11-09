@@ -1,9 +1,8 @@
-import { createReadStream } from 'node:fs';
-import { open } from 'node:fs/promises';
 import { basename, sep } from 'node:path';
 import type { DiscoveredFile } from '@agent-observer/model';
 import { type FileStat, statFile } from './fingerprint';
 import { codexLive } from './liveness';
+import { openSourceFile, type SourceOpenOptions } from './open';
 import { zstdContentSize, zstdPieces, zstdValidate } from './zstd';
 
 /** What the ingest checkpoint remembers about a file. */
@@ -84,21 +83,29 @@ function isArchived(f: DiscoveredFile): boolean {
  * the header does not declare it), or the stat size. -1 when unreadable or corrupt.
  */
 export async function codexLength(f: DiscoveredFile): Promise<number> {
+  const o = openOf(f);
   if (f.codec === 'zstd') {
-    const n = await zstdContentSize(f.path);
+    const n = await zstdContentSize(f.path, o);
     if (n !== null) return n;
-    return zstdValidate(f.path).catch(() => -1);
+    return zstdValidate(f.path, o).catch(() => -1);
   }
-  return (await statFile(f.path))?.size ?? -1;
+  return (await statFile(f.path, o))?.size ?? -1;
+}
+
+/** How a discovered file is opened: an imported one must still be its own real path. */
+export function openOf(f: Pick<DiscoveredFile, 'imported'>): SourceOpenOptions {
+  return { exact: f.imported === true };
 }
 
 /** Decompressed bytes of a Codex file, streamed. */
 async function* codexBytes(f: DiscoveredFile): AsyncGenerator<Uint8Array> {
   if (f.codec === 'zstd') {
-    yield* zstdPieces(f.path);
+    yield* zstdPieces(f.path, openOf(f));
     return;
   }
-  for await (const b of createReadStream(f.path) as AsyncIterable<Buffer>) {
+  const src = await openSourceFile(f.path, openOf(f));
+  if (!src) throw new Error(`${f.path}: not a regular file any more`);
+  for await (const b of src.fh.createReadStream() as AsyncIterable<Buffer>) {
     yield new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
   }
 }
@@ -113,9 +120,9 @@ export async function isCodexPrefix(
   long: DiscoveredFile,
 ): Promise<boolean> {
   if (short.codec !== 'none') return false;
-  let fh: Awaited<ReturnType<typeof open>> | undefined;
+  const fh = (await openSourceFile(short.path, openOf(short)))?.fh;
+  if (!fh) return false;
   try {
-    fh = await open(short.path, 'r');
     let pos = 0;
     for await (const piece of codexBytes(long)) {
       const n = Math.min(piece.length, len - pos);
@@ -130,7 +137,7 @@ export async function isCodexPrefix(
   } catch {
     return false;
   } finally {
-    await fh?.close();
+    await fh.close();
   }
 }
 
@@ -164,8 +171,9 @@ async function cachedPrefix(
 /**
  * Groups Codex files by thread id (design.md §5.4 step 5): the same session can be a live
  * `.jsonl`, its compressed `.jsonl.zst`, and a copy moved into archived_sessions. Copies are
- * ranked longest first (a resumed session's `.jsonl` extends its older `.zst`); ties prefer
- * `.zst` (immutable), then archived_sessions, then the path. A `.jsonl` that is being written
+ * ranked longest first (a resumed session's `.jsonl` extends its older `.zst`); ties prefer a
+ * copy under a root to an imported one, then `.zst` (immutable), then archived_sessions, then
+ * the path. A `.jsonl` that is being written
  * (modified within `CODEX_LIVE_MS`) and is newer than the longest copy goes first even when it
  * is shorter and is *not* a byte prefix of it (it diverged: the live session, and the prefix
  * check then decides append or rebuild). A shorter live `.jsonl` that is a prefix adds nothing
@@ -180,7 +188,11 @@ export async function pickCodexPrimaries(
   for (const f of files) {
     if (f.agent !== 'codex' || !f.nativeSessionId) continue;
     const list = byId.get(f.nativeSessionId) ?? [];
-    list.push({ f, len: await codexLength(f), mtime: (await statFile(f.path))?.mtimeMs ?? 0 });
+    list.push({
+      f,
+      len: await codexLength(f),
+      mtime: (await statFile(f.path, openOf(f)))?.mtimeMs ?? 0,
+    });
     byId.set(f.nativeSessionId, list);
   }
   const out: CodexGroup[] = [];
@@ -188,6 +200,8 @@ export async function pickCodexPrimaries(
     list.sort(
       (a, b) =>
         b.len - a.len ||
+        // Of equally long copies, one under a configured root goes before an imported one.
+        Number(a.f.imported === true) - Number(b.f.imported === true) ||
         Number(b.f.codec === 'zstd') - Number(a.f.codec === 'zstd') ||
         Number(isArchived(b.f)) - Number(isArchived(a.f)) ||
         (a.f.path < b.f.path ? -1 : a.f.path > b.f.path ? 1 : 0),
@@ -199,6 +213,8 @@ export async function pickCodexPrimaries(
         (x) =>
           x !== longest &&
           x.f.codec === 'none' &&
+          // An imported copy is a one-off: its fresh mtime is the copy's, not a writer's.
+          !x.f.imported &&
           codexLive('none', x.mtime, now) &&
           x.mtime > longest.mtime,
       )

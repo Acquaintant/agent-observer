@@ -21,6 +21,7 @@ export {
   type IngestRoots,
   type QuarantinedFile,
   type ScanReport,
+  summarizeScan,
   WORKER_CRASH_ERROR,
 } from './coordinator';
 export {
@@ -29,6 +30,7 @@ export {
   type FileTaskDeps,
   type FileTaskOutcome,
   type FileTaskResult,
+  fileOfCheckpoint,
   ingestFile,
   rebuildFromArchive,
   sessionIdForFile,
@@ -43,7 +45,10 @@ export { statsDelta } from './stats';
 export {
   coalesceChanges,
   type HostToWorker,
+  type IngestJob,
+  type IngestJobResult,
   type IngestWorkerConfig,
+  runIngestJob,
   runIngestWorker,
   serveIngest,
   type WorkerToHost,

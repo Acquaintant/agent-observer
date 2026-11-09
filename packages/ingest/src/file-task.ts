@@ -25,6 +25,7 @@ import {
   claudeSubagentSessionId,
   codexSessionId,
   type DiscoveredFile,
+  type IngestOutcome,
   type Parser,
   PRIVATE_KEYS,
   privateValues,
@@ -34,12 +35,14 @@ import {
 } from '@agent-observer/model';
 import {
   classifyClaudePath,
+  classifyCodexPath,
   classifyFileChange,
   hasCompleteLine,
   headHash,
   headHashOf,
   type LineChunk,
   linesFromBytes,
+  openOf,
   type ReadOptions,
   readLines,
   statFile,
@@ -54,6 +57,7 @@ import {
   type ChangeSet,
   emptyBatch,
   type FileCheckpoint,
+  type FileRegistration,
   type IngestBatch,
   type IngestRepository,
   type RawChunk,
@@ -75,6 +79,46 @@ export function sessionIdForFile(file: DiscoveredFile): SessionId {
   return file.role === 'subagent' && file.subagentId
     ? claudeSubagentSessionId(native, file.subagentId)
     : claudeSessionId(native);
+}
+
+/**
+ * The `DiscoveredFile` a registered file stands for. A file under a configured root is
+ * classified by its path, as discovery does; an imported file (any location, any name) by what
+ * was recorded when it was recognised: agent, role, codec and `native_session_id`
+ * (`<session>/agent-<id>` for a Claude subagent). Null when it is not a session file.
+ */
+export function fileOfCheckpoint(cp: FileCheckpoint): DiscoveredFile | null {
+  if (!cp.imported) {
+    return cp.agent === 'codex'
+      ? classifyCodexPath(cp.rootPath, cp.path)
+      : classifyClaudePath(cp.rootPath, cp.path);
+  }
+  const [native, subagentId] = (cp.nativeSessionId ?? '').split('/agent-');
+  if (!native) return null;
+  return {
+    agent: cp.agent,
+    path: cp.path,
+    rootPath: cp.rootPath,
+    imported: true,
+    role: cp.role,
+    codec: cp.codec,
+    nativeSessionId: native,
+    ...(subagentId ? { subagentId } : {}),
+  };
+}
+
+/** What `ensureFile` needs to register `file`. */
+export function registrationOf(file: DiscoveredFile): FileRegistration {
+  const nativeSessionId = nativeIdForFile(file);
+  return {
+    agent: file.agent,
+    rootPath: file.rootPath,
+    path: file.path,
+    role: file.role,
+    codec: file.codec,
+    ...(nativeSessionId !== undefined ? { nativeSessionId } : {}),
+    ...(file.imported ? { imported: true } : {}),
+  };
 }
 
 /** Parser + assembler for one file, positioned at `offset` / `line`. */
@@ -104,25 +148,31 @@ export interface FileTaskDeps {
   onChanges?: (changes: ChangeSet) => void;
   now?: () => number;
   /**
+   * An explicit import: an imported file whose content was rewritten replaces its session
+   * (a scan refuses it; see `IMPORT_CHANGED_ERROR`).
+   */
+  allowImportedRewrite?: boolean;
+  /**
    * Paths whose `error` status was already retried by this process. When given, an errored file
    * is retried once even if its stat did not change; without it only a stat change retries.
    */
   retried?: Set<string>;
 }
 
-export type FileTaskOutcome =
-  | 'unchanged'
-  | 'ingested'
-  | 'rebuilt'
-  | 'missing'
-  | 'skipped'
-  | 'error';
+export type FileTaskOutcome = IngestOutcome;
 
 /**
  * `lastError` of a file that crashed the ingest worker (design.md §5.4). Such a file is not
  * retried at process start, only once its stat changes.
  */
 export const WORKER_CRASH_ERROR = 'too large / crashed the ingest worker';
+
+/**
+ * `lastError` of an imported file whose path came to hold other content than what was imported
+ * (design.md §5.4 step 8): the file reads as missing and is left alone while its stat stays the
+ * same.
+ */
+export const IMPORT_CHANGED_ERROR = 'the path no longer holds the file that was imported';
 
 export interface FileTaskResult {
   outcome: FileTaskOutcome;
@@ -254,7 +304,10 @@ export async function ingestFile(
   }
   const repo = deps.repo;
   const now = deps.now ?? Date.now;
-  const stat = await statFile(file.path);
+  // Every open of the file goes through `openSourceFile` (source/open.ts): a path that is no
+  // longer a regular file (or, imported, no longer its own real path) reads as missing.
+  const src = openOf(file);
+  const stat = await statFile(file.path, src);
   let cp = await repo.getFileCheckpoint(file.path);
   if (!stat) {
     if (cp && cp.status !== 'missing') {
@@ -263,18 +316,17 @@ export async function ingestFile(
     }
     return { outcome: 'skipped', batches: 0, lines: 0 };
   }
-  if (!cp) {
-    const nativeSessionId = nativeIdForFile(file);
-    cp = await repo.ensureFile({
-      agent: file.agent,
-      rootPath: file.rootPath,
-      path: file.path,
-      role: file.role,
-      codec: file.codec,
-      ...(nativeSessionId !== undefined ? { nativeSessionId } : {}),
-    });
-  }
+  if (!cp) cp = await repo.ensureFile(registrationOf(file));
   const fileId = cp.fileId;
+  if (
+    cp.status === 'missing' &&
+    cp.lastError === IMPORT_CHANGED_ERROR &&
+    !deps.allowImportedRewrite &&
+    statUnchanged(cp, stat)
+  ) {
+    // The bytes a scan already refused (see below): still not the imported file.
+    return { outcome: 'missing', fileId, sessionId, batches: 0, lines: 0 };
+  }
   const reappeared = cp.status === 'missing';
   if (reappeared) {
     // The file is back: it is no longer missing, so it does not block its own rebuild (only
@@ -311,9 +363,9 @@ export async function ingestFile(
     const probe = !zst
       ? undefined
       : cp.committedOffset > 0
-        ? await zstdProbe(file.path, cp.committedOffset)
+        ? await zstdProbe(file.path, cp.committedOffset, src)
         : {
-            size: (await zstdContentSize(file.path)) ?? 0,
+            size: (await zstdContentSize(file.path, src)) ?? 0,
             headHash: null,
             tailFp: null,
             lineAfter: true,
@@ -323,8 +375,8 @@ export async function ingestFile(
     // to a short file do not look like a rewrite.
     const head = probe
       ? probe.headHash
-      : await headHash(file.path, Math.min(stat.size, cp.committedOffset));
-    const tail = probe ? probe.tailFp : await tailFingerprint(file.path, cp.committedOffset);
+      : await headHash(file.path, Math.min(stat.size, cp.committedOffset), src);
+    const tail = probe ? probe.tailFp : await tailFingerprint(file.path, cp.committedOffset, src);
     const change = classifyFileChange(
       // A compressed file's stored size is its on-disk size; compare prefixes only.
       probe ? { ...cp, size: -1, mtimeMs: null } : cp,
@@ -339,7 +391,9 @@ export async function ingestFile(
       change === 'appended' &&
       !stale &&
       cp.status === 'active' &&
-      !(probe ? probe.lineAfter : await hasCompleteLine(file.path, cp.committedOffset, stat.size))
+      !(probe
+        ? probe.lineAfter
+        : await hasCompleteLine(file.path, cp.committedOffset, stat.size, src))
     ) {
       // Only a partial line was added (or the file was merely touched): record the stat, so
       // the next poll is cheap, without re-parsing or touching any rows.
@@ -355,6 +409,33 @@ export async function ingestFile(
         }),
       );
       return { outcome: 'unchanged', fileId, sessionId, batches: 0, lines: 0 };
+    }
+    if (change === 'rewritten' && file.imported && !deps.allowImportedRewrite) {
+      // An imported file is not followed: when its path comes to hold other bytes (the prefix
+      // that was imported is gone), a scan does not take them as "the same file" and rebuild
+      // the session from them. The registration reads as missing (rows and archive kept); the
+      // stat is recorded so the same bytes are not looked at again. Only an explicit import
+      // of the path replaces the session (design.md §5.4 step 8).
+      await repo.markFileMissing(fileId);
+      await repo.commitBatch(
+        emptyBatch({
+          fileId,
+          dev: stat.dev,
+          ino: stat.ino,
+          size: stat.size,
+          mtimeMs: stat.mtimeMs,
+          ctimeMs: stat.ctimeMs,
+          lastError: IMPORT_CHANGED_ERROR,
+        }),
+      );
+      return {
+        outcome: 'missing',
+        fileId,
+        sessionId,
+        batches: 0,
+        lines: 0,
+        error: IMPORT_CHANGED_ERROR,
+      };
     }
     let rebuilt = false;
     if (change === 'rewritten' || stale) {
@@ -381,7 +462,7 @@ export async function ingestFile(
       stat,
       now,
       undefined,
-      zst ? new ZstdLines(file.path) : undefined,
+      zst ? new ZstdLines(file.path, src) : undefined,
     );
     return { ...r, outcome: rebuilt ? 'rebuilt' : 'ingested', fileId, sessionId };
   } catch (e) {
@@ -428,11 +509,19 @@ async function run(
   const archiveRaw = adapter.agent === 'claude-code' && archive === undefined;
   const mem = archive;
   const lines$ = (o: ReadOptions): AsyncIterable<LineChunk> | Iterable<LineChunk> =>
-    mem ? linesFromBytes(mem, o) : zst ? zst.lines(o) : readLines(file.path, o);
+    mem
+      ? linesFromBytes(mem, o)
+      : zst
+        ? zst.lines(o)
+        : readLines(file.path, { ...o, exact: file.imported === true });
   const head = async (end: number) =>
-    mem ? headHashOf(mem, end) : zst ? zst.headHash(end) : headHash(file.path, end);
+    mem ? headHashOf(mem, end) : zst ? zst.headHash(end) : headHash(file.path, end, openOf(file));
   const tail = async (end: number) =>
-    mem ? tailFingerprintOf(mem, end) : zst ? zst.tailFp(end) : tailFingerprint(file.path, end);
+    mem
+      ? tailFingerprintOf(mem, end)
+      : zst
+        ? zst.tailFp(end)
+        : tailFingerprint(file.path, end, openOf(file));
   // An archive replay keeps the session `source_missing` from its first batch on.
   const status: SessionStatus = archive
     ? 'source_missing'
@@ -580,7 +669,7 @@ export async function rebuildFromArchive(
   }[] = [];
   for (const cp of await repo.listFiles({ agent: 'claude-code' })) {
     if (cp.status === 'superseded') continue;
-    const file = classifyClaudePath(cp.rootPath, cp.path);
+    const file = fileOfCheckpoint(cp);
     if (!file) continue;
     let id: SessionId;
     try {
