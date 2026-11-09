@@ -127,10 +127,6 @@ pnpm smoke:browser  # 可选：用无头 Chrome 跑一遍主要页面（需先 p
 - [技术架构](docs/architecture.md)：包划分、依赖规则、各模块职责、测试策略
 - [建表语句](docs/schema.sql)
 
-## 进度
-
-v1（M0–M5）已完成。v2 计划接入 Claude Code 的原始请求记录（补齐压缩提示词和原始输出）、Codex 的 OTel 计时数据、PostgreSQL 存储和远端写入前的密钥脱敏。
-
 ## 许可
 
 MIT
