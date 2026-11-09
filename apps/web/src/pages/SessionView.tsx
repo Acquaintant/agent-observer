@@ -158,12 +158,15 @@ export function SessionView({ sessionId, jump }: { sessionId: string; jump?: Jum
   const jt = jump?.turn;
   const js = jump?.step;
   const jc = jump?.call;
+  const jk = jump?.compaction;
   useEffect(() => {
     if (jt === undefined) return;
     if (jc) jumpToTool(sessionId, jt, jc);
+    // `?compaction=` comes from a search hit in the compaction prompt: that is on 摘要.
+    else if (jk !== undefined) jumpToCompaction(sessionId, jt, jk, 'summary');
     else if (js !== undefined) jumpToStep(sessionId, jt, js);
     else jumpToTurn(sessionId, jt);
-  }, [sessionId, jt, js, jc]);
+  }, [sessionId, jt, js, jc, jk]);
   if (tree.error)
     return <p className="p-4 text-sm text-rose-600">{(tree.error as Error).message}</p>;
   if (!tree.data) return <p className="p-4 text-sm text-zinc-400">loading…</p>;

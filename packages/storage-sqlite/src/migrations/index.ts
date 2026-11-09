@@ -20,6 +20,7 @@ import { searchBodies } from './0010_search_bodies';
 import { fkIndexes } from './0011_fk_indexes';
 import { stubStatus } from './0012_stub_status';
 import { sourceOrigin } from './0013_source_origin';
+import { rawBodies } from './0014_raw_bodies';
 
 export interface NamedMigration {
   version: number;
@@ -41,6 +42,7 @@ export const MIGRATIONS: readonly NamedMigration[] = [
   { version: 11, name: '0011_fk_indexes', migration: fkIndexes },
   { version: 12, name: '0012_stub_status', migration: stubStatus },
   { version: 13, name: '0013_source_origin', migration: sourceOrigin },
+  { version: 14, name: '0014_raw_bodies', migration: rawBodies },
 ];
 
 export const SCHEMA_VERSION: number = MIGRATIONS.length;

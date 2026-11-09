@@ -4,7 +4,14 @@
 
 import { existsSync } from 'node:fs';
 import { resolve, sep } from 'node:path';
-import { Coordinator, type FileTaskOutcome, summarizeScan } from '@agent-observer/ingest';
+import {
+  Coordinator,
+  type FileTaskOutcome,
+  type RawBodyRestore,
+  type RawBodyScan,
+  restoreRawBodies,
+  summarizeScan,
+} from '@agent-observer/ingest';
 import {
   type AgentKind,
   type ApiError,
@@ -21,7 +28,7 @@ import {
 } from '@agent-observer/storage';
 import { accountSources, learnAccountValues } from './account-sources';
 import { MUTATION_HEADER } from './app';
-import { LISTEN_HOST, type ResolvedConfig } from './config';
+import { LISTEN_HOST, type ResolvedConfig, rawBodiesOf } from './config';
 import { readServerToken, serverTokenPath } from './server-token';
 import { openStorage } from './storage';
 import { acquireWriterLock, WriterLockError } from './writer-lock';
@@ -32,6 +39,10 @@ export interface OnceReport {
   errors: string[];
   sessions: number;
   ms: number;
+  /** Raw API bodies whose stored content this run dropped for their age (design.md §5.6). */
+  rawBodiesExpired?: number;
+  /** What the raw-bodies directory gave in this run (absent when it is not in use). */
+  rawBodies?: RawBodyScan;
 }
 
 type OpenStorage = Awaited<ReturnType<typeof openStorage>>;
@@ -70,6 +81,7 @@ async function withCoordinator<T>(
         repo: storage.ingest,
         roots: { claudeCode: config.claudeRoots, codex: config.codexRoots },
         claudeSessionsDirs: config.claudeSessionsDirs,
+        rawBodies: rawBodiesOf(config),
         onError: (m) => errors.push(m),
       });
       c.setPrivateValues(values);
@@ -89,13 +101,16 @@ async function withCoordinator<T>(
 export function runIngestOnce(config: ResolvedConfig): Promise<OnceReport> {
   const t0 = Date.now();
   return withCoordinator(config, async (c, { errors }) => {
-    const s = summarizeScan(await c.scanOnce());
+    const scan = await c.scanOnce();
+    const s = summarizeScan(scan);
     return {
       files: s.files,
       outcomes: s.outcomes,
       errors,
       sessions: s.sessions,
       ms: Date.now() - t0,
+      ...(scan.rawBodiesExpired ? { rawBodiesExpired: scan.rawBodiesExpired.expired } : {}),
+      ...(scan.rawBodies ? { rawBodies: scan.rawBodies } : {}),
     };
   });
 }
@@ -327,6 +342,87 @@ export function runRebuild(
   });
 }
 
+/** What `rebuild --raw-bodies` did. */
+export interface RawBodiesRestoreReport extends RawBodyRestore {
+  dir: string | null;
+  /** Bodies of pruned sessions: never restored. */
+  pruned: number;
+  /** The age limit that applied (0: none). */
+  maxAgeDays: number;
+  errors: string[];
+  ms: number;
+}
+
+/**
+ * `agent-observer rebuild --raw-bodies` (design.md §5.6): the way back after a wrong clock or
+ * a mistaken `retention.rawBodies.maxAgeDays`. Raw bodies whose content was dropped for their
+ * age, or given up for a missing file, are read again from the directory (nothing there is
+ * ever deleted) when they are within the current limit and their files are there. Bodies of
+ * pruned sessions stay as they are. Under the writer lock, like every rebuild.
+ */
+export function runRestoreRawBodies(config: ResolvedConfig): Promise<RawBodiesRestoreReport> {
+  const t0 = Date.now();
+  return withCoordinator(config, async (_c, x) => {
+    const total: RawBodyRestore = { active: false, checked: 0, restored: 0, tooOld: 0, noFiles: 0 };
+    for (const cfg of rawBodiesOf(config)) {
+      const r = await restoreRawBodies({ repo: x.storage.ingest }, cfg);
+      total.active ||= r.active;
+      total.checked += r.checked;
+      total.restored += r.restored;
+      total.tooOld += r.tooOld;
+      total.noFiles += r.noFiles;
+    }
+    const stats = await x.storage.query.getRawBodyStats();
+    return {
+      ...total,
+      dir: config.rawBodiesDir,
+      pruned: stats.pruned,
+      maxAgeDays: config.retention.rawBodiesMaxAgeDays ?? 0,
+      errors: x.errors,
+      ms: Date.now() - t0,
+    };
+  });
+}
+
+/** One line for `rebuild --raw-bodies` (counts only). */
+export function formatRestoreReport(r: RawBodiesRestoreReport): string {
+  if (!r.active)
+    return `raw bodies: nothing to read (${r.dir ?? 'the Claude Code source is off'}${r.dir ? ' has no index.jsonl' : ''})`;
+  const limit = r.maxAgeDays > 0 ? `the ${r.maxAgeDays}-day limit` : 'any limit (there is none)';
+  return (
+    `raw bodies: restored ${r.restored} of ${r.checked} looked at (expired, or with a file gone); ` +
+    `${r.tooOld} still older than ${limit}, ${r.noFiles} without their files in the directory; ` +
+    `${r.pruned} of pruned sessions are not restored; in ${r.ms} ms`
+  );
+}
+
+/**
+ * One line for `ingest --once`. What became of the raw bodies read in this run is said in
+ * words: a body whose file is not there is waited for while its call is less than ten minutes
+ * old (by the index line's time), and counted as "file not there" after that. Which of the two
+ * depends only on that time and the clock.
+ */
+export function formatOnceReport(r: OnceReport): string {
+  const b = r.rawBodies;
+  const bodies =
+    b && b.lines + b.stored + b.pending + b.missing > 0
+      ? `; raw bodies: ${b.lines} index line(s) read, ${b.stored} stored` +
+        (b.pending > 0
+          ? `, ${b.pending} waiting for a file (calls less than 10 minutes old)`
+          : '') +
+        (b.missing > 0 ? `, ${b.missing} with a file not there (given up)` : '') +
+        (b.expired > 0 ? `, ${b.expired} already past their retention (not read)` : '') +
+        (b.final > 0 ? `, ${b.final} dropped earlier (not read again)` : '')
+      : '';
+  return (
+    `${r.files} files, ${r.sessions} sessions in ${r.ms} ms: ${JSON.stringify(r.outcomes)}` +
+    bodies +
+    (r.rawBodiesExpired
+      ? `; dropped the stored content of ${r.rawBodiesExpired} raw API bodies past their retention (their files are not touched)`
+      : '')
+  );
+}
+
 /**
  * `agent-observer prune [--dry-run]` (design.md §5.6). The real run takes the writer lock (stop
  * `serve` first, or let its schedule prune); the dry run only reads, on a read-only
@@ -370,5 +466,5 @@ export function formatPruneReport(r: PruneReport): string {
   const mb = (n: number) => `${(n / 1024 / 1024).toFixed(1)} MiB`;
   const age = r.trees.filter((t) => t.reason === 'age').length;
   const size = r.trees.length - age;
-  return `${r.dryRun ? 'would prune' : 'pruned'} ${r.prunedSessions.length} session(s) in ${r.trees.length} tree(s) (${age} by age, ${size} by size): ${r.blobsRemoved} blobs, ${r.rawChunksRemoved} raw chunks, ${r.searchDocsRemoved} search docs; database ${mb(r.bytesBefore)} → ${r.dryRun ? '~' : ''}${mb(r.bytesAfter)}${r.dryRun ? ' (estimate)' : `, ${mb(r.bytesReleased)} released to the file system`}`;
+  return `${r.dryRun ? 'would prune' : 'pruned'} ${r.prunedSessions.length} session(s) in ${r.trees.length} tree(s) (${age} by age, ${size} by size): ${r.rawBodiesExpired} raw API bodies past their retention, ${r.blobsRemoved} blobs, ${r.rawChunksRemoved} raw chunks, ${r.searchDocsRemoved} search docs; database ${mb(r.bytesBefore)} → ${r.dryRun ? '~' : ''}${mb(r.bytesAfter)}${r.dryRun ? ' (estimate)' : `, ${mb(r.bytesReleased)} released to the file system`}`;
 }

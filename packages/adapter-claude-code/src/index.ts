@@ -19,3 +19,10 @@ export const claudeCodeAdapter: Adapter = {
     file.agent === 'claude-code' && (file.role === 'main' || file.role === 'subagent'),
   createParser: (ctx) => new ClaudeCodeParser(ctx),
 };
+export {
+  parseRawIndexLine,
+  type RawIndexEntry,
+  type RawRequestPart,
+  type SplitRawRequest,
+  splitRawRequest,
+} from './raw-body';

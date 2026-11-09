@@ -1,0 +1,340 @@
+{
+  "name": "raw-bodies",
+  "agent": "claude-code",
+  "title": "Short Claude Code session with its raw API request / response bodies and a /compact",
+  "sessions": [
+    "81ef124f-c95f-4fde-8182-b1b52230c0ce"
+  ],
+  "files": [
+    {
+      "file": "project-1/81ef124f-c95f-4fde-8182-b1b52230c0ce.jsonl",
+      "kind": "claude-main",
+      "lines": 123,
+      "bytes": 480803,
+      "versions": [
+        "2.1.319"
+      ],
+      "models": [
+        "claude-haiku-5-5"
+      ],
+      "recordTypes": {
+        "api-request": 5,
+        "api-request-shape": 2,
+        "assistant": 7,
+        "atis-latch": 8,
+        "attachment": 50,
+        "cost-state": 4,
+        "last-prompt": 8,
+        "mode": 5,
+        "queue-operation": 8,
+        "session-owner": 8,
+        "system/compact_boundary": 1,
+        "system/stop_hook_summary": 3,
+        "tools-used": 5,
+        "user": 9
+      },
+      "attachmentTypes": {
+        "agent_listing_delta": 2,
+        "credential_org": 2,
+        "date": 2,
+        "deferred_tools_delta": 4,
+        "environment": 2,
+        "file": 1,
+        "hook_success": 16,
+        "mcp_instructions_delta": 3,
+        "model": 2,
+        "prompt_snapshot": 4,
+        "remote_session_change": 2,
+        "session_context": 2,
+        "skill_listing": 2,
+        "thinking_drop": 1,
+        "total_tokens_reminder": 5
+      },
+      "turnStarts": {
+        "sdk": 3
+      },
+      "turnEnds": 0,
+      "steps": 5,
+      "contentBlockTypes": {
+        "text": 3,
+        "thinking": 2,
+        "tool_result": 2,
+        "tool_use": 2
+      },
+      "toolUses": {
+        "Bash": 1,
+        "Read": 1
+      },
+      "hookEvents": {
+        "PostToolBatch": 2,
+        "PostToolUse": 2,
+        "PreToolUse": 4,
+        "SessionStart": 5,
+        "Stop": 3
+      },
+      "compaction": {
+        "trigger": "manual",
+        "preTokens": 29606,
+        "postTokens": 9256,
+        "durationMs": 10189,
+        "hasLogicalParentUuid": true,
+        "preservedMessages": 5,
+        "compactSummaryRecords": 1
+      }
+    },
+    {
+      "file": "raw-bodies/index.jsonl",
+      "kind": "claude-raw-index",
+      "lines": 6,
+      "bytes": 2470
+    },
+    {
+      "file": "raw-bodies/2ecf3c0c-2978-4887-ad3b-5eb5ecb0d5e4.request.json",
+      "kind": "claude-raw-body",
+      "lines": 1,
+      "bytes": 75241
+    },
+    {
+      "file": "raw-bodies/req_011Cgrrymmarru5nGsjUxyfp.response.json",
+      "kind": "claude-raw-body",
+      "lines": 1,
+      "bytes": 1164
+    },
+    {
+      "file": "raw-bodies/cb15cad4-9b70-4d04-8842-9c672461cf29.request.json",
+      "kind": "claude-raw-body",
+      "lines": 1,
+      "bytes": 1735
+    },
+    {
+      "file": "raw-bodies/req_011Cgrryw9QdLUbyKmshDfxq.response.json",
+      "kind": "claude-raw-body",
+      "lines": 1,
+      "bytes": 954
+    },
+    {
+      "file": "raw-bodies/9bf13432-48dc-4cf5-85aa-694bd76919c6.request.json",
+      "kind": "claude-raw-body",
+      "lines": 1,
+      "bytes": 77313
+    },
+    {
+      "file": "raw-bodies/req_011Cgrs2Y4g6UrAo5YvgTtuj.response.json",
+      "kind": "claude-raw-body",
+      "lines": 1,
+      "bytes": 1060
+    },
+    {
+      "file": "raw-bodies/833a285d-031c-4064-8d26-97219d716b1a.request.json",
+      "kind": "claude-raw-body",
+      "lines": 1,
+      "bytes": 6025
+    },
+    {
+      "file": "raw-bodies/req_011Cgrs37HvoUmqAN7i6X2Dg.response.json",
+      "kind": "claude-raw-body",
+      "lines": 1,
+      "bytes": 2366
+    },
+    {
+      "file": "raw-bodies/23f3f053-7038-4f82-95c6-3089bbae4869.request.json",
+      "kind": "claude-raw-body",
+      "lines": 1,
+      "bytes": 88325
+    },
+    {
+      "file": "raw-bodies/req_011Cgrs3R4mLsrx2JjU3YLwM.response.json",
+      "kind": "claude-raw-body",
+      "lines": 1,
+      "bytes": 8053
+    },
+    {
+      "file": "raw-bodies/7a1af56f-641f-4260-9d72-64cdba047cf1.request.json",
+      "kind": "claude-raw-body",
+      "lines": 1,
+      "bytes": 78580
+    },
+    {
+      "file": "raw-bodies/req_011Cgrs4Gz7SZcBeFJHb8hiC.response.json",
+      "kind": "claude-raw-body",
+      "lines": 1,
+      "bytes": 2317
+    }
+  ],
+  "windows": [
+    {
+      "file": "project-1/81ef124f-c95f-4fde-8182-b1b52230c0ce.jsonl",
+      "ranges": [
+        [
+          0,
+          18
+        ],
+        [
+          21,
+          33
+        ],
+        [
+          35,
+          51
+        ],
+        [
+          53,
+          63
+        ],
+        [
+          65,
+          111
+        ],
+        [
+          118,
+          133
+        ]
+      ],
+      "originalLines": 134,
+      "note": "the whole transcript except `api-request-blob` records"
+    },
+    {
+      "file": "raw-bodies/index.jsonl",
+      "ranges": [
+        [
+          0,
+          5
+        ]
+      ],
+      "originalLines": 6,
+      "note": "every index line of the session"
+    },
+    {
+      "file": "raw-bodies/2ecf3c0c-2978-4887-ad3b-5eb5ecb0d5e4.request.json",
+      "ranges": [
+        [
+          0,
+          0
+        ]
+      ],
+      "originalLines": 1,
+      "note": "the whole file"
+    },
+    {
+      "file": "raw-bodies/req_011Cgrrymmarru5nGsjUxyfp.response.json",
+      "ranges": [
+        [
+          0,
+          0
+        ]
+      ],
+      "originalLines": 1,
+      "note": "the whole file"
+    },
+    {
+      "file": "raw-bodies/cb15cad4-9b70-4d04-8842-9c672461cf29.request.json",
+      "ranges": [
+        [
+          0,
+          0
+        ]
+      ],
+      "originalLines": 1,
+      "note": "the whole file"
+    },
+    {
+      "file": "raw-bodies/req_011Cgrryw9QdLUbyKmshDfxq.response.json",
+      "ranges": [
+        [
+          0,
+          0
+        ]
+      ],
+      "originalLines": 1,
+      "note": "the whole file"
+    },
+    {
+      "file": "raw-bodies/9bf13432-48dc-4cf5-85aa-694bd76919c6.request.json",
+      "ranges": [
+        [
+          0,
+          0
+        ]
+      ],
+      "originalLines": 1,
+      "note": "the whole file"
+    },
+    {
+      "file": "raw-bodies/req_011Cgrs2Y4g6UrAo5YvgTtuj.response.json",
+      "ranges": [
+        [
+          0,
+          0
+        ]
+      ],
+      "originalLines": 1,
+      "note": "the whole file"
+    },
+    {
+      "file": "raw-bodies/833a285d-031c-4064-8d26-97219d716b1a.request.json",
+      "ranges": [
+        [
+          0,
+          0
+        ]
+      ],
+      "originalLines": 1,
+      "note": "the whole file"
+    },
+    {
+      "file": "raw-bodies/req_011Cgrs37HvoUmqAN7i6X2Dg.response.json",
+      "ranges": [
+        [
+          0,
+          0
+        ]
+      ],
+      "originalLines": 1,
+      "note": "the whole file"
+    },
+    {
+      "file": "raw-bodies/23f3f053-7038-4f82-95c6-3089bbae4869.request.json",
+      "ranges": [
+        [
+          0,
+          0
+        ]
+      ],
+      "originalLines": 1,
+      "note": "the whole file"
+    },
+    {
+      "file": "raw-bodies/req_011Cgrs3R4mLsrx2JjU3YLwM.response.json",
+      "ranges": [
+        [
+          0,
+          0
+        ]
+      ],
+      "originalLines": 1,
+      "note": "the whole file"
+    },
+    {
+      "file": "raw-bodies/7a1af56f-641f-4260-9d72-64cdba047cf1.request.json",
+      "ranges": [
+        [
+          0,
+          0
+        ]
+      ],
+      "originalLines": 1,
+      "note": "the whole file"
+    },
+    {
+      "file": "raw-bodies/req_011Cgrs4Gz7SZcBeFJHb8hiC.response.json",
+      "ranges": [
+        [
+          0,
+          0
+        ]
+      ],
+      "originalLines": 1,
+      "note": "the whole file"
+    }
+  ]
+}

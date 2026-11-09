@@ -40,6 +40,7 @@ node apps/cli/dist/main.mjs serve
 | `agent-observer import <文件或目录>... [--agent claude-code\|codex]` | 导入任意位置的会话文件（`.jsonl` / `.jsonl.zst`，目录会被递归查找），自动识别是哪个 agent 的记录 |
 | `agent-observer rebuild [<session-id>]` | 从源文件重建全部会话（约 35 秒）或单个会话 |
 | `agent-observer rebuild --reset-derived` | 强制重置派生数据并重新导入；会先列出将丢失的会话 |
+| `agent-observer rebuild --raw-bodies` | 把因过期（或文件当时不在）而没有内容的原始请求，从目录里还在的文件重新读入；只读仍在保留期限内的 |
 | `agent-observer prune [--dry-run]` | 按保留规则清理旧会话的大块内容（会话结构永久保留） |
 | `agent-observer doctor` | 检查配置、数据库、数据来源和清理提醒 |
 
@@ -96,6 +97,23 @@ node apps/cli/dist/main.mjs serve
 - `ingest.mode`：`live`（默认）或 `manual`。自动清理（`retention.auto`）只在实时模式下运行。
 - `retention`：自动清理默认关闭；`prune --dry-run` 和网页上的提示会显示可以释放多少空间。
 - `privacy.extraValues`：额外需要遮蔽的值（例如 Codex 账号的邮箱）。修改后重启服务，已有的搜索索引会自动重新遮蔽。
+
+## 原始请求（可选）
+
+只对 Claude Code 有效。开启后，每一步都能看到真正发给模型的请求（system、工具定义、消息、参数）和原始响应，压缩详情里能看到压缩时用的提示词（也能搜到），“第 N 步模型看到了什么”旁边多出取自请求本身的精确数字。
+
+agent-observer 不会替你开启，也不会改 Claude Code 的配置。自己加一行（shell 配置文件里，或写进用户级的 `~/.claude/settings.json` 的 `env`；项目级 settings 里写了不生效），然后新开会话：
+
+```sh
+mkdir -p ~/.agent-observer/raw-bodies
+export OTEL_LOG_RAW_API_BODIES=file:$HOME/.agent-observer/raw-bodies
+```
+
+- 这个开关没有正式文档，可能随 Claude Code 版本变化；`agent-observer doctor` 和页面顶栏的“原始请求”会显示是否在接收。
+- 那个目录是你的：agent-observer 只读，从不删除里面的文件，它会一直增长，需要你自己清理。已导入的内容在数据库里，删文件不影响查看。
+- 数据库里的原始内容默认保留 30 天（`retention.rawBodies.maxAgeDays`，设为 `0` 表示永久保留），到期后自动清除——每次扫描结束时检查，不需要运行 `prune`，也和 `retention.auto` 无关。清除的只是数据库里的内容，目录里的文件不动。把期限改大不会让已清除的内容自己回来（时钟错了、期限设小了时）：文件还在的话，运行 `agent-observer rebuild --raw-bodies`。
+- 没有开启时页面上不会出现任何相关内容；入口是顶栏的“原始请求”。
+- 目录可以用配置 `sources.claude-code.rawBodiesDir` 改。Codex 不提供请求内容，没有这一项。
 
 ## 隐私
 

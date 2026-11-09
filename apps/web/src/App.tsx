@@ -3,6 +3,7 @@ import { type FormEvent, useEffect, useState } from 'react';
 import { useCleanup, useIngestProgress } from './api/client';
 import { useEventStream } from './api/live';
 import { IngestControls, IngestNotice } from './components/IngestControls';
+import { RawBodiesPage } from './components/RawBody';
 import { SearchPage } from './pages/SearchPage';
 import { SessionList } from './pages/SessionList';
 import { SessionView } from './pages/SessionView';
@@ -104,6 +105,9 @@ export function App() {
         <span className="text-xs text-zinc-500">local</span>
         <IngestControls />
         <IngestProgress />
+        <a href="#/raw-bodies" className="text-xs text-sky-700 dark:text-sky-400">
+          原始请求
+        </a>
         <SearchBox initial={route.page === 'search' ? route.q : ''} />
       </header>
       <IngestNotice />
@@ -116,6 +120,8 @@ export function App() {
             sessionId={route.sessionId}
             {...(route.jump ? { jump: route.jump } : {})}
           />
+        ) : route.page === 'raw-bodies' ? (
+          <RawBodiesPage />
         ) : route.page === 'search' ? (
           <SearchPage
             q={route.q}

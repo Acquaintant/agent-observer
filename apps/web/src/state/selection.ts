@@ -5,7 +5,14 @@ export type Selection =
   | { kind: 'turn'; sessionId: string; turnSeq: number }
   | { kind: 'step'; sessionId: string; turnSeq: number; stepSeq: number }
   | { kind: 'tool'; sessionId: string; turnSeq: number; callId: string }
-  | { kind: 'compaction'; sessionId: string; turnSeq: number; seq: number }
+  | {
+      kind: 'compaction';
+      sessionId: string;
+      turnSeq: number;
+      seq: number;
+      /** Open the detail on this tab (a search hit in the compaction prompt: 摘要). */
+      tab?: 'summary';
+    }
   | { kind: 'header'; sessionId: string; turnSeq: number; from?: string; to: string };
 
 /** Ledger rows of one epoch shown dimmed: the content a selected compaction shadowed. */
@@ -66,11 +73,16 @@ export function jumpToTurn(sessionId: string, turnSeq: number): void {
 }
 
 /** Selects compaction `seq` (listed in turn `turnSeq`), expands the turn and scrolls to its row. */
-export function jumpToCompaction(sessionId: string, turnSeq: number, seq: number): void {
+export function jumpToCompaction(
+  sessionId: string,
+  turnSeq: number,
+  seq: number,
+  tab?: 'summary',
+): void {
   const ui = useUi.getState();
   const turnId = `${sessionId}#t${turnSeq}`;
   ui.expandTurn(turnId);
-  ui.select({ kind: 'compaction', sessionId, turnSeq, seq });
+  ui.select({ kind: 'compaction', sessionId, turnSeq, seq, ...(tab ? { tab } : {}) });
   ui.setFocus(`${turnId}:k${seq}`);
 }
 

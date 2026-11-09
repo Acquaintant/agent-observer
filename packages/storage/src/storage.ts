@@ -3,8 +3,10 @@ import type {
   CompactionId,
   ContextCurve,
   ContextSnapshot,
+  EpochMs,
   HeaderDiff,
   PageRequest,
+  RawBodyResponse,
   RawRef,
   RequestHeader,
   SearchFilter,
@@ -18,7 +20,19 @@ import type {
   TurnDetail,
   TurnId,
 } from '@agent-observer/model';
-import type { FileCheckpoint, FileFilter, FileRegistration, IngestBatch, RawChunk } from './batch';
+import type {
+  FileCheckpoint,
+  FileFilter,
+  FileRegistration,
+  IngestBatch,
+  RawBodyBatch,
+  RawBodyDir,
+  RawBodyExpiry,
+  RawBodyPending,
+  RawBodyStats,
+  RawBodyStatus,
+  RawChunk,
+} from './batch';
 import type { BlobStore } from './blob-store';
 import type { Change, ChangeSet, Resync } from './changes';
 import type { PruneReport, RetentionPolicy } from './retention';
@@ -137,6 +151,47 @@ export interface IngestRepository {
    * `policy.dryRun` only reads (it works on a read-only connection).
    */
   prune(policy: RetentionPolicy): Promise<PruneReport>;
+  /** The checkpoint of a raw-bodies directory, created at the first call (design.md §4.4). */
+  ensureRawBodyDir(path: string): Promise<RawBodyDir>;
+  /**
+   * Upserts captured API calls (by directory + request id) with their blobs and the directory
+   * checkpoint in one transaction, then links what can be linked: a body to the step whose
+   * `nativeRequestId` is its message id (in the session or one of its subagents), a `compact`
+   * body to the compaction it precedes. Bodies are archive-layer rows: a derived reset keeps
+   * them and only clears the links, which `commitBatch` restores as the steps come back.
+   * Rows whose content was dropped (`expired`, `pruned`) are left as they are, and so is the
+   * blob store: only blobs a written row references are stored. Returns how many of the
+   * batch's bodies are linked.
+   */
+  commitRawBodies(batch: RawBodyBatch): Promise<{ linked: number }>;
+  /**
+   * Bodies of a directory without their content, by row id: `pending` (the default: those
+   * waiting for a file), `missing` (given up) or `restorable` (given up or expired: what
+   * `rebuild --raw-bodies` looks at). `afterRowId` / `limit` page through them.
+   */
+  listPendingRawBodies(
+    dirId: number,
+    opts?: { which?: 'pending' | 'missing' | 'restorable'; afterRowId?: number; limit?: number },
+  ): Promise<RawBodyPending[]>;
+  /**
+   * The status of the bodies with these request ids (those that exist): ingest does not read
+   * the files of a body whose content was dropped for good.
+   */
+  rawBodyStatuses(
+    dirId: number,
+    requestIds: readonly string[],
+  ): Promise<Map<string, RawBodyStatus>>;
+  /**
+   * Drops the content of raw bodies older than `maxAgeDays` (their pieces and response, and
+   * the blobs nothing else references); the rows, their counts and the compaction prompts
+   * stay. Nothing else is touched: no session data, no file. It does not depend on
+   * `retention.auto`: ingest calls it at the end of every scan (design.md §5.6).
+   */
+  expireRawBodies(opts: {
+    maxAgeDays: number;
+    now?: EpochMs;
+    dryRun?: boolean;
+  }): Promise<RawBodyExpiry>;
   /**
    * Indexes up to `maxRows` rows written before the search index was maintained (a database
    * upgraded from schema 6; design.md §5.3). Idempotent; `done` once nothing is left.
@@ -181,6 +236,18 @@ export interface QueryRepository {
    * the record is known and the source file is there but changed since it was imported.
    */
   getRaw(ref: RawRef): Promise<string | null>;
+  /**
+   * The captured API call linked to a step or to a compaction (design.md §4.4), with the size
+   * of each piece and, when the thread can be followed, what exactly the model was sent.
+   * `body: null` with `absent: 'not_captured'` when nothing is linked.
+   */
+  getRawBody(target: RawBodyTarget): Promise<RawBodyResponse>;
+  /**
+   * The request put back together (params, system, tools, messages) or the response, as
+   * parsed JSON; null when there is no body or its content is gone.
+   */
+  getRawBodyJson(target: RawBodyTarget, which: 'request' | 'response'): Promise<unknown | null>;
+  getRawBodyStats(): Promise<RawBodyStats>;
   /** Change log entries after `changeSeq`, or `'resync'` when they were already trimmed. */
   changesSince(changeSeq: number): Promise<Change[] | Resync>;
   /** Highest change_log seq (0 when empty); the SSE stream starts here (design.md §5.5). */
@@ -191,6 +258,14 @@ export interface QueryRepository {
    */
   privateValues(): Promise<string[]>;
 }
+
+/**
+ * What a raw body hangs on: a step, or a compaction, of a session. A compaction can have
+ * several calls: the one that produced its summary, unless `requestId` names another.
+ */
+export type RawBodyTarget =
+  | { sessionId: SessionId; stepSeq: number }
+  | { sessionId: SessionId; compactionSeq: number; requestId?: string };
 
 /** Factory signature implementations export and the contract tests consume. */
 export type StorageFactory = () => Promise<Storage> | Storage;

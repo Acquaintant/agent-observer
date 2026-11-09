@@ -25,6 +25,7 @@ import { Badge, ENCRYPTED_LABEL, KV, NotRecorded, Section } from './common';
 import { stepLabel, stepNumbers } from './curve-geometry';
 import { duration, tokens, when } from './format';
 import { diffLines, systemLines } from './line-diff';
+import { CompactionRawBody } from './RawBody';
 
 const KIND_STYLE: Record<string, string> = {
   summary: 'bg-fuchsia-100 text-fuchsia-800 dark:bg-fuchsia-900/40 dark:text-fuchsia-300',
@@ -312,7 +313,9 @@ function TriggerTab({ d }: { d: Detail }) {
                 d.summary &&
                 decodeContentFlags(d.summary.flags).includes('encrypted')
                   ? ENCRYPTED_LABEL
-                  : '未记录（v2 可补）'}
+                  : k.sessionId.startsWith('codex:')
+                    ? '未记录（Codex 不提供）'
+                    : '未记录（开启“原始请求”后可记录）'}
               </li>
             ))}
           </ul>
@@ -354,11 +357,21 @@ function SummaryTab({ d }: { d: Detail }) {
   const k = d.compaction;
   return (
     <>
-      <Section title="Prompt">
-        <span className="text-xs italic text-zinc-400">
-          {k.missing.includes('prompt') ? '未记录（v2 可补）' : 'not shown'}
-        </span>
-      </Section>
+      {d.rawBody ? (
+        <CompactionRawBody
+          body={d.rawBody}
+          calls={d.rawCalls ?? [d.rawBody]}
+          compactionId={`${k.sessionId}#k${k.seq}`}
+        />
+      ) : (
+        <Section title="Prompt">
+          <span className="text-xs italic text-zinc-400">
+            {k.sessionId.startsWith('codex:')
+              ? '未记录（Codex 不提供请求内容）'
+              : '未记录（开启“原始请求”后，新的压缩会记录提示词）'}
+          </span>
+        </Section>
+      )}
       <Section title="Summary">{d.summary ? <BlockView b={d.summary} /> : <NotRecorded />}</Section>
     </>
   );
@@ -419,9 +432,18 @@ function CompareTab({ d }: { d: Detail }) {
 }
 
 /** The four-tab compaction detail. */
-export function CompactionDetail({ sessionId, seq }: { sessionId: string; seq: number }) {
+export function CompactionDetail({
+  sessionId,
+  seq,
+  initialTab,
+}: {
+  sessionId: string;
+  seq: number;
+  /** The tab to open on (default 触发). */
+  initialTab?: Tab;
+}) {
   const q = useCompaction(compactionId(sessionId as never, seq));
-  const [tab, setTab] = useState<Tab>('trigger');
+  const [tab, setTab] = useState<Tab>(initialTab ?? 'trigger');
   const tabId = (t: Tab) => `k${seq}-tab-${t}`;
   const panelId = `k${seq}-panel`;
   const onTabKey = (e: React.KeyboardEvent<HTMLButtonElement>) => {

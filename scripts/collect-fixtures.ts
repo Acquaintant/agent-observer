@@ -15,6 +15,10 @@
  *                              whole transcript, so the pre-compaction context is complete)
  *   --only <agent/name,...>    write only these fixtures (e.g. claude-code/compaction-full);
  *                              the others are neither selected nor rewritten
+ *   --claude-raw-bodies <uuid> the Claude session of the raw-bodies fixture (required for it)
+ *   --raw-bodies-dir <dir>     the directory Claude Code wrote that session's raw API bodies to
+ *                              (\`OTEL_LOG_RAW_API_BODIES=file:<dir>\`): its index lines and body
+ *                              files for that session are redacted into the fixture
  *   --codex <uuid>             pick this Codex thread for the Codex fixture
  *   --max-bytes <n>            size budget per fixture (default 2000000)
  *   --max-full-bytes <n>       size budget of compaction-full (default 3000000)
@@ -85,6 +89,8 @@ function parseCli() {
         'claude-compaction': { type: 'string' },
         'claude-subagent': { type: 'string' },
         'claude-compaction-full': { type: 'string' },
+        'claude-raw-bodies': { type: 'string' },
+        'raw-bodies-dir': { type: 'string' },
         codex: { type: 'string' },
         only: { type: 'string' },
         'max-bytes': { type: 'string', default: '2000000' },
@@ -125,7 +131,14 @@ interface SourceFile {
   outPath: string;
   lines: string[];
   window: Window;
-  kind: 'claude-main' | 'claude-subagent' | 'claude-meta' | 'codex';
+  kind:
+    | 'claude-main'
+    | 'claude-subagent'
+    | 'claude-meta'
+    | 'codex'
+    /** `raw-bodies/index.jsonl` and the body files next to it (design.md §4.4). */
+    | 'claude-raw-index'
+    | 'claude-raw-body';
   /** Applied to each parsed record before redaction (and before the shape / leak checks). */
   transform?: (rec: Rec) => Rec;
 }
@@ -309,6 +322,118 @@ function withoutRequestBlobs(recs: (Rec | null)[]): [number, number][] {
     else ranges.push([i, i]);
   });
   return ranges;
+}
+
+/**
+ * `metadata.user_id` of a request body is a JSON string holding the device id, the account
+ * uuid and the session id. The first two are account identifiers that look like plain ids
+ * (hex, UUID), which the redactor keeps: they are replaced here, shape kept; the keys and the
+ * session id stay (it is the session's public id everywhere else in the fixture), and
+ * `redactFixture` puts this value back after the generic redaction, which would scramble the
+ * string as text.
+ */
+const HEX = '0123456789abcdef';
+
+function redactUserId(redactor: FixtureRedactor, originals: Set<string>) {
+  return (rec: Rec): Rec => {
+    const meta = rec.metadata as Rec | undefined;
+    const raw = meta && typeof meta.user_id === 'string' ? meta.user_id : null;
+    if (raw === null) return rec;
+    let next = redactor.scramble(raw, 'user-id');
+    try {
+      const o = JSON.parse(raw) as Record<string, unknown>;
+      for (const [k, v] of Object.entries(o)) {
+        if (k === 'session_id' || typeof v !== 'string') continue;
+        originals.add(v);
+        const placeholder = redactor.scramble(v, `user-id.${k}`);
+        // A hex id or UUID stays one (the scramble draws from all letters and digits).
+        o[k] = /^[0-9a-f-]+$/.test(v)
+          ? [...placeholder]
+              .map((ch) => (ch === '-' ? ch : HEX[(ch.codePointAt(0) as number) % 16]))
+              .join('')
+          : placeholder;
+      }
+      next = JSON.stringify(o);
+    } catch {
+      originals.add(raw);
+    }
+    return { ...rec, metadata: { ...meta, user_id: next } };
+  };
+}
+
+/** Account values taken out of request bodies: checked against every output file. */
+const RAW_BODY_ACCOUNT_VALUES = new Set<string>();
+
+/**
+ * A short session captured with `OTEL_LOG_RAW_API_BODIES=file:<dir>`: its whole transcript
+ * (without `api-request-blob` records), and from the directory the index lines of that session
+ * with the request / response files they name.
+ */
+function selectClaudeRawBodies(
+  sessions: ClaudeSession[],
+  redactor: () => FixtureRedactor,
+  want?: string,
+  dir?: string,
+): Fixture | null {
+  if (!want || !dir) {
+    log('claude raw-bodies: needs --claude-raw-bodies <uuid> and --raw-bodies-dir <dir>');
+    return null;
+  }
+  const s = sessions.find((x) => x.uuid === want);
+  if (!s) return null;
+  const lines = readLines(s.path);
+  const recs = lines.map(parseLine);
+  const index = readLines(join(dir, 'index.jsonl')).filter(
+    (l) => str(parseLine(l)?.session_id) === want,
+  );
+  const files: SourceFile[] = [
+    {
+      outPath: '',
+      lines,
+      window: {
+        ranges: withoutRequestBlobs(recs),
+        note: 'the whole transcript except `api-request-blob` records',
+      },
+      kind: 'claude-main',
+      transform: shrinkMedia,
+    },
+    {
+      outPath: 'index.jsonl',
+      lines: index,
+      window: { ranges: [[0, index.length - 1]], note: 'every index line of the session' },
+      kind: 'claude-raw-index',
+    },
+  ];
+  const fixUserId = (rec: Rec) => redactUserId(redactor(), RAW_BODY_ACCOUNT_VALUES)(rec);
+  for (const l of index) {
+    const e = parseLine(l);
+    for (const key of ['request_file', 'response_file'] as const) {
+      const name = str(e?.[key]);
+      if (!name || !/^[A-Za-z0-9][A-Za-z0-9._-]*\.(request|response)\.json$/.test(name)) continue;
+      // One JSON document per file: a single "line".
+      const doc = JSON.stringify(JSON.parse(readFileSync(join(dir, name), 'utf8')));
+      files.push({
+        outPath: name,
+        lines: [doc],
+        window: { ranges: [[0, 0]], note: 'the whole file' },
+        kind: 'claude-raw-body',
+        ...(key === 'request_file' ? { transform: fixUserId } : {}),
+      });
+    }
+  }
+  return {
+    name: 'raw-bodies',
+    agent: 'claude-code',
+    title: 'Short Claude Code session with its raw API request / response bodies and a /compact',
+    sessions: [s.uuid],
+    projectDir: s.projectDir,
+    notes: [
+      'Captured with `OTEL_LOG_RAW_API_BODIES=file:<dir>` set on the command line only (`claude -p`, then `--resume` for a second turn, `/compact` and one more turn). `raw-bodies/` is that directory: `index.jsonl` and one `.request.json` / `.response.json` per API call.',
+      'The joins hold after redaction: `message_uuid` = transcript record `uuid`, `message_id` = `message.id`, `request_id` = `requestId`; the `compact` call matches no transcript record and is paired with the compaction by time.',
+      '`metadata.user_id` of the request bodies had its device id and account uuid replaced (same shape); the session id in it is kept.',
+    ],
+    files,
+  };
 }
 
 /** The smallest whole Claude session with a compaction (boundary + summary) that fits. */
@@ -711,6 +836,24 @@ function redactFixture(fx: Fixture, redactor: FixtureRedactor, problems: string[
       for (const p of findProse(red).slice(0, 3)) {
         problems.push(`${where}: prose-like text survived at ${p}`);
       }
+      if (f.kind === 'claude-raw-index') {
+        // The names of the body files are ids plus a fixed suffix (the files are written
+        // under these names), and `query_source` is an enum of Claude Code's (`sdk`,
+        // `compact`, …): the index must keep them.
+        for (const k of ['request_file', 'response_file', 'query_source'] as const) {
+          if (typeof rec[k] === 'string') (red as Rec)[k] = rec[k];
+        }
+      }
+      if (f.kind === 'claude-raw-body') {
+        // `metadata.user_id` is JSON inside a string. The transform has already replaced the
+        // device id and the account uuid in it by placeholders of the same shape; the generic
+        // redaction would then scramble the string as text (its keys and the session id too).
+        // The embedded JSON keeps its structure: keys as they are, and the session id, which
+        // is the session's public id everywhere else in the fixture.
+        const meta = rec.metadata as Rec | undefined;
+        const out = (red as Rec).metadata as Rec | undefined;
+        if (meta && out && typeof meta.user_id === 'string') out.user_id = meta.user_id;
+      }
       outLines.push(JSON.stringify(red));
     });
     const text = f.kind === 'claude-meta' ? `${outLines.join('\n')}\n` : `${outLines.join('\n')}\n`;
@@ -730,6 +873,8 @@ function resolveOutPath(o: Output, f: Output['files'][number]): string {
   if (o.fixture.agent === 'codex') return f.outPath;
   const project = o.claudeProjectDir ?? 'project';
   const uuid = o.fixture.sessions[0] as string;
+  if (f.kind === 'claude-raw-index' || f.kind === 'claude-raw-body')
+    return `raw-bodies/${f.outPath}`;
   return f.kind === 'claude-main' ? `${project}/${uuid}.jsonl` : `${project}/${uuid}/${f.outPath}`;
 }
 
@@ -755,6 +900,8 @@ function coverage(o: Output): Record<string, unknown> {
       .filter((r): r is Rec => r !== null);
     if (f.kind === 'claude-meta')
       return { file: resolveOutPath(o, f), kind: f.kind, meta: recs[0] ?? null };
+    if (f.kind === 'claude-raw-index' || f.kind === 'claude-raw-body')
+      return { file: resolveOutPath(o, f), kind: f.kind, lines: f.lines, bytes: f.bytes };
     if (o.fixture.agent === 'claude-code') {
       const contentBlocks = recs.flatMap((r) => {
         const c = get(r, 'message', 'content');
@@ -903,6 +1050,13 @@ function readme(o: Output, cov: Record<string, unknown>): string {
       out.push('Subagent `.meta.json` (links the transcript to the parent `toolUseId`).', '');
       continue;
     }
+    if (f.kind === 'claude-raw-index' || f.kind === 'claude-raw-body') {
+      out.push(
+        `- ${f.kind === 'claude-raw-index' ? 'raw-bodies index' : 'raw API body'}, ${String(f.bytes)} bytes`,
+        '',
+      );
+      continue;
+    }
     out.push(`- ${String(f.lines)} lines, ${String(f.bytes)} bytes`);
     if (o.fixture.agent === 'claude-code') {
       out.push(
@@ -952,12 +1106,22 @@ Layout mirrors the agents' own directories so the source layer can be pointed at
 - \`claude-code/<fixture>/<project-dir>/<session>.jsonl\` (+ \`<session>/subagents/agent-*.jsonl\`
   and \`.meta.json\`)
 - \`codex/<fixture>/sessions/YYYY/MM/DD/rollout-*.jsonl\`
+- \`claude-code/raw-bodies/raw-bodies/\`: the directory Claude Code writes raw API bodies to
+  (\`index.jsonl\`, \`<id>.request.json\`, \`<request id>.response.json\`), next to that session's
+  transcript under \`project-N/\`
 
 Each fixture has a \`README.md\` (what it covers) and a \`fixture.json\` (the same, machine-readable).
 \`--only claude-code/compaction-full\` (comma-separated) selects and writes just the named fixtures and
 leaves the others untouched. \`claude-code/compaction-full\` is a whole session (every record except
 \`api-request-blob\`, inline base64 media shortened), so the context before its compaction is complete;
 \`claude-code/compaction\` is a window around the same compaction.
+\`claude-code/raw-bodies\` is one short session captured for the purpose with
+\`OTEL_LOG_RAW_API_BODIES=file:<dir>\` set on the command line; it is written only when asked for:
+\`--only claude-code/raw-bodies --claude-raw-bodies <session uuid> --raw-bodies-dir <dir>\`. Its
+index keeps \`request_file\`, \`response_file\` and \`query_source\` as they are (file names made of
+ids, and an enum). \`metadata.user_id\` of the request bodies is JSON inside a string: its keys
+(\`device_id\`, \`account_uuid\`, \`session_id\`) and the session id are kept, the device id and the
+account uuid are replaced by placeholders of the same shape.
 
 ## Redaction
 
@@ -1001,7 +1165,17 @@ function main(): number {
   log(`found ${claude.length} Claude sessions, ${codex.size} Codex rollouts`);
 
   const wanted = (name: string) => ONLY === null || ONLY.has(name);
+  const redactor = SALT !== undefined ? new FixtureRedactor(SALT) : new FixtureRedactor();
   const fixtures = [
+    // Only on request: it needs a session captured for it and the directory of its bodies.
+    wanted('claude-code/raw-bodies') && (ONLY !== null || args['claude-raw-bodies'])
+      ? selectClaudeRawBodies(
+          claude,
+          () => redactor,
+          args['claude-raw-bodies'],
+          args['raw-bodies-dir'],
+        )
+      : null,
     wanted('claude-code/compaction')
       ? selectClaudeCompaction(claude, args['claude-compaction'])
       : null,
@@ -1017,7 +1191,6 @@ function main(): number {
   const expected = ONLY?.size ?? 4;
   if (fixtures.length < expected) log('warning: not every fixture kind could be selected');
 
-  const redactor = SALT !== undefined ? new FixtureRedactor(SALT) : new FixtureRedactor();
   redactor.addNames(gitUserNames());
   if (SALT === undefined)
     log('FIXTURE_SALT not set: using a random salt (all placeholders change)');
@@ -1025,6 +1198,7 @@ function main(): number {
   const outputs = fixtures.map((f) => redactFixture(f, redactor, problems));
 
   const needles = sensitiveNeedles(fixtures);
+  for (const v of RAW_BODY_ACCOUNT_VALUES) if (v.length >= 6) needles.add(v);
   for (const o of outputs) {
     for (const f of o.files) {
       const leaks = findLeaks(f.text, needles);

@@ -84,8 +84,12 @@ export function parseSessionCursor(cursor: string): { lastEventAt: number; id: s
 
 export interface SearchHit {
   sessionId: SessionId;
-  kind: 'block' | 'tool_call';
-  /** Block seq or tool call native id. */
+  /**
+   * `compaction_prompt`: the prompt of a compaction call, known only from a captured raw request
+   * (design.md §4.4); the one part of the raw bodies that is searchable.
+   */
+  kind: 'block' | 'tool_call' | 'compaction_prompt';
+  /** Block seq, tool call native id, or compaction seq. */
   ref: number | string;
   turnSeq?: number;
   /** Step the hit belongs to (assistant output, tool call); absent for prompts. */
@@ -116,24 +120,31 @@ export interface SearchFilter extends SessionFilter {
  * Search cursor: `<at>|<sessionId>#b<seq>` (content block) or `#c<seq>` (tool call). Hits are
  * ordered by time, then session, kind and seq, all descending.
  */
+/** One letter per hit kind, in cursors and in the hit order (descending). */
+export const SEARCH_KIND_CODE: Record<SearchHit['kind'], 'b' | 'c' | 'p'> = {
+  block: 'b',
+  tool_call: 'c',
+  compaction_prompt: 'p',
+};
+
 export function searchCursor(
   at: EpochMs | null,
   sessionId: SessionId,
   kind: SearchHit['kind'],
   seq: number,
 ): string {
-  return `${at ?? 0}|${sessionId}#${kind === 'block' ? 'b' : 'c'}${seq}`;
+  return `${at ?? 0}|${sessionId}#${SEARCH_KIND_CODE[kind]}${seq}`;
 }
 
 export function parseSearchCursor(
   cursor: string,
 ): { at: number; sessionId: SessionId; kind: SearchHit['kind']; seq: number } | null {
-  const m = /^(\d{1,15})\|(.+)#([bc])(\d{1,15})$/.exec(cursor);
+  const m = /^(\d{1,15})\|(.+)#([bcp])(\d{1,15})$/.exec(cursor);
   if (!m) return null;
   return {
     at: Number(m[1]),
     sessionId: m[2] as SessionId,
-    kind: m[3] === 'b' ? 'block' : 'tool_call',
+    kind: m[3] === 'b' ? 'block' : m[3] === 'c' ? 'tool_call' : 'compaction_prompt',
     seq: Number(m[4]),
   };
 }
@@ -209,6 +220,16 @@ export interface CurvePoint {
 export interface CompactionDetail {
   compaction: Compaction;
   summary?: ContentBlock;
+  /**
+   * The compaction call as Claude Code's raw bodies captured it: `prompt` is the compaction
+   * prompt, `response` the summary as the model returned it (the model's text; `summary`
+   * above is Claude Code's wrapped version of it). Absent when it was not captured (and
+   * always for Codex, which exposes no bodies). A compaction can make more than one call:
+   * this is the one that produced the summary.
+   */
+  rawBody?: RawBody;
+  /** Every captured call of this compaction, in time order (`rawBody` is one of them). */
+  rawCalls?: RawBody[];
   /** Items of the old epoch the compaction dropped and did not carry over. */
   shadowedItems: ContextItem[];
   /** `kept` items of the new epoch: content carried over verbatim. */
@@ -393,6 +414,130 @@ export interface IngestJobResponse {
   /** False when the request joined a scan that was already running. */
   started: boolean;
   job: IngestJobState;
+}
+
+// ---------------------------------------------------------------------------
+// Raw request / response bodies (design.md §4.4; Claude Code only)
+// ---------------------------------------------------------------------------
+
+/**
+ * Why a step (or compaction) has no body to show: `not_captured` (nothing arrived for it: the
+ * capture was off, or the call is not one Claude Code logs), `expired` (older than
+ * `retention.rawBodies.maxAgeDays`), `file_removed` (the index named files that were gone
+ * before they were read), `pending` (the index names files that are not written yet: they are
+ * waited for), `pruned` (the session was pruned: its bodies went with its content).
+ */
+export type RawBodyAbsence = 'not_captured' | 'pending' | 'expired' | 'file_removed' | 'pruned';
+
+/** One piece of a captured request, stored once per distinct content. */
+export interface RawBodyPart {
+  kind: 'system' | 'tool' | 'message';
+  /** Message role. */
+  role?: string;
+  /** Tool name. */
+  name?: string;
+  /** UTF-8 bytes of the piece's JSON. */
+  bytes: number;
+  /** Its JSON, through `/api/blobs/<ref>`. */
+  blob: BlobRef;
+}
+
+/** A captured API call of Claude Code, linked to a step or to a compaction. */
+export interface RawBody {
+  requestId: string;
+  messageId?: string;
+  /** Claude Code's `query_source` of the call (`sdk`, `repl_main_thread`, `compact`, …). */
+  querySource: string;
+  model?: string;
+  at: EpochMs;
+  /** `thread` of the request: `create` sends the whole context, `continue` only what is new. */
+  thread?: { type: string; previousMessageId?: string };
+  /** Set when the call is known but (part of) its content is gone, with the reason. */
+  absent?: RawBodyAbsence;
+  /** A compaction call: true for the one that produced the compaction's summary. */
+  summaryCall?: boolean;
+  /** Size of the request file, and its pieces in order (system, tools, messages). */
+  request?: {
+    bytes: number;
+    /** Everything but system / tools / messages (model, max_tokens, betas, thinking, …). */
+    params: unknown;
+    parts: RawBodyPart[];
+  };
+  response?: { bytes: number; blob: BlobRef };
+  /**
+   * What the model was sent for this call, counted from the bodies themselves: this request's
+   * messages, plus (a `continue` request) those of the requests before it in the thread and the
+   * responses between them. `complete` is false when a link of that chain was not captured.
+   * Of an earlier response only its content blocks count (what goes back as the assistant
+   * message; not the envelope or the usage); `priorResponseBytes` is that share of
+   * `messageBytes`, and it is an approximation: the thread's copy of those messages is the
+   * API's, not a file, and thinking is blanked in the captured responses.
+   */
+  exact?: {
+    messages: number;
+    messageBytes: number;
+    priorResponseBytes: number;
+    systemBytes: number;
+    tools: number;
+    toolBytes: number;
+    complete: boolean;
+  };
+  /**
+   * The compaction prompt: the text of the last user message of a `compact` request (the
+   * instruction). The rest of that request is in `request`.
+   */
+  prompt?: { bytes: number; blob: BlobRef; preview: string };
+}
+
+/** `GET /api/sessions/:id/steps/:seq/raw-body` and `GET /api/compactions/:id/raw-body`. */
+export interface RawBodyResponse {
+  body: RawBody | null;
+  /** Set when `body` is null, or when the body is known but its content is gone. */
+  absent?: RawBodyAbsence;
+}
+
+/** `GET /api/raw-bodies/status`: the setup page (design.md §7). */
+export interface RawBodiesStatus {
+  /** The directory Claude Code is to write to (config `sources.claude-code.rawBodiesDir`). */
+  dir: string | null;
+  exists: boolean;
+  /** What the directory holds now. agent-observer never deletes anything in it. */
+  files: number;
+  bytes: number;
+  /** Body files no index line names. */
+  unindexed: number;
+  /** The environment variable to set, as a shell line and as a user-settings entry. */
+  envLine: string;
+  settingsLine: string;
+  /** Days the content of a body is kept (`retention.rawBodies.maxAgeDays`); 0: kept forever. */
+  maxAgeDays: number;
+  /**
+   * The last time content past that age was dropped (it happens by itself, at the end of every
+   * scan), and of how many calls; null when nothing was dropped yet.
+   */
+  lastExpiry: { at: EpochMs; bodies: number } | null;
+  /**
+   * False while nothing was ever captured (no index line read, no body stored): the session
+   * pages then show nothing about raw bodies.
+   */
+  everCaptured: boolean;
+  /** Index lines read so far, and how many of them could not be parsed. */
+  indexLines: number;
+  badLines: number;
+  bodies: {
+    linked: number;
+    unlinked: number;
+    expired: number;
+    /** Dropped with their session's content (the session was pruned). */
+    pruned: number;
+    missing: number;
+    pending: number;
+  };
+  /** Time of the oldest and of the newest body, or null when none arrived. */
+  firstAt: EpochMs | null;
+  lastAt: EpochMs | null;
+  /** Bytes the bodies take in the store (compressed, shared pieces counted once). */
+  storedBytes: number;
 }
 
 export interface BlobResponseMeta {

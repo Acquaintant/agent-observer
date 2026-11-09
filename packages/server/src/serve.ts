@@ -9,9 +9,10 @@ import { serve } from '@hono/node-server';
 import { accountSources, learnAccountValues } from './account-sources';
 import { createApp, loopbackHosts } from './app';
 import { cleanupReminder } from './cleanup';
-import { LISTEN_HOST, type ResolvedConfig } from './config';
+import { LISTEN_HOST, type ResolvedConfig, rawBodiesOf } from './config';
 import { IngestControl } from './ingest-control';
 import { IngestHost } from './ingest-host';
+import { rawBodiesStatus } from './raw-bodies-status';
 import { createServerToken, type ServerToken } from './server-token';
 import { EventHub } from './sse';
 import { migrateStorage, openStorage } from './storage';
@@ -92,6 +93,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
       roots: { claudeCode: config.claudeRoots, codex: config.codexRoots },
       claudeSessionsDirs: config.claudeSessionsDirs,
       pollIntervalMs: config.pollIntervalMs,
+      rawBodies: rawBodiesOf(config),
       // Automatic retention in the writer (design.md §5.6).
       ...(config.retentionSchedule
         ? {
@@ -113,6 +115,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
     },
     onProgress: () => pushState(),
     onError: (m) => log(`ingest: ${m}`),
+    onNotice: (m) => log(m),
   });
   const control = new IngestControl({
     dbPath: config.dbPath,
@@ -198,6 +201,7 @@ export async function startServer(opts: ServeOptions): Promise<RunningServer> {
     blobs: reader.blobs,
     events,
     cleanup,
+    rawBodies: () => rawBodiesStatus(config, reader.query),
     ingest: {
       scan: () => control.request({ kind: 'scan' }),
       import: (paths, agent) =>

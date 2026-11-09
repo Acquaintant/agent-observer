@@ -16,6 +16,7 @@ function hitHref(h: SearchHit): string {
     turn: h.turnSeq,
     ...(h.kind === 'tool_call' && typeof h.ref === 'string' ? { call: h.ref } : {}),
     ...(h.kind === 'block' && h.stepSeq !== undefined ? { step: h.stepSeq } : {}),
+    ...(h.kind === 'compaction_prompt' && typeof h.ref === 'number' ? { compaction: h.ref } : {}),
   });
 }
 
@@ -56,9 +57,10 @@ export function SearchPage({ q, agent, kind }: { q: string; agent?: string; kind
           value={kind ?? ''}
           onChange={(e) => go({ kind: e.target.value })}
         >
-          <option value="">text and tool calls</option>
+          <option value="">everything</option>
           <option value="block">text only</option>
           <option value="tool_call">tool calls only</option>
+          <option value="compaction_prompt">压缩提示词</option>
         </select>
         <span className="text-xs text-zinc-500">
           {!q.trim()
@@ -97,10 +99,16 @@ export function SearchPage({ q, agent, kind }: { q: string; agent?: string; kind
                       className={
                         h.kind === 'tool_call'
                           ? 'bg-amber-100 dark:bg-amber-900/40'
-                          : 'bg-zinc-200 dark:bg-zinc-800'
+                          : h.kind === 'compaction_prompt'
+                            ? 'bg-violet-100 dark:bg-violet-900/40'
+                            : 'bg-zinc-200 dark:bg-zinc-800'
                       }
                     >
-                      {h.kind === 'tool_call' ? 'tool' : 'text'}
+                      {h.kind === 'tool_call'
+                        ? 'tool'
+                        : h.kind === 'compaction_prompt'
+                          ? '压缩提示词'
+                          : 'text'}
                     </Badge>
                     <span className="min-w-0 flex-1 truncate font-mono text-xs">{h.snippet}</span>
                     <span className="shrink-0 text-xs text-zinc-400">{when(h.at)}</span>

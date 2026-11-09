@@ -15,7 +15,7 @@
 | Q5 | Claude Code 和 Codex 转换成同一套数据模型，可以随时查看原始记录 |
 | Q6 | 只借鉴 deepseek-harness 的设计，代码自己实现 |
 | Q7 | TypeScript 全栈：Node 后端加 React/Vite 前端 |
-| Q8 | v1 只读本地文件；v2 再接 Claude 的原始请求记录（`OTEL_LOG_RAW_API_BODIES`）和 Codex 的模型请求 hook |
+| Q8 | v1 只读本地文件。v2 的第一部分已接入：Claude Code 的原始请求和响应（`OTEL_LOG_RAW_API_BODIES=file:<目录>`，§4.4）。Codex 不提供请求内容（它没有等价的机制，rollout 里也没有），所以这一项只有 Claude Code |
 | Q9 | 使用数据库，存储会话列表和完整的会话链路 |
 | Q10 | 命令名 `agent-observer`，默认端口 3090 |
 | Q11 | 测试数据取自本机真实会话，用脚本脱敏后提交进仓库 |
@@ -225,6 +225,46 @@ RawRef { fileId; line; offset; len }    // 每个实体都带，界面可以一�
 
 两个 agent 的格式都在快速变化（Codex 的样本覆盖 0.145 到 0.166）。适配器按"字段存在就用"的原则写，不按版本号分支。每个适配器有一个 `ADAPTER_VERSION`，解析规则变化时加 1，已导入的会话会自动重建（见 5.5）。每个适配器都有 fixture 测试，用脱敏后的真实样本。
 
+### 4.4 Claude Code 原始请求和响应（v2，可选）
+
+**机制**（在 claude 2.1.319 上实测；没有正式文档，可能随 Claude Code 版本变化，所以下面处处按“认得就拆开，不认得就原样留着”来做）：设置环境变量 `OTEL_LOG_RAW_API_BODIES=file:<目录>` 后，Claude Code 把每次成功的 API 调用不截断地写成 `<目录>/<request_body_id>.request.json` 和 `<目录>/<request_id>.response.json`，并在 `<目录>/index.jsonl` 追加一行：`timestamp, session_id, query_source, model, request_id, message_id, message_uuid, request_file, response_file`。遥测关着也生效；只认 shell 环境变量、用户级或 managed 的 settings，项目级和本地的 settings 里写了不生效。扩展思考的内容在 body 里是被抹掉的。一次“say hi”的请求约 75 KB（12 个工具），随上下文增长。
+
+**三个决定：**
+- **body 从这个目录来（Q5）。** agent-observer 从不设置这个环境变量，也不改 Claude Code 的任何配置；`doctor` 和界面的设置页给出要复制的那一行、它可以放在哪里，并注明这个机制可能随版本变化。目录由配置 `sources.claude-code.rawBodiesDir` 指定（默认 `~/.agent-observer/raw-bodies`），目录不存在时什么都不做。
+- **存进 blob 库，去重、压缩，默认留 30 天（Q3）。** `retention.rawBodies.maxAgeDays` 可配，`0` 表示永久保留；到期后内容**自动**清除（不需要 `prune`，也和 `retention.auto` 无关），只留从它得到的结构化信息（§5.6）。
+- **从不删除或修改这个目录里的文件（Q7）。** 清理是用户自己的事；`doctor` 和设置页显示目录的大小和文件数并说明这一点。
+
+**和 transcript 的对应：** `message_id` = 记录的 `message.id`（即 Step 的 `nativeRequestId`，按它挂到步上，主会话和它的子 agent 都找）；`message_uuid` = 记录的 `uuid`，`request_id` = `requestId`（`request_body_id` 和 transcript 里的 `requestRef` 不是一回事）。`query_source` 记在 body 上，取值不限定；实际捕获里见过的有：
+
+| `query_source` | 是什么 | 怎么挂 |
+|---|---|---|
+| `repl_main_thread` | 交互式会话的主循环 | 按 `message_id` 挂到步 |
+| `sdk` | `claude -p`（非交互） | 按 `message_id` 挂到步 |
+| `agent:builtin:<type>` | 子 agent 的调用（索引行的 `session_id` 是主会话的，验证时的子 agent 捕获如此） | 按 `message_id` 挂到子 agent 会话（`<主会话>/agent-…`）的步 |
+| `compact` | 压缩调用 | 按时间挂到压缩（见下） |
+| `generate_session_title` | 生成会话标题的内部调用 | transcript 里没有对应的步，不挂；计入“没有对应的步” |
+
+没见过的值照存，按 `message_id` 试着挂步，挂不上的同样计数。挂不上的（会话没导入、内部调用）由 `doctor` 和设置页显示，不悄悄丢掉。
+
+**压缩调用**的 `message_uuid` 对不上任何记录、`requestId` 也没有落盘，所以按会话 + `query_source=compact` + 时间配到压缩上（`pairCompactBodies`，各存储实现共用）：
+- 调用发生在 `compact_boundary` 写出之前（实测早 66 ms），而且**一次压缩可以有不止一次 compact 调用**（实测 haiku 的一次 `/compact` 发了两次，其中一次只返回了一个字符；前一次失败后重试也是这样）。所以每个压缩拿走上一个压缩的 boundary 之后、到它自己的 boundary 为止的**全部** compact body，按时间排列。
+- 只有一个这样的 body 都没有的压缩，才往 boundary 之后看：5 秒之内、且在下一个 boundary 之前的那些（两个时间戳来自不同的记录）。所以 boundary 之后 3 秒的调用不会被算给已经有自己调用的压缩，相隔几秒的两次压缩各拿各的。
+- **生成摘要的是哪一次**（`pickSummaryCall`）：响应里模型的文本和 transcript 里那条摘要记录对得上最多的那一次。注意两者不是一回事：**原始摘要是模型的原文**（通常是 `<analysis>…</analysis><summary>…</summary>`），**transcript 里的摘要是 Claude Code 包装过的版本**——去掉 analysis、改写 summary 标签、前后加上自己的话（实测 4,538 对 4,607 字符，35 行里有 32 行原样出现），所以不能要求整段包含，而是按行比：响应文本里 16 字符以上的行在摘要记录里出现的总长度，最大的那一次；一个都对不上（或没有摘要记录）时取响应最长的一次；响应都读不到（已过期）时取最后一次。结论记在 body 行上（`summary_call`），不会每次重算，内容过期、会话 rebuild 之后也还在。这个选择是“这个压缩的各次调用里读得到响应的那些”的函数：哪一次调用的响应后来才到（文件晚到），就重新判断一次，所以不管索引分几次读、文件谁先到、body 和 transcript 谁先到，结果都和一次读完一样（有测试）；重新判断只在两种情况下发生：这个压缩还没有结论；或者有一次调用还没参与过比较（它的响应是后来才到的）**并且**当前选中的那一次的响应还读得到——这时两者一起比，后来的可以胜出。当前选中的那一次内容已经不在了（过期）时，结论保持不变：后到的响应没法和已经不在的响应比。调用的内容过期或被清理本身也不引起重算。比对有上限（每个响应只看前 256 KiB / 2,000 行，摘要只看前 1 MiB；超过 8 MiB 的响应不读），接近文件大小上限的响应不会拖住提交。
+- 压缩详情的 `rawBody` 是生成摘要的那一次，`rawCalls` 是全部；**压缩提示词**取自生成摘要的那一次：它的最后一条 `user` 消息的文本（就是那段指令；之后别的角色的消息不算，它们在原始请求里照样看得到）。
+
+**thread：** 这个版本的请求带 `thread` 字段。`create` 发送完整上下文（每个新进程、每次 `--resume` 都是）；`continue` 只发新增的消息，带 `previous_message_id`（同一轮里工具调用之后的请求就是这样，1–6 KB）；压缩调用没有 `thread`。所以“第 N 步模型看到了什么”的精确数字要沿着 `previous_message_id` 往回接：这次请求的消息 + 前面各请求的消息 + 它们各自的一条响应；链上有一环没捕获时标明不完整。前面的响应只算它的 content（作为 assistant 消息回到上下文里的那部分，不算响应文件的外壳和 usage；实测 273 B 对文件的 1,163 B），这一部分是**近似值**（thread 里那几条消息在 API 那边，不是文件；思考内容在记录里被抹掉了），界面上单独标出。
+
+**容错（都有测试）：**
+- 索引行不是合法 JSON、缺 `session_id` / `request_id`、会话 ID 不是 UUID → 计数并跳过；不认识的字段原样留在 `extra`。最后一行没写完（没有换行）→ 留到下次。
+- **时间**：行里没有 `timestamp`（或读不出来）时用第一次读到这一行的时间，而不是 0；`timestamp` 在未来（时钟超前）时，保留期限和等待都从第一次读到的时间算起（`age_at` = 两者中较早的）。
+- **文件比索引行晚到**：标为 `pending`（界面显示“等待文件写出”），等到这次调用满 10 分钟为止；之后记为 `request_missing` / `response_missing`。是等待还是放弃只取决于这次调用的时间（上一条）和当前时钟，和看了多少次无关（每个文件事件都会触发一次读取），同样的输入在同一时刻结果相同；`ingest --once` 的输出里写明这一趟有几条在等、几条放弃了。等待中的每一趟都看（很少：只有最近 10 分钟的调用），文件的样子（大小和修改时间）变了才重读。**已经放弃的**只在目录发生过变化（目录的 mtime 变了：有文件新增或删除）之后才重新看，每趟最多看 2,000 条，看完一遍记下当时目录的 mtime，之后目录不变就一条也不查——两万条放弃的 body，空闲时每趟的开销从 30–250 ms 降到约 2 ms，目录变化后是十趟各 7–43 ms（实测，见 architecture.md §7）。文件被**原地改写**时目录的 mtime 不变，扫描看不到；`agent-observer rebuild --raw-bodies`（§5.6）会把所有没有内容的 body 都看一遍。超过 64 MiB 的文件不读。
+- **用户清理过目录**（索引变短或开头变了）→ 从头再读一遍，已导入的不受影响（按目录 + `request_id` upsert，已有内容不会被“文件没了”覆盖）。内容已经清除的 body（`expired`、`pruned`）在重读时**连文件都不读**（先查这批行对应的状态），提交也只存被写入的行引用到的 blob，所以重读不会把它们的内容再放进数据库，也不会留下没人引用的 blob。没有索引行的 body 文件 → 不导入，只计数。
+- **只读该读的文件**：body 文件只按索引给的**纯文件名**在这个目录里打开，`request_file` 必须是 `<名字>.request.json`、`response_file` 必须是 `<名字>.response.json`，走 §6 的“打开源文件”入口（普通文件、不跟符号链接），带路径的名字一律不读。
+
+**还原请求：** 请求是拆开存的（§5.3），要还原成发出去的样子：顶层键的顺序、`system` 是字符串还是数组、空的 `system` / `tools` / `messages`、没有 `messages` 键，都按记下的布局（`layout`）放回；`cache_control` 标记放回原来的块、原来的键位置；形状不认识的 `system` / `tools` / `messages`（不是数组）原样留在参数里。数字保留原文（超过 2^53 的整数、`1.0`、`1e3`）：解析时用 `JSON.parse` 的 source 和 `JSON.rawJSON`（`parseJsonExact`），从文件一路到 HTTP 响应都不经过浮点数；浏览器不支持 `JSON.rawJSON` 时（较旧的版本）界面上这些数字按普通方式显示，API 返回的文本不受影响。唯一的差别是 `metadata.user_id` 不在；`metadata` 里只有它时还原成 `{}` 而不是去掉这个键（请求确实发了 `metadata`）。对各种形状有属性测试（`raw-body.test.ts`）。
+
+**隐私：** 请求体里有 `metadata.user_id`（设备 id、账号 uuid、会话 id）、system 提示词里可能有账号邮箱、以及模型看到的一切。`metadata.user_id` 里的设备 id 和账号 uuid 作为账号值学进去（和 transcript 里的账号字段一样，§6），这个字段本身不入库；其余内容和 transcript 的正文一样原样存、输出时按 §6 脱敏。交互式会话的请求里还有 `safeguards[].classifier_context`，其中带着操作系统用户名和 home 目录：它们不是账号值，和 transcript 里到处都有的路径一样，原样存、原样显示。原始请求和响应不进全文检索，**只有压缩提示词例外**：每个压缩一个搜索文档，内容是生成摘要的那次调用的提示词（脱敏后的前 16 Ki 字符），命中的类型是 `compaction_prompt`，点开跳到那个压缩的“摘要”标签页（§5.3“全文检索”）。
+
 ## 5. 存储
 
 ### 5.1 分层与接口
@@ -364,7 +404,7 @@ interface Redactor {                                         // 写入远端前�
 
 **大块内容**：不超过 2 KiB 的文本直接存在行里；更大的存进 `blobs`，行里只留 512 字符的预览。列表和树查询不会碰 `blobs`，详情面板点开时才去取。
 
-**全文检索**：`search_docs` 是 contentless 的 FTS5 表（`contentless_delete=1`，不存正文；`detail=none`，不存位置——体积约为带位置时的四分之一），rowid 为 `content_blocks.id` 或 `tool_calls.id + 2^40`；`search_bodies` 每个文档一行：正文的 48 位 hash，以及在正文不能从行本身得到时（blob 里取的开头、被截断的输入、替换了账号值的文本）存的正文。其余文档的正文就是行的内联列（内容块的 `text`；工具调用的名称、输入摘要、输入 JSON、输出预览，用换行连起来），查询时用 SQL 拼出来。所有查询路径都读这同一份正文。
+**全文检索**：`search_docs` 是 contentless 的 FTS5 表（`contentless_delete=1`，不存正文；`detail=none`，不存位置——体积约为带位置时的四分之一），rowid 为 `content_blocks.id`、`tool_calls.id + 2^40`，或者 `raw_bodies.id + 2^41`（压缩提示词，§4.4：每个压缩一个文档，是生成摘要的那次调用的；只在这条 body 挂在压缩上时有，链接清掉时——rebuild、清理会话——文档一起删，重新挂上时再写；内容过期后提示词还在，文档也还在）；`search_bodies` 每个文档一行：正文的 48 位 hash，以及在正文不能从行本身得到时（blob 里取的开头、被截断的输入、替换了账号值的文本）存的正文。其余文档的正文就是行的内联列（内容块的 `text`；工具调用的名称、输入摘要、输入 JSON、输出预览，用换行连起来），查询时用 SQL 拼出来。所有查询路径都读这同一份正文。
 - 收录：除 `tool_use`、`tool_result`、`image` 之外的内容块（提示词、回复、推理摘要、附件等），带 replayed / encrypted 标记的和 `developer` 角色的（Codex 每轮注入的权限、沙箱、指令文本）不收；正文取完整文本，每个文档最多 16 Ki 个字符（blob 只取开头这么多）。工具调用收名称、输入摘要、输入 JSON（最多 2 KiB）和输出预览，只在结果（或结束状态）已知后写入，所以每个调用通常只写一次；会话还在进行时 `pending` 的调用没有文档，会话结束（`ended` / `source_missing`）时还是 `pending` 的调用也写入文档，以免永远搜不到。
 - **建索引时脱敏**：文档正文和 FTS 词元都来自脱敏后的文本。写文档时用整组账号值（store 学到的、本批新学到的、server 的 `privacy.extraValues` 和账号来源）对正文做 `redactValues`（工具调用的名称、输入摘要、输入、输出预览各自替换，所以在各自上限处被切开的值也能识别），所以索引里没有账号值，`[redacted:email]`、`redacted` 这些占位符可以搜到。server 的值通过 worker 消息通道（`private-values`，worker 启动 / 重启后先于 `start` 发送，值变化时再发）交给写入方，只在 worker 内存里，从不写入数据库或日志；`ingest --once` / `rebuild` 在进程里自己读账号来源。
 - **重新脱敏**：`app_state.search_mask` 记下索引所用那组值的 SHA-256（只有整组的 hash，不存任何值）。这组值变了（导入学到新值、server 传来新值）时，补索引的后台分片接着做重新脱敏：对每个值（以及邮箱本地部分、值的前 8 个和后 8 个字符，用来找被截断切开的值）在索引里按 rowid 顺序查候选，正文在整组值下会变的文档重写，每片最多 500 个候选、一个事务，片间让出写队列；全部查完记下新的 hash，之后不再有开销。`serve` 里由 worker 的维护任务做；`ingest --once` 和 `rebuild` 不启动维护任务，所以在退出前把补索引和重新脱敏一次做完（每片一个事务，和后台做法相同）。进度（每个探针的 rowid 游标）只在内存里，崩溃后从头再查一遍（幂等：已经重写的文档不再含这些 trigram）。值从配置里删掉时，已脱敏的文档保持脱敏（只多不少）。真实数据副本上的开销见 architecture.md §7。
@@ -374,6 +414,21 @@ interface Redactor {                                         // 写入远端前�
 
 **存档策略**：
 - **Claude Code**：存原始行（`raw_chunks`）和解析后的完整内容。源文件被删后，会话状态改为 `source_missing`，数据全部保留，原始 JSON 从 `raw_chunks` 读。
+- **Claude Code 原始请求（§4.4）**：`raw_bodies` 每次调用一行（按目录 + `request_id` 唯一），请求不整个存，而是拆开：每个 system block、每个工具定义、每条消息各是一个按内容寻址的 blob（`raw_body_parts`，顺序保留），其余参数（model、max_tokens、betas、thinking、thread…）存成一段 JSON（`params`）；响应整个是一个 blob。理由：整份请求彼此几乎不去重（每份都是完整上下文，一个字节不同 hash 就不同），而拆开以后 system、工具定义和已有的消息在各次请求之间是同一批 blob。`cache_control` 标记要从各块里拿出来单独记（`cache_marks`：第几块、块内路径、值、在键里的位置；只认块本身和它的 `content` 列表里的块，工具输入或 schema 里叫这个名字的键是内容，不动）：Claude Code 每次请求都把标记挪到最新的一块上，留在块里的话同一条消息在相邻两次请求里就不是同一个 blob。另外记下请求的布局（`layout`：顶层键的顺序、哪些键是拆开的、`system` 是不是一个字符串），还原整份请求时照着放回去（§4.4“还原请求”）。
+  - 实测（为 fixture 捕获的那个会话：3 轮、一次工具调用、`/compact`，共 6 次调用，请求文件合计 327 KB、连响应 343 KB）：
+
+    | 调用 | thread | 请求文件 | 整份 zstd | 拆开后新增（zstd） |
+    |---|---|---|---|---|
+    | 第 1 轮第 1 步 | create | 75,254 | 30,847 | 35,116 |
+    | 第 1 轮第 2 步 | continue | 1,734 | 987 | 452 |
+    | 第 2 轮第 1 步（`--resume`） | create | 77,326 | 31,329 | 1,197 |
+    | 第 2 轮第 2 步 | continue | 6,024 | 2,724 | 2,172 |
+    | 压缩调用 | – | 88,338 | 33,640 | 3,030 |
+    | 压缩后第 1 步 | create | 78,593 | 32,691 | 22,769 |
+    | 合计 | | 327,269 | 132,218 | 64,736 |
+
+    整份压缩存是 132 KB，拆开是 65 KB（约一半）；不把 `cache_control` 拿出来的话是 90 KB，因为第 2 轮会把那条 34 KB 的首条消息再存一遍。首次请求拆开反而略大（小块各自压缩，吃不到块之间的重复），之后的 `create` 几乎只新增自己的消息；压缩后的那一步新增 23 KB：请求里那条约 34 KB 的 `system` 角色消息在压缩后内容不同（不是标记的差别），整条要再存一份。再往下按消息里的 content block 拆也量过，合计 64.2 KB，没有收益，所以只拆到消息。入库后实际占用：6 次调用 76.4 KB（含响应和压缩提示词），数据库文件 +131 KB（含行、索引和压缩提示词的搜索文档；没有 body 时这个会话的库是 1,081 KB）；`ingest --once` 约 0.20 s 对 0.19 s，差别在测量误差之内。`continue` 请求本来就只有增量，所以交互式的长会话里收益主要来自跨轮、跨会话共享的 system 和工具定义。
+  - 这几张表属于**存档层**（和 `blobs`、`raw_chunks` 一样）：派生层重置、会话 rebuild 都保留它们，只清掉挂到步 / 压缩上的链接（`link_session_id`、`step_seq`、`compaction_seq`），会话重新导入时在同一个事务里重新挂上（哪一次是生成摘要的调用不用重算）。所以目录被用户清理之后，已导入的 body 仍然在、重置之后也还能看。行的状态：`ok`、`pending`（等文件）、`request_missing` / `response_missing`（文件没来）、`expired`（超过保留期限，内容已清除）、`pruned`（随会话一起清理）；后两种是终态，重读索引不会把内容带回来，也不会读它们的文件（`expired` 只能由 `rebuild --raw-bodies` 找回，§5.6）。
 - **Codex**：只存解析后的完整内容（blob），不写 `raw_chunks`，查看原始 JSON 时回源文件读（`.zst` 流式解压到所需偏移；能读哪些范围见 §6「原始记录」）。源文件不在时显示「原始记录不可用：源文件已删除…」；文件在、但上次导入之后变了时显示「源文件在上次导入之后有变化，下一次扫描后可以查看原始记录」。
 
 ### 5.4 增量导入
@@ -430,6 +485,7 @@ interface Redactor {                                         // 写入远端前�
      - **报告的大小**：任务状态（`/api/status` 的 `job.import`、每个 `progress` 事件）只留个数和前 50 条没有导入的文件（`skipped` / `duplicate` / `error`，每条原因最多 300 个字符），其余的条数记在 `omitted`；完整报告只保留最近一次导入的，只给带令牌来取的调用方（CLI）。
      - 给的路径在某个配置的根目录下、只是还没被扫描登记时，按那个根目录的文件登记（等于提前扫到它），不算导入来源。
      - 输出：找到的文件数、导入 / 未变 / 重复 / 跳过（带原因）/ 出错的个数、会话数。有出错的文件时退出码 1，只有跳过时是 0。`doctor` 显示配置的导入模式；配置的端口上有这个数据库的 server 在运行时（它持有写锁，或者——手动模式空闲时没有锁——认数据库目录下的令牌），在 `port` 一项里显示它**现在**的模式（运行中切换过、或用 `--manual` 启动时和配置不同）；以及导入的文件有多少个、其中多少个路径已不存在。CLI 转交导入后轮询时，server 连续 5 次不应答就报错退出（不会一直等），每次轮询都核对 `pid`，server 中途重启也报错，不会把新 server 的同号任务当成自己的。
+9. **原始请求目录（§4.4）**：`index.jsonl` 像别的源文件一样按字节偏移记检查点（表 `raw_body_dirs`），每次扫描的最后读新增的行；实时模式下这个目录也在监视之内，它里面的变化只触发对它自己的读取；手动模式下随“立即扫描”一起读。每行读出请求和响应文件，拆块、算 hash，和检查点在一个事务里提交（每批最多 50 个调用或 8 MiB），提交后顺便挂链接。body 可以先于 transcript 到（先存着，会话的步写入时在 `commitBatch` 里挂上），也可以后到（提交时直接挂上），两种顺序、分多次追加、重复读，结果相同。然后看还没有内容的 body（等待中的和已放弃的）：文件的样子变了才重读，等待满 10 分钟的记为缺失。超过保留期限的索引行不读文件，只记一行 `expired`（所以 rebuild、派生层重置都不会把过期的 body 重新导进来，尽管文件还在）。**每次扫描的最后**（`serve` 启动时的首次扫描、之后的每次轮询扫描、`ingest --once`、手动模式的扫描任务）让存储把已超过期限的 body 内容清掉（§5.6）；清掉了东西时日志里有一行（清了多少次调用、释放了多少 blob），`ingest --once` 的输出里有 `rawBodiesExpired`。`ingest --once` 的那一行输出里还写明这一趟原始请求的去向：读了几行索引、存了几条、几条在等文件（调用不到 10 分钟）、几条文件不在（已放弃）、几条读到时就已过期、几条是以前清除过的（不再读）。这些数字数的是 body（行），不是索引行：索引里同一个 `request_id` 出现三次是一条。
 
 ### 5.5 实时推送
 
@@ -455,6 +511,12 @@ interface Redactor {                                         // 写入远端前�
 - 已知限制：被清理的会话之后又被续写（resume）时，新的写入把状态改回 live / ended，旧内容仍然只剩预览。
 - **预计体积**：现有数据导入后约 450–600 MB，之后每月增长约 80–100 MB。
 
+**原始请求的保留**（§4.4，Q3）：`retention.rawBodies.maxAgeDays`（默认 30，`0` = 永久保留）。到期的清除是**自动**的，和 `retention.auto` 无关，也不需要运行 `prune`：每次扫描结束时（§5.4 第 9 步）检查一次，通常是一次索引查询、什么都不写；有到期的就在一个事务里把它们的内容丢掉——删掉各块和响应的引用，并只清扫这些 body 用过、现在没人引用的 blob（不做全库清扫）。它只动原始请求的内容，不碰任何会话数据。行本身留下（`status = expired`，以及请求 id、`query_source`、大小），界面上显示“已超过保留期限”；由它得到的东西留下：压缩提示词的文本（单独一个 blob，挂在 body 行上，不随内容过期）和“哪一次是生成摘要的调用”——生成摘要的那一次过期之后，即使同一个压缩的另一次调用的响应后来才到，结论也不变（§4.4）。最近一次清除的时间和数量记在 `app_state`，`doctor`、`/api/raw-bodies/status` 和设置页显示。`prune` 也做同样的事（第 0 步），`prune --dry-run` 报告会过期多少条、会释放多少 blob。期限按“这次调用算作发生的时间”计（§4.4：索引行的时间戳，没有或在未来时用第一次读到的时间）。导入时同样按这个期限判断：**第一次读到时就已经过期的**索引行不读文件，直接记为 `expired`，所以这种 body 没有压缩提示词（提示词只在 body 导入之后才过期时留得下来）。**目录里的文件从不删除**（Q7），所以数据库里过期不等于磁盘上没有了；改大期限只对之后的 body 生效，已经过期的不会回来。派生层重置对 body 没有影响（它们是存档层）。**会话被清理（prune）时**，它的 body 的内容——各块、响应、压缩提示词和搜索文档——随会话的内容一起清除，行标为 `pruned`（界面显示“会话已清理”），不会作为没人要的行留着；按大小清理时，一棵会话树能释放的字节数里算上了这些 blob。
+
+**找回被清除的原始请求**：`expired` 是终态，改大 `maxAgeDays`（或把错了的时钟调回来）并不会让内容自己回来，但文件还在目录里（Q7）。`agent-observer rebuild --raw-bodies` 把状态是 `expired`、`request_missing`、`response_missing` 的 body 逐个再看一遍：按它算作发生的时间仍在当前期限之内、而且两个文件都读得出来的，重新读入并挂回原处（压缩提示词、哪一次是生成摘要的调用也随之恢复）；仍然超期的、文件不在的保持原样；`pruned` 的不恢复（那是会话被清理，不是过期）。输出各项的数目。它和别的 rebuild 一样要拿写锁（实时模式的 `serve` 运行时会被拒绝，提示同样）。`doctor` 在有过期或缺文件的 body 时提示这条命令，设置页的说明里也有。
+
+**被清理的会话后来又被导入**（源文件回来了，或 rebuild）时，它的步回来了，body 仍然是 `pruned`、不再挂回；步上显示的原因是“会话已清理”而不是“未捕获”（按步的 message id 找到那条 `pruned` 的行）。
+
 ### 5.7 远端（以后再做）
 
 - PostgreSQL 实现放在 `packages/storage-postgres`，用 Kysely 的 Postgres dialect，全文检索用 `pg_trgm`，大块内容存 `bytea`（或者换成对象存储的 BlobStore 实现）。
@@ -476,8 +538,12 @@ interface Redactor {                                         // 写入远端前�
 | `GET /api/blobs/:ref` | 按需加载的大块内容 |
 | `GET /api/raw?file=&offset=&len=` | 一条原始 JSON 记录：范围必须正好是一条已导入的记录（见下面「原始记录」），不是任意字节范围；不是已知记录或源文件已删除 404，源文件在上次导入之后变了 409 `source_changed` |
 | `GET /api/stream`（别名 `/api/events`） | SSE（§5.5）：`change`、`resync`、`progress` 事件和心跳 |
-| `GET /api/search?q=&agent=&cwd=&session=&kind=&from=&to=&limit=&cursor=` | 全文检索，返回 `SearchResponse`（`hits`、命中所在的 `sessions`、`nextCursor`）；`kind` 为 `block` 或 `tool_call`，`limit` 1–200（默认 50） |
+| `GET /api/search?q=&agent=&cwd=&session=&kind=&from=&to=&limit=&cursor=` | 全文检索，返回 `SearchResponse`（`hits`、命中所在的 `sessions`、`nextCursor`）；`kind` 为 `block`、`tool_call` 或 `compaction_prompt`（压缩提示词，§4.4；这种命中的 `ref` 是压缩的 seq，`turnSeq` 是记录列表里列出它的那一轮），`limit` 1–200（默认 50） |
 | `GET /api/cleanup` | Claude 清理提醒 `CleanupReminder`（§5.6） |
+| `GET /api/sessions/:id/steps/:seq/raw-body` | 这一步的原始请求和响应（§4.4）：`RawBodyResponse`——`body`（`query_source`、thread、请求的参数和各块的大小与 blob 引用、响应的大小、从 body 算出的精确上下文 `exact`，其中 `priorResponseBytes` 是近似的那一部分）；没有时 `body: null` 并给出原因 `absent`：`not_captured` / `pending`（索引里有了，文件还没写出，在等） / `expired` / `file_removed` / `pruned`（body 在而内容不在时，`body.absent` 也带这个原因） |
+| `GET /api/sessions/:id/steps/:seq/raw-body/request`、`…/response` | 还原后的整份请求（和发出去的一样：键的顺序、`cache_control` 的位置、数字的原文；不含 `metadata.user_id`，§4.4）或响应，`{ json }`；没有时 404 |
+| `GET /api/compactions/:id/raw-body`、`…/request`、`…/response` | 压缩调用的同样三项，默认是生成摘要的那一次；`?call=<request id>` 指定这个压缩的另一次调用。`GET /api/compactions/:id` 的 `rawBody` 是生成摘要的那一次（`prompt` 是压缩提示词），`rawCalls` 是这个压缩的全部调用（按时间，各带 `summaryCall`）；有了它 `missing` 里不再有 `prompt` / `rawOutput` |
+| `GET /api/raw-bodies/status` | 设置页用的 `RawBodiesStatus`：目录、是否存在、文件数和大小、没有索引行的 body 文件数、要设置的那一行（shell 和 settings 两种写法）、保留天数（0 = 永久）、最近一次自动清除（`lastExpiry`）、是否捕获过任何东西（`everCaptured`，会话页据此决定显不显示原始请求）、已读的索引行和读不懂的行数、已挂 / 未挂 / 过期 / 随会话清理 / 文件已不在 / 等待中的 body 数、最早和最新一条的时间、占用的字节 |
 | `POST /api/ingest/scan` | 立即扫描一遍（§5.4 第 8 步）；202 `IngestJobResponse`；写锁被占 / 已有任务时 409 |
 | `POST /api/ingest/mode` | 运行中切换导入模式，body `{ "mode": "live" \| "manual" }`；不持久化 |
 | `POST /api/ingest/import` | 导入任意位置的会话文件，body `{ "paths": [绝对路径…], "agent"?: … }`；**要求导入令牌**（`authorization: Bearer <token>`，没有或不对 401）；202 `IngestJobResponse`，结果的个数和前 50 条在 `/api/status` 的 `job.import` |
@@ -572,8 +638,15 @@ interface Redactor {                                         // 写入远端前�
 **压缩详情**分四个标签页：
 1. **触发**：自动还是手动，压缩前 token 数占上下文窗口的比例，耗时。窗口大小：Codex 取记录里的 `model_context_window`；Claude Code 的记录里没有，读取时按模型 ID 查一张小表（`packages/model/src/context-window.ts`，取最长前缀匹配，带日期的 ID 和 `us.anthropic.` 这类云厂商前缀也能匹配；Fable 5/5.1、Mythos 5.1、Opus 4.6–5.5、Sonnet 4.6/5/5.5、Haiku 5.5 为 1M，Haiku 4.5、Opus 4–4.5、Sonnet 4/4.5、Claude 3.x 为 200K）。1M 变体：模型 ID 带 `[1m]` 后缀即 1M；`context-1m` beta 请求头不进记录，所以观测到的上下文超过表中窗口（或未知模型超过 200K）时按 1M 算。查不到就显示“–”。按读取时推导，不需要重新导入
 2. **被压掉的内容**：被遮蔽的那段上下文，在记录列表中淡化显示，可以跳转
-3. **摘要**：Claude Code 显示摘要原文；Codex 标注"加密，未记录"；压缩提示词标注"未记录（v2 可补）"
+3. **摘要**：Claude Code 显示摘要原文；Codex 标注"加密，未记录"。压缩提示词：捕获到这次压缩调用的原始请求时（§4.4）显示真正的提示词（预览加“显示全文”），下面逐个列出这次压缩的调用（不止一次时标出“生成摘要的那一次”）：请求（按块）和模型返回的原始摘要响应（模型的原文；上面 transcript 里的 Summary 是 Claude Code 包装过的）。某次调用的内容已经不在时显示原因（已超过保留期限 / 文件已不在 / 会话已清理），不留空白。没捕获到时 Claude Code 显示“未记录（开启‘原始请求’后，新的压缩会记录提示词）”，Codex 显示“未记录（Codex 不提供请求内容）”
 4. **前后对比**：两侧并排显示压缩前后的上下文，标出原样保留的内容，以及 token 的变化
+
+**原始请求**（仅 Claude Code，§4.4）：
+- **没用这个功能的人什么都看不到**：`/api/raw-bodies/status` 说从来没有捕获过任何东西（没有目录，或一行索引都没读过）时，步的详情里不显示任何关于原始请求的内容，也不为每一步发请求；入口只有顶栏的“原始请求”链接（设置页）。
+- 捕获过之后，详情面板里选中一步时多出“原始请求”和“原始响应”两节：请求显示大小、`query_source`、thread（`create` 完整上下文 / `continue` 只有新增）、各项参数，以及 system / tools / messages 三组，每组显示块数和大小，展开后逐块按需加载；“显示原始 JSON”给出还原后的整份请求。这一步没有 body 时只有折叠的一行“原始请求：无（未捕获 / 已超过保留期限 / 文件已不在 / 会话已清理）”，点开才是完整的说明。文件还没写出时这一行写“等待文件写出”。
+- “第 N 步的上下文”下面多一行**精确**数字（取自原始请求：消息条数和字节数、system 字节数、工具定义个数和字节数——字节数按各块去掉 `cache_control` 之后的紧凑 JSON 计；`continue` 请求里来自此前各次响应的那部分单独标出，是近似值；thread 链不完整时注明偏小），并写明上面的 estimate / items 是按 transcript 估算的。
+- 顶栏的“原始请求”链接打开设置页（`#/raw-bodies`）：是否在接收、要复制的那一行（shell 配置和用户级 settings 两种写法，目录不存在时带上 `mkdir -p`）、“agent-observer 不会替你设置”、“可能随 Claude Code 版本变化”、目录的路径 / 文件数 / 大小和“从不删除或修改这个目录里的文件，由你自己清理”，以及已导入的各项计数、保留天数（到期自动清除、设为 0 永久保留、清除的只是数据库里的内容）和上次自动清除的时间。说明里写明：把期限改大不会让已清除的内容自己回来，文件还在的话运行 `agent-observer rebuild --raw-bodies`。
+- 搜索页的类型筛选多一项“压缩提示词”；这种命中的链接是 `#/session/<id>?turn=<seq>&compaction=<seq>`，打开后选中那个压缩并停在“摘要”标签页（提示词在那里）。
 
 **实时模式**：会话还在运行时（状态 `live`），新的步骤会自动追加到列表末尾。记录列表顶上有“跟随最新”开关：打开时 SSE 带来的新行会滚动到可见处；手动向上滚动（离开末尾）会自动关掉。开关按浏览器记在 localStorage（读写都包在 try/catch 里，存储不可用时默认打开）。
 
@@ -586,4 +659,5 @@ interface Redactor {                                         // 写入远端前�
 | M2 | 压缩建模、`context_items`、上下文曲线、压缩详情四个标签页、请求快照 diff | 那个 208k → 12k 的会话能完整看清压缩经过 |
 | M3 | Codex 适配器（含 `.zst`、`archived_sessions`、改写和迁移识别） | 本机全部 Codex 会话导入成功，能在同一个界面里浏览，包括压缩 |
 | M4 | 实时跟随、SSE、全文检索、保留与清理、Claude 清理期限提醒 | 正在运行的会话，新步骤会在 1 秒内出现 |
-| v2 | 实测并接入 `OTEL_LOG_RAW_API_BODIES` 和 Codex 的模型请求 hook，补齐压缩提示词和原始输出；PostgreSQL 实现和 Redactor | `missing` 列表变短；PostgreSQL 实现通过同一套契约测试 |
+| v2 (a) | Claude Code 的原始请求和响应（`OTEL_LOG_RAW_API_BODIES`，§4.4）：步上的原始请求 / 响应、压缩提示词和原始摘要、精确的上下文数字、设置页、30 天保留。Codex 不提供请求内容，不在这一项里 | Claude 压缩的 `missing` 里不再有 `prompt` / `rawOutput`；已完成 |
+| v2（其余） | PostgreSQL 实现和 Redactor | PostgreSQL 实现通过同一套契约测试 |

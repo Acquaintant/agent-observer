@@ -12,6 +12,11 @@ export interface RetentionPolicy {
    * pruned for size.
    */
   maxDbBytes: number;
+  /**
+   * Raw API bodies (design.md §5.6) older than this many days lose their content (the pieces
+   * and the response); what was derived from them stays. Absent: bodies are not aged out.
+   */
+  rawBodiesMaxAgeDays?: number;
   /** Report what would be pruned without changing anything (read-only; sizes are estimates). */
   dryRun?: boolean;
   /** Reference time; defaults to the current time. */
@@ -43,6 +48,8 @@ export interface PruneReport {
   blobsRemoved: number;
   rawChunksRemoved: number;
   searchDocsRemoved: number;
+  /** Raw API bodies whose content was dropped for age (in a dry run: would be). */
+  rawBodiesExpired: number;
   /** Database bytes in use (pages minus free pages) before and after. */
   bytesBefore: number;
   bytesAfter: number;

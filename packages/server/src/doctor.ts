@@ -11,6 +11,8 @@ import { discoverClaude, discoverCodex, pickCodexPrimaries } from '@agent-observ
 import {
   DerivedResetBlockedError,
   originalPath,
+  type QueryRepository,
+  type RawBodyStats,
   REPLACED_PATH_PREFIX,
 } from '@agent-observer/storage';
 import { accountSources, learnAccountValues } from './account-sources';
@@ -18,6 +20,7 @@ import { MUTATION_HEADER } from './app';
 import { cleanupReminder, cleanupSettingsPaths, readCleanupPeriod } from './cleanup';
 import { LISTEN_HOST, type ResolvedConfig } from './config';
 import { formatPruneReport } from './once';
+import { rawBodiesStatus } from './raw-bodies-status';
 import { readServerToken } from './server-token';
 import { openStorage } from './storage';
 import { writerLockOwner } from './writer-lock';
@@ -72,6 +75,92 @@ async function runningServer(
   } catch {
     return null;
   }
+}
+
+const NO_BODIES: RawBodyStats = {
+  indexLines: 0,
+  badLines: 0,
+  linked: 0,
+  unlinked: 0,
+  expired: 0,
+  pruned: 0,
+  missing: 0,
+  pending: 0,
+  firstAt: null,
+  lastAt: null,
+  lastExpiry: null,
+  storedBytes: 0,
+  fileNames: [],
+};
+
+/**
+ * Claude Code's raw API bodies (design.md §4.4): whether they arrive, the line to set (never
+ * set by agent-observer), and the directory, which is the user's to clean.
+ */
+async function rawBodiesChecks(
+  config: ResolvedConfig,
+  query: Pick<QueryRepository, 'getRawBodyStats'> | null,
+): Promise<DoctorCheck[]> {
+  if (config.rawBodiesDir === null) return [];
+  const st = await rawBodiesStatus(config, query ?? { getRawBodyStats: async () => NO_BODIES });
+  const how =
+    `set \`${st.envLine}\` in your shell profile, or ${st.settingsLine} in ~/.claude/settings.json ` +
+    '(user or managed settings only; project settings are ignored). agent-observer never sets it. ' +
+    'Undocumented: may change between Claude Code versions';
+  const b = st.bodies;
+  const day = (ms: number | null) => (ms === null ? '?' : new Date(ms).toISOString().slice(0, 10));
+  // The stored content is dropped by itself at that age (at the end of every scan); the files
+  // in the directory never are.
+  const kept =
+    st.maxAgeDays > 0
+      ? `stored content is dropped automatically after ${st.maxAgeDays} day(s) (retention.rawBodies.maxAgeDays; 0 keeps it forever), last: ${
+          st.lastExpiry
+            ? `${new Date(st.lastExpiry.at).toISOString()} (${st.lastExpiry.bodies} call(s))`
+            : 'nothing dropped yet'
+        }`
+      : 'stored content is kept forever (retention.rawBodies.maxAgeDays is 0)';
+  // Raising the limit does not bring dropped content back by itself.
+  const back =
+    b.expired + b.missing > 0
+      ? ' To read expired or given-up bodies again from the files still in the directory (after a wrong clock or a limit set too low), run `agent-observer rebuild --raw-bodies`.'
+      : '';
+  const counts =
+    `${b.linked} linked, ${b.unlinked} not linked to a step, ` +
+    `${b.expired} past their retention, ${b.pruned} dropped with a pruned session, ${b.missing} with a file gone, ${b.pending} waiting for a file`;
+  if (!st.exists || (st.indexLines === 0 && st.files === 0)) {
+    // Nothing arrives now; what was captured before is still in the database.
+    const total = b.linked + b.unlinked + b.expired + b.pruned + b.missing + b.pending;
+    const stored =
+      total > 0
+        ? ` ${total} call(s) captured earlier are still stored (${day(st.firstAt)} to ${day(st.lastAt)}): ${counts}; ${(st.storedBytes / 1024 / 1024).toFixed(1)} MiB in the database; ${kept}.${back}`
+        : '';
+    return [
+      {
+        name: 'raw bodies',
+        status: 'ok',
+        detail: `not capturing (${st.dir}${st.exists ? ' is empty' : ' does not exist'}).${stored} Optional: to record Claude Code's raw API requests and responses, create the directory and ${how}`,
+      },
+    ];
+  }
+  const mb = (n: number) => `${(n / 1024 / 1024).toFixed(1)} MiB`;
+  const out: DoctorCheck[] = [
+    {
+      name: 'raw bodies',
+      status: 'ok',
+      detail:
+        `${st.dir}: ${st.files} file(s), ${mb(st.bytes)} — agent-observer never deletes anything there; it is yours to clean. ` +
+        `${st.indexLines} index line(s) read; bodies: ${counts}; ` +
+        `${mb(st.storedBytes)} in the database; ${kept}.${back} Capture is on when you ${how}`,
+    },
+  ];
+  if (st.badLines > 0 || st.unindexed > 0) {
+    out.push({
+      name: 'raw bodies',
+      status: 'warn',
+      detail: `${st.badLines} index line(s) could not be read (skipped), ${st.unindexed} body file(s) are named by no index line (not imported): the format may have changed in this Claude Code version`,
+    });
+  }
+  return out;
 }
 
 export async function runDoctor(config: ResolvedConfig): Promise<DoctorCheck[]> {
@@ -178,6 +267,7 @@ export async function runDoctor(config: ResolvedConfig): Promise<DoctorCheck[]> 
       status: 'ok',
       detail: `${config.dbPath} will be created on first start`,
     });
+    out.push(...(await rawBodiesChecks(config, null)));
   } else {
     try {
       const s = await openStorage(config, { readOnly: true });
@@ -207,6 +297,7 @@ export async function runDoctor(config: ResolvedConfig): Promise<DoctorCheck[]> 
           status: errors.length > 0 ? 'warn' : 'ok',
           detail: `${config.dbPath}: ${files.length} files, ${sessions.length}${sessions.length === 500 ? '+' : ''} sessions, ${errors.length} files with errors`,
         });
+        out.push(...(await rawBodiesChecks(config, s.query)));
         // Files brought in by `import` (design.md §5.4 step 8): kept while their path exists.
         const all = files.filter((f) => f.imported && f.status !== 'superseded');
         if (all.length > 0) {

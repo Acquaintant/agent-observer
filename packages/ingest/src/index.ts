@@ -36,6 +36,15 @@ export {
   sessionIdForFile,
 } from './file-task';
 export {
+  ingestRawBodies,
+  RAW_BODY_GIVEN_UP_BATCH,
+  RAW_BODY_PENDING_MS,
+  type RawBodiesConfig,
+  type RawBodyRestore,
+  type RawBodyScan,
+  restoreRawBodies,
+} from './raw-bodies';
+export {
   BACKFILL_SLICE,
   Maintenance,
   type MaintenanceHooks,

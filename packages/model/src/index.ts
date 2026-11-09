@@ -6,4 +6,5 @@ export * from './events';
 export * from './ids';
 export * from './privacy';
 export * from './raw';
+export * from './raw-request';
 export * from './usage';

@@ -9,6 +9,18 @@ import { expandHome } from '@agent-observer/source';
 import { DEFAULT_RETENTION_POLICY, type RetentionPolicy } from '@agent-observer/storage';
 import { z } from 'zod';
 
+/** Days the content of a raw API body is kept (design.md Q3 of v2, §5.6). */
+export const DEFAULT_RAW_BODIES_MAX_AGE_DAYS: number = 30;
+
+/** The raw-bodies directories ingest reads, with the age limit of what it imports. */
+export function rawBodiesOf(
+  config: Pick<ResolvedConfig, 'rawBodiesDir' | 'retention'>,
+): { dir: string; maxAgeDays?: number }[] {
+  if (config.rawBodiesDir === null) return [];
+  const maxAgeDays = config.retention.rawBodiesMaxAgeDays;
+  return [{ dir: config.rawBodiesDir, ...(maxAgeDays !== undefined ? { maxAgeDays } : {}) }];
+}
+
 /** Default HTTP port (design.md Q10). */
 export const DEFAULT_PORT: number = 3090;
 /** The server only ever listens on loopback (design.md §6). */
@@ -20,7 +32,7 @@ export interface ConfigFile {
   storage?: { kind?: 'sqlite' | undefined; path?: string | undefined } | undefined;
   sources?:
     | {
-        'claude-code'?: SourceConfig | undefined;
+        'claude-code'?: ClaudeSourceConfig | undefined;
         codex?: SourceConfig | undefined;
       }
     | undefined;
@@ -60,11 +72,27 @@ export interface RetentionConfig {
   auto?: boolean | undefined;
   /** Hours between automatic prunes. Default 6. */
   intervalHours?: number | undefined;
+  /**
+   * Raw API bodies (design.md §5.6): their content is kept this many days (default 30; 0:
+   * forever). After that it is dropped by itself, at the end of every scan and whatever `auto`
+   * says, and only what was derived from them stays.
+   */
+  rawBodies?: { maxAgeDays?: number | undefined } | undefined;
 }
 
 export interface SourceConfig {
   enabled?: boolean | undefined;
   roots?: string[] | undefined;
+}
+
+export interface ClaudeSourceConfig extends SourceConfig {
+  /**
+   * Where Claude Code writes raw API bodies when the user sets
+   * `OTEL_LOG_RAW_API_BODIES=file:<this directory>` (design.md §4.4). Default
+   * `~/.agent-observer/raw-bodies`; nothing happens while the directory does not exist.
+   * agent-observer only reads it: it never sets the variable and never deletes a file there.
+   */
+  rawBodiesDir?: string | undefined;
 }
 
 const sourceSchema = z
@@ -83,7 +111,12 @@ const configSchema: z.ZodType<ConfigFile> = z
       .strict()
       .optional(),
     sources: z
-      .object({ 'claude-code': sourceSchema.optional(), codex: sourceSchema.optional() })
+      .object({
+        'claude-code': sourceSchema
+          .extend({ rawBodiesDir: z.string().min(1).optional() })
+          .optional(),
+        codex: sourceSchema.optional(),
+      })
       .strict()
       .optional(),
     retention: z
@@ -107,6 +140,11 @@ const configSchema: z.ZodType<ConfigFile> = z
           .number()
           .min(0.25)
           .max(24 * 30)
+          .optional(),
+        rawBodies: z
+          // 0: kept forever.
+          .object({ maxAgeDays: z.number().min(0).max(36_500).optional() })
+          .strict()
           .optional(),
       })
       .strict()
@@ -143,6 +181,11 @@ export interface ResolvedConfig {
   /** `~/.claude/sessions` next to each Claude projects root (liveness). */
   claudeSessionsDirs: string[];
   pollIntervalMs: number;
+  /**
+   * Claude Code's raw-bodies directory (design.md §4.4); null when the Claude source is off.
+   * It need not exist.
+   */
+  rawBodiesDir: string | null;
   /** `ingest.mode` (design.md §5.4 step 8); `serve --manual` overrides it. */
   ingestMode: 'live' | 'manual';
   retention: RetentionPolicy;
@@ -298,6 +341,10 @@ function retentionPolicy(r: RetentionConfig | undefined): RetentionPolicy {
   return {
     pruneAfterDays: r?.pruneAfterDays ?? DEFAULT_RETENTION_POLICY.pruneAfterDays,
     maxDbBytes: r?.maxDbBytes ?? DEFAULT_RETENTION_POLICY.maxDbBytes,
+    // 0 means "keep forever": no age limit at all.
+    ...((r?.rawBodies?.maxAgeDays ?? DEFAULT_RAW_BODIES_MAX_AGE_DAYS) > 0
+      ? { rawBodiesMaxAgeDays: r?.rawBodies?.maxAgeDays ?? DEFAULT_RAW_BODIES_MAX_AGE_DAYS }
+      : {}),
     ...(Object.keys(agents).length > 0 ? { agents } : {}),
   };
 }
@@ -325,6 +372,10 @@ export function resolveConfig(
     claudeRoots,
     codexRoots,
     claudeSessionsDirs: [...new Set(claudeRoots.map((r) => join(dirname(r), 'sessions')))],
+    rawBodiesDir:
+      claude?.enabled === false
+        ? null
+        : expandHome(claude?.rawBodiesDir ?? '~/.agent-observer/raw-bodies', home),
     pollIntervalMs: file.ingest?.pollIntervalMs ?? 3000,
     ingestMode: file.ingest?.mode ?? 'live',
     retention: retentionPolicy(file.retention),

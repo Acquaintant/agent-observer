@@ -211,3 +211,181 @@ export function emptyBatch(file: FileCheckpointUpdate): IngestBatch {
     contextItems: [],
   };
 }
+
+// ---------------------------------------------------------------------------
+// Raw API bodies (design.md §4.4, §5.3; Claude Code)
+// ---------------------------------------------------------------------------
+
+/** Checkpoint of one raw-bodies directory: how far its `index.jsonl` was read. */
+export interface RawBodyDir {
+  dirId: number;
+  path: string;
+  dev: number | null;
+  ino: number | null;
+  size: number;
+  mtimeMs: EpochMs | null;
+  headHash: string | null;
+  committedOffset: number;
+  committedLine: number;
+  /** Index lines that could not be read as an entry (counted, skipped). */
+  badLines: number;
+  /**
+   * The given-up bodies (`*_missing`) are looked at again only when the directory changed:
+   * its mtime (whole microseconds) when all of them were last looked at…
+   */
+  givenUpDirMtime: number | null;
+  /** …and, while such a look is under way (a batch per scan), the mtime it started from… */
+  sweepDirMtime: number | null;
+  /** …and how far it got (`RawBodyPending.rowId`). */
+  sweepAfter: number;
+}
+
+export type RawBodyStatus =
+  | 'ok'
+  | 'pending'
+  | 'request_missing'
+  | 'response_missing'
+  | 'expired'
+  | 'pruned';
+
+/** One captured API call, as ingest writes it (an upsert by directory + request id). */
+export interface RawBodyRow {
+  requestId: string;
+  /** The session of the index line (`claude:<uuid>`); it may not be ingested yet. */
+  sessionId: SessionId;
+  messageId?: string;
+  messageUuid?: string;
+  querySource: string;
+  model?: string;
+  /** The index line's timestamp; when it has none, the time the line was first seen. */
+  at: EpochMs;
+  /** `at` is the first-seen time (no timestamp in the line): a row that exists keeps its own. */
+  atMissing?: boolean;
+  /**
+   * The time the call counts from, for the retention and for waiting on its files: `at`, or
+   * the time the line was first seen when `at` is later than that (a clock that is ahead). A
+   * row that exists keeps the earlier of its own and this one.
+   */
+  ageAt: EpochMs;
+  indexLine: number;
+  requestFile?: string;
+  responseFile?: string;
+  /**
+   * `pending`: a file the index names is not there yet (looked for again until the call is
+   * ten minutes old); `request_missing` / `response_missing`: it did not come in that time, or
+   * the directory was cleaned (taken up again if the file appears later);
+   * `expired`: older than the retention, its content is not kept; `pruned`: its session was
+   * pruned. Rows that are `expired` or `pruned` stay so: a later commit does not change them.
+   */
+  status: RawBodyStatus;
+  /** How often its files were looked at. */
+  attempts: number;
+  /**
+   * What the two files looked like at that look (`<size>:<mtime>|<size>:<mtime>`, `-` for one
+   * that was not there): a body without its content is looked at again when this changes.
+   */
+  filesSig?: string;
+  thread?: { type: string; previousMessageId?: string };
+  /** JSON of the request without system / tools / messages / metadata.user_id. */
+  params?: string;
+  /** JSON of index fields this version does not know. */
+  extra?: string;
+  /**
+   * JSON of the `cache_control` markers taken out of the pieces (`[{ part, path, value }]`):
+   * they move with every request, and inside the pieces they would keep equal pieces apart.
+   */
+  cacheMarks?: string;
+  /**
+   * JSON of the request's layout (`RawRequestLayout`): its top-level keys in order and which
+   * of them are the pieces, so that it is put back as it was sent.
+   */
+  layout?: string;
+  requestBytes?: number;
+  responseBytes?: number;
+  /**
+   * Bytes of the response's content blocks: what a later `continue` request of the thread
+   * has in its context for this call (not the envelope, not the usage).
+   */
+  responseContentBytes?: number;
+  /** The request's pieces in order; each `hash` is a blob of the same batch or of the store. */
+  parts?: {
+    kind: 'system' | 'tool' | 'message';
+    role?: string;
+    name?: string;
+    hash: string;
+    bytes: number;
+  }[];
+  responseHash?: string;
+  /** The compaction prompt (a `compact` call): kept when the body itself expires. */
+  promptHash?: string;
+  promptBytes?: number;
+}
+
+/** Bodies and the directory checkpoint, committed in one transaction. */
+export interface RawBodyBatch {
+  dirId: number;
+  checkpoint?: Partial<Omit<RawBodyDir, 'dirId' | 'path' | 'badLines'>>;
+  /** Index lines skipped in this batch (added to the directory's count). */
+  badLines?: number;
+  bodies: RawBodyRow[];
+  /** Only those a written row references are stored: a commit leaves no blob without a row. */
+  blobs: PendingBlob[];
+  /**
+   * `rebuild --raw-bodies`: these rows may replace `expired` ones (their files are still
+   * there and they are within the age limit again). `pruned` rows are never replaced.
+   */
+  restore?: boolean;
+  /** Account values found in the bodies (`metadata.user_id`); design.md §6. */
+  privateValues?: string[];
+}
+
+/**
+ * A body without its content: waiting for a file (`pending`), given up (`*_missing`), or (for
+ * `rebuild --raw-bodies`) `expired`. `rowId` orders them and is the cursor of a paged listing.
+ */
+export type RawBodyPending = { rowId: number } & Pick<
+  RawBodyRow,
+  | 'status'
+  | 'ageAt'
+  | 'filesSig'
+  | 'requestId'
+  | 'sessionId'
+  | 'messageId'
+  | 'messageUuid'
+  | 'querySource'
+  | 'model'
+  | 'at'
+  | 'indexLine'
+  | 'requestFile'
+  | 'responseFile'
+  | 'attempts'
+>;
+
+/** Counts for `doctor` and the setup page. */
+export interface RawBodyStats {
+  indexLines: number;
+  badLines: number;
+  linked: number;
+  unlinked: number;
+  expired: number;
+  /** Dropped with the content of their (pruned) session. */
+  pruned: number;
+  missing: number;
+  pending: number;
+  firstAt: EpochMs | null;
+  lastAt: EpochMs | null;
+  /** The last expiry that dropped something (`expireRawBodies`, `prune`). */
+  lastExpiry: { at: EpochMs; bodies: number } | null;
+  /** Stored (compressed) bytes of the blobs the bodies reference, shared ones counted once. */
+  storedBytes: number;
+  /** Request / response file names the index rows name (to tell which files are unindexed). */
+  fileNames: string[];
+}
+
+/** What an expiry of raw bodies did (or, as a dry run, would do). */
+export interface RawBodyExpiry {
+  /** Calls whose content was dropped. */
+  expired: number;
+  /** Blobs no longer referenced by anything, removed with it. */
+  blobsRemoved: number;
+}
