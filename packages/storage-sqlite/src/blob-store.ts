@@ -16,6 +16,9 @@ export const BLOB_REFS: ReadonlyArray<readonly [string, string]> = [
   ['hook_runs', 'stderr_blob_id'],
   ['request_headers', 'system_blob_id'],
   ['request_headers', 'tools_blob_id'],
+  ['raw_body_parts', 'blob_id'],
+  ['raw_bodies', 'response_blob_id'],
+  ['raw_bodies', 'prompt_blob_id'],
 ];
 
 /** Inserts a blob unless it exists; returns its row id. */

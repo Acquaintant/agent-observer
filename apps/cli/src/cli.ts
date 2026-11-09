@@ -9,13 +9,16 @@ import { fileURLToPath } from 'node:url';
 import {
   ConfigError,
   type ConfigFlags,
+  formatOnceReport,
   formatPruneReport,
+  formatRestoreReport,
   loadConfig,
   runDoctor,
   runImport,
   runIngestOnce,
   runPrune,
   runRebuild,
+  runRestoreRawBodies,
   startServer,
 } from '@agent-observer/server';
 
@@ -24,11 +27,16 @@ const USAGE = `usage:
   agent-observer ingest --once [--db <path>] [--config <path>]
   agent-observer import <file-or-directory>... [--agent claude-code|codex] [--db <path>] [--config <path>]
   agent-observer rebuild [<session-id>] [--reset-derived] [--db <path>] [--config <path>]
+  agent-observer rebuild --raw-bodies [--db <path>] [--config <path>]
   agent-observer prune [--dry-run] [--db <path>] [--config <path>]
   agent-observer doctor [--db <path>] [--config <path>]
 
 serve --manual   watch nothing; scan when asked (the page's 立即扫描 button, or \`ingest --once\`
                  from another terminal). --no-ingest is the older name of the same flag.
+rebuild --raw-bodies
+                 read again the raw API bodies whose stored content was dropped for their age
+                 (or given up for a missing file) and that are within
+                 retention.rawBodies.maxAgeDays now, from the files still in the directory.
 import           session files from anywhere (.jsonl / .jsonl.zst; directories are searched for
                  them); when a running serve holds the database, the request is handed to it.
 `;
@@ -45,6 +53,8 @@ interface Args {
   once: boolean;
   dryRun: boolean;
   resetDerived: boolean;
+  /** `rebuild --raw-bodies`. */
+  rawBodies: boolean;
 }
 
 class UsageError extends Error {}
@@ -59,6 +69,7 @@ function parseArgs(argv: string[]): Args {
     once: false,
     dryRun: false,
     resetDerived: false,
+    rawBodies: false,
   };
   const rest = [...argv];
   const first = rest[0];
@@ -118,6 +129,9 @@ function parseArgs(argv: string[]): Args {
         break;
       case '--reset-derived':
         args.resetDerived = true;
+        break;
+      case '--raw-bodies':
+        args.rawBodies = true;
         break;
       case '-h':
       case '--help':
@@ -218,7 +232,7 @@ async function dispatch(argv: string[], io: CliIo): Promise<number> {
       if (!args.once)
         throw new UsageError('ingest needs --once (continuous ingest runs inside `serve`)');
       const r = await runIngestOnce(config);
-      out(`${r.files} files, ${r.sessions} sessions in ${r.ms} ms: ${JSON.stringify(r.outcomes)}`);
+      out(formatOnceReport(r));
       for (const e of r.errors) err(`error: ${e}`);
       return r.errors.length > 0 ? 1 : 0;
     }
@@ -245,6 +259,14 @@ async function dispatch(argv: string[], io: CliIo): Promise<number> {
       return x.errors > 0 ? 1 : 0;
     }
     case 'rebuild': {
+      if (args.rawBodies) {
+        if (args.positional.length > 0 || args.resetDerived)
+          throw new UsageError('rebuild --raw-bodies takes no session id and no --reset-derived');
+        const r = await runRestoreRawBodies(config);
+        out(formatRestoreReport(r));
+        for (const e of r.errors) err(`error: ${e}`);
+        return r.errors.length > 0 ? 1 : 0;
+      }
       const r = await runRebuild(config, args.positional[0], {
         resetDerived: args.resetDerived,
         notice: out,

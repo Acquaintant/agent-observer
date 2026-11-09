@@ -3,7 +3,9 @@
  * tokenizer, so CJK and code fragments match as substrings). One doc per searchable row:
  * rowid = `content_blocks.id` (prompts, assistant text, reasoning summaries, compaction
  * summaries, attachments, unrecognised records) or
- * `tool_calls.id + 2^40` (name, input summary, input, output preview).
+ * `tool_calls.id + 2^40` (name, input summary, input, output preview), or
+ * `raw_bodies.id + 2^41` (the prompt of a captured compaction call, design.md §4.4, while the body
+ * is linked to its compaction; nothing else of the raw bodies is indexed).
  *
  * Docs are written in the same transaction as their rows (`indexBlocks` / `indexToolCalls` from
  * `commitBatch`) and deleted with them (truncate, rebuild, prune), so the index follows every
@@ -19,7 +21,9 @@ import {
   ContentFlags,
   parseSearchCursor,
   redactValues,
+  SEARCH_KIND_CODE,
   type SearchFilter,
+  type SearchHit,
   type SearchHits,
   type SessionId,
   searchCursor,
@@ -33,6 +37,8 @@ type Db = Kysely<Database>;
 
 /** Tool call doc rowids start here (block ids stay far below). */
 export const TOOL_ROWID_BASE: number = 2 ** 40;
+/** Compaction prompt doc rowids (`raw_bodies.id` + this) start here. */
+export const PROMPT_ROWID_BASE: number = 2 ** 41;
 /** Characters of a block's full text that are indexed. */
 export const BLOCK_BODY_MAX: number = 16 * 1024;
 /** Characters of a tool call's input that are indexed. */
@@ -232,6 +238,43 @@ async function toolDoc(r: ToolRow, ctx: DocContext): Promise<Doc | null> {
 }
 
 /**
+ * The compaction prompts of raw bodies `ids` (design.md §4.4): a doc while the body is linked to a
+ * compaction as the call that produced its summary and has its prompt, none otherwise (a
+ * compaction has one prompt doc however many calls it made). The body is always stored.
+ */
+export async function indexPrompts(db: Db, ids: readonly number[], ctx: DocContext): Promise<void> {
+  const redact = masker(ctx.mask);
+  for (const part of chunks(ids)) {
+    const rows = await sql<{ id: number; blob: number | null }>`SELECT id,
+        CASE WHEN compaction_seq IS NOT NULL AND link_session_id IS NOT NULL
+              AND summary_call = 1
+          THEN prompt_blob_id END AS blob
+      FROM raw_bodies WHERE id IN (${sql.join(part)})`.execute(db);
+    const docs: [number, Doc | null][] = [];
+    for (const r of rows.rows) {
+      const bytes = r.blob === null ? null : await ctx.blob(r.blob);
+      const body = bytes ? redact(textPrefix(bytes, BLOCK_BODY_MAX)).trim() : '';
+      docs.push([r.id + PROMPT_ROWID_BASE, body.length > 0 ? { body, stored: true } : null]);
+    }
+    await writeDocs(db, docs);
+  }
+}
+
+/** Deletes the prompt docs of raw bodies `ids` (their links are about to go). */
+export async function deletePromptDocs(db: Db, ids: readonly number[]): Promise<number> {
+  let deleted = 0;
+  for (const part of chunks(ids.map((id) => id + PROMPT_ROWID_BASE))) {
+    const had = await sql<{ rowid: number }>`DELETE FROM search_bodies
+      WHERE rowid IN (${sql.join(part)}) RETURNING rowid`.execute(db);
+    const rowids = had.rows.map((r) => Number(r.rowid));
+    if (rowids.length > 0)
+      await sql`DELETE FROM search_docs WHERE rowid IN (${sql.join(rowids)})`.execute(db);
+    deleted += rowids.length;
+  }
+  return deleted;
+}
+
+/**
  * The body of doc `g` (a `search_bodies` row): stored, or rebuilt from its row's inline columns
  * exactly as `blockDoc` / `toolDoc` build it.
  */
@@ -242,6 +285,7 @@ function docBody(g: string): RawBuilder<string> {
     ELSE (SELECT c.name || char(10) || coalesce(c.input_summary, '') || char(10)
             || coalesce(c.input_json, '') || char(10) || coalesce(c.output_preview, '')
           FROM tool_calls c WHERE c.id = ${r} - ${TOOL_ROWID_BASE}) END, '')`;
+  // (Compaction prompt docs, from PROMPT_ROWID_BASE up, always have a stored body.)
 }
 
 /** 48-bit body signature (an INTEGER column): unchanged docs are not rewritten. */
@@ -515,8 +559,15 @@ function likeOf(t: string): string {
   return `%${t.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
 }
 
+const KIND_OF: Record<HitRow['k'], SearchHit['kind']> = {
+  b: 'block',
+  c: 'tool_call',
+  p: 'compaction_prompt',
+};
+const ROWID_BASE: Record<HitRow['k'], number> = { b: 0, c: TOOL_ROWID_BASE, p: PROMPT_ROWID_BASE };
+
 interface HitRow {
-  k: 'b' | 'c';
+  k: 'b' | 'c' | 'p';
   rid: number;
   sid: string;
   seq: number;
@@ -582,7 +633,7 @@ export async function search(
     where.push(sql`s.status IN (${sql.join(filter.status)})`);
   if (filter.sessionId)
     where.push(sql`(s.id = ${filter.sessionId} OR s.root_session_id = ${filter.sessionId})`);
-  if (filter.kind) where.push(sql`h.k = ${filter.kind === 'block' ? 'b' : 'c'}`);
+  if (filter.kind) where.push(sql`h.k = ${SEARCH_KIND_CODE[filter.kind]}`);
   if (filter.from !== undefined) where.push(sql`coalesce(h.at, 0) >= ${filter.from}`);
   if (filter.to !== undefined) where.push(sql`coalesce(h.at, 0) <= ${filter.to}`);
   // Index candidates (trigram AND) are checked on their bodies for every term, in rounds, until
@@ -597,7 +648,7 @@ export async function search(
     if (pos) {
       cond.push(
         sql`(coalesce(h.at, 0), h.sid, h.k, h.seq) < (${pos.at}, ${pos.sessionId}, ${
-          pos.kind === 'block' ? 'b' : 'c'
+          SEARCH_KIND_CODE[pos.kind]
         }, ${pos.seq})`,
       );
     }
@@ -617,13 +668,23 @@ export async function search(
         FROM m CROSS JOIN tool_calls c ON c.id = m.r - ${TOOL_ROWID_BASE}
         JOIN turns t ON t.id = c.turn_id
         JOIN steps st ON st.id = c.step_id
-        WHERE m.r >= ${TOOL_ROWID_BASE})
+        WHERE m.r >= ${TOOL_ROWID_BASE} AND m.r < ${PROMPT_ROWID_BASE}
+        UNION ALL
+        -- A compaction prompt: listed in the turn of the step after the compaction (else before).
+        SELECT 'p', rb.id, k.session_id, k.seq, NULL,
+               (SELECT t.seq FROM steps st JOIN turns t ON t.id = st.turn_id
+                WHERE st.session_id = k.session_id
+                  AND st.seq = coalesce(k.before_step_seq, k.after_step_seq)),
+               NULL, coalesce(k.at, rb.at)
+        FROM m CROSS JOIN raw_bodies rb ON rb.id = m.r - ${PROMPT_ROWID_BASE}
+        JOIN compactions k ON k.session_id = rb.link_session_id AND k.seq = rb.compaction_seq
+        WHERE m.r >= ${PROMPT_ROWID_BASE})
       SELECT h.* FROM h CROSS JOIN sessions s ON s.id = h.sid
       WHERE ${sql.join(cond, sql` AND `)}
       ORDER BY coalesce(h.at, 0) DESC, h.sid DESC, h.k DESC, h.seq DESC
       LIMIT ${want}`.execute(db);
     // The body check and snippets read the stored doc bodies (the text the index holds).
-    const rowidOf = (r: HitRow) => (r.k === 'b' ? r.rid : r.rid + TOOL_ROWID_BASE);
+    const rowidOf = (r: HitRow) => r.rid + ROWID_BASE[r.k];
     const bodies = new Map<number, string>();
     for (const part of chunks(rows.rows.map(rowidOf))) {
       const got = await sql<{ rowid: number; body: string }>`SELECT g.rowid AS rowid,
@@ -633,7 +694,7 @@ export async function search(
       for (const g of got.rows) bodies.set(Number(g.rowid), g.body);
     }
     for (const r of rows.rows) {
-      const kind = r.k === 'b' ? 'block' : 'tool_call';
+      const kind = KIND_OF[r.k];
       const raw = bodies.get(rowidOf(r)) ?? '';
       const body = mask.length > 0 ? redactValues(raw, mask) : raw;
       if (post) {
@@ -643,7 +704,7 @@ export async function search(
       out.push({
         sessionId: r.sid as SessionId,
         kind,
-        ref: r.k === 'b' ? r.seq : (r.call_id ?? ''),
+        ref: r.k === 'c' ? (r.call_id ?? '') : r.seq,
         ...(r.turn_seq !== null ? { turnSeq: r.turn_seq } : {}),
         ...(r.step_seq !== null ? { stepSeq: r.step_seq } : {}),
         snippet: snippetOf(body, terms),
@@ -657,7 +718,7 @@ export async function search(
     pos = {
       at: last.at ?? 0,
       sessionId: last.sid as SessionId,
-      kind: last.k === 'b' ? 'block' : 'tool_call',
+      kind: KIND_OF[last.k],
       seq: last.seq,
     };
   }
@@ -736,7 +797,14 @@ export async function remask(
     );
     await indexToolCalls(
       db,
-      changed.filter((r) => r >= TOOL_ROWID_BASE).map((r) => r - TOOL_ROWID_BASE),
+      changed
+        .filter((r) => r >= TOOL_ROWID_BASE && r < PROMPT_ROWID_BASE)
+        .map((r) => r - TOOL_ROWID_BASE),
+      ctx,
+    );
+    await indexPrompts(
+      db,
+      changed.filter((r) => r >= PROMPT_ROWID_BASE).map((r) => r - PROMPT_ROWID_BASE),
       ctx,
     );
     indexed += changed.length;

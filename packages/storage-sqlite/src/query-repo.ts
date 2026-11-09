@@ -16,6 +16,7 @@ import {
   type PageRequest,
   parseEntityIdOf,
   parseSessionCursor,
+  type RawBodyResponse,
   type RawRef,
   type RequestHeader,
   type SearchFilter,
@@ -35,6 +36,8 @@ import {
   InvalidArgumentError,
   NotFoundError,
   type QueryRepository,
+  type RawBodyStats,
+  type RawBodyTarget,
   RESYNC,
   type Resync,
   SourceChangedError,
@@ -42,6 +45,7 @@ import {
 import { type Kysely, sql } from 'kysely';
 import { bytesToHex, decode, hexToBytes } from './codec';
 import { PRIVATE_VALUES_KEY, TRIMMED_KEY } from './ingest-repo';
+import { getCompactionRawCalls, getRawBody, getRawBodyJson, getRawBodyStats } from './raw-bodies';
 import {
   type BlobLookup,
   blobRef,
@@ -610,9 +614,21 @@ export class SqliteQueryRepository implements QueryRepository {
     // The reported size belongs to this epoch only if the next request was sent in it.
     const nextReported =
       nextStep && nextStep.epoch === k.epoch_after ? nextStep.contextTokens : null;
+    // The compaction call itself, when Claude Code's raw bodies captured it (design.md §4.4):
+    // its request ends with the compaction prompt, its response is the summary as generated.
+    // A compaction can make several calls: `rawBody` is the one that produced the summary.
+    const rawCalls = await getCompactionRawCalls(this.#db, sid, id.seq);
+    const raw = { body: rawCalls.find((c) => c.summaryCall) ?? rawCalls.at(-1) ?? null };
+    if (raw.body) {
+      const have = new Set<string>();
+      if (raw.body.prompt) have.add('prompt');
+      if (raw.body.response) have.add('rawOutput');
+      compaction.missing = compaction.missing.filter((m) => !have.has(m));
+    }
     return {
       compaction,
       ...(summary ? { summary } : {}),
+      ...(raw.body ? { rawBody: raw.body, rawCalls } : {}),
       shadowedItems: before.items.filter((i) => !keptBlocks.has(i.blockSeq)),
       keptItems,
       before: this.#snapshot(
@@ -815,6 +831,18 @@ export class SqliteQueryRepository implements QueryRepository {
                    WHERE id IN (SELECT session_id FROM session_files WHERE file_id = ${ref.fileId})
                    AND ${at})`.execute(this.#db);
     return r.rows.length > 0;
+  }
+
+  getRawBody(target: RawBodyTarget): Promise<RawBodyResponse> {
+    return getRawBody(this.#db, target);
+  }
+
+  getRawBodyJson(target: RawBodyTarget, which: 'request' | 'response'): Promise<unknown | null> {
+    return getRawBodyJson(this.#db, target, which);
+  }
+
+  getRawBodyStats(): Promise<RawBodyStats> {
+    return getRawBodyStats(this.#db);
   }
 
   async privateValues(): Promise<string[]> {

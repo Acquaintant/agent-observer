@@ -199,7 +199,7 @@ describe('rebuild --reset-derived', () => {
     const d = new DatabaseSync(h.db);
     d.prepare("UPDATE sessions SET status = 'ended' WHERE id = ?").run(sid);
     d.exec(
-      'ALTER TABLE sources DROP COLUMN origin; DELETE FROM schema_migrations WHERE version >= 12',
+      'DROP TABLE raw_body_parts; DROP TABLE raw_bodies; DROP TABLE raw_body_dirs; DROP INDEX steps_native_request_id; ALTER TABLE sources DROP COLUMN origin; DELETE FROM schema_migrations WHERE version >= 12',
     );
     d.close();
     expect((await h.cli('ingest', '--once')).code).toBe(0);

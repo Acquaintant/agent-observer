@@ -90,6 +90,7 @@ src/
                     （pickCodexPrimaries：最长优先，live 且更新的 .jsonl 最先；candidates 是解码失败时的后备顺序）
   import.ts         手动导入（design §5.4 第 8 步）：collectImportFiles 把给的路径变成 .jsonl / .jsonl.zst 普通文件的列表
                     （按真实目标判断、目录里的符号链接不跟、别的文件不打开）；sniffSessionFile 读文件开头，按内容识别 agent 和会话
+  raw-bodies.ts     原始请求目录（design §4.4）：按索引给的纯文件名和种类（.request.json / .response.json）读 body 文件（readRawBodyFile，走 open.ts）、文件的样子（rawBodyFileSig）、目录里的名字（listRawBodyDir）和目录自己的 mtime（rawBodyDirMtime）、文件数和大小（rawBodyDirStats）；只读，从不写
   open.ts           打开源文件的唯一入口（design §6）：lstat 必须是普通文件，用 O_NOFOLLOW | O_NONBLOCK 打开，fstat 再确认
                     是同一个普通文件；导入的文件（exact）还要求路径仍是它自己的 realpath。reader / zstd / fingerprint / identity /
                     import / discover（.meta.json）和 storage-sqlite 的 getRaw（readSourceSlice：必须是检查点里的 dev / ino；根目录下的文件另要求不短于已提交偏移，导入的文件要求大小 / mtime / ctime 完全一致）都走它；
@@ -195,6 +196,9 @@ src/
     0011_fk_indexes.ts       剩下几个外键列的部分索引（tool_calls.output_block_id、compactions.summary_block_id、context_items.block_id 等；删内容块时的外键检查不再全表扫描）
     0012_stub_status.ts      只改数据：旧版本写成 ended 的占位会话行（adapter_version 0、没有文件关联）改为 source_missing
     0013_source_origin.ts    sources.origin（root / import）：手动导入的文件挂在每个 agent 的导入来源下（design §5.4 第 8 步）
+    0014_raw_bodies.ts       Claude Code 原始请求（design §4.4）：raw_body_dirs（index.jsonl 的检查点）、raw_bodies（每次调用一行：状态、算作发生的时间 age_at、文件的样子 files_sig、布局 layout、挂到步 / 压缩的链接、是不是生成摘要的调用）、
+                             raw_body_parts（请求拆成的块 → blob）；steps.native_request_id 的索引
+  raw-bodies.ts         上面三张表的读写：提交（upsert + 挂链接；expired / pruned 是终态）、linkRawBodies（压缩调用按 pairCompactBodies 分组，pickSummaryCall 定出生成摘要的那一次）/ unlinkRawBodies、expireRawBodies（按 age_at 自动过期，只清扫自己用过的 blob）、pruneRawBodies（随会话清理）、getRawBody / getCompactionRawCalls（含沿 thread 往回算的精确上下文）、用 joinRawRequest 还原整份请求
   schema.ts             Kysely 的数据库类型定义（表 → 列类型）
   ingest-repo.ts        IngestRepository 实现：commitBatch 在 BEGIN IMMEDIATE 事务里执行；raw_chunks 写入；
                         readRawArchive（从 0 连续覆盖时按存档本身的范围拼出原文）
@@ -203,7 +207,7 @@ src/
   derived-sql.ts        truncateDerived / rebuild 用的删除和统计重算（截断时：删除尾部记录产生的 context_items，
                         把被删除的压缩移出的条目恢复为在上下文中）
   query-repo.ts         QueryRepository 实现（含曲线、压缩详情、getContextAt、请求快照 diff、会话树、getRaw、lastChangeSeq）
-  search.ts             search_docs 的写入（indexBlocks / indexToolCalls / indexEndedPending / deleteDocs / optimizeIndex；按 DocContext 的账号值脱敏、hash 没变的不重写、批量 INSERT；remask 重新脱敏）、
+  search.ts             search_docs 的写入（indexBlocks / indexToolCalls / indexEndedPending / indexPrompts（压缩提示词，design §4.4）/ deleteDocs / deletePromptDocs / optimizeIndex；按 DocContext 的账号值脱敏、hash 没变的不重写、批量 INSERT；remask 重新脱敏）、
                         分片补索引（backfill）、查询（trigram AND + 正文核对 / 对存的正文 LIKE、keyset 分页、片段）
   prune.ts              保留策略：按会话树清理、按大小从最旧的开始、回收 blob、incremental_vacuum、dry run 估计
   rows.ts               行 ↔ 实体映射
@@ -231,6 +235,7 @@ src/
   stats.ts          会话统计的增量累加
   batcher.ts        按行数、字节数或时间切批（2000 行 / 8 MiB / 50 ms）
   blobs.ts          大块内容进 blob 的规则（> 2 KiB 存 blob、行里留 512 字符预览）和 PendingBlob 的组装
+  raw-bodies.ts     ingestRawBodies：跟随 index.jsonl（检查点、重读、按时间等文件——满 10 分钟记为缺失；已放弃的只在目录 mtime 变了之后重新看，每趟一批；内容已清除的 body 重读索引时不读文件；按保留期限跳过）；restoreRawBodies（`rebuild --raw-bodies`）、拆块算 hash、分批提交（design §5.4 第 9 步）
   retention.ts      Maintenance：启动后分片补全文索引并重新脱敏（账号值变化时 kick 重新开始）、按 intervalHours 定时清理（都排进 coordinator 的写队列）
                     （adapter_version 落后时的逐个会话重建、启动时对 missing 文件的存档重建、首次导入进度都在 coordinator.ts / file-task.ts 里）
   worker.ts         worker_thread 入口：和主线程之间用带类型的消息通信；coalesceChanges 把 50 ms 内的 changes 合并成一条；
@@ -249,6 +254,7 @@ src/
   ingest-host.ts    启动 ingest worker（或在主线程内运行；堆上限 384/32 MB），崩溃后带退避重启，转发 ChangeSet；
                     内存不足或连续两次崩在同一文件时隔离该文件（design.md §5.4）；一个 host 活到 server 退出，
                     start({ follow }) / stop() 可反复调用：follow 是实时模式，不 follow 时只做 job() 交给它的扫描 / 导入
+  raw-bodies-status.ts 设置页和 doctor 用的 RawBodiesStatus：目录现状 + 库里的计数 + 要设置的那一行（agent-observer 自己从不设置）
   server-token.ts   导入令牌：serve 启动时在数据库目录下原子地写 server.token（随机 32 字节、0600，每次启动换新，正常退出时删除）；
                     POST /api/ingest/import 要求它（常数时间比较），CLI 转交导入时读它（design §6）
   ingest-control.ts IngestControl：导入模式（live / manual）、运行中切换、被要求的扫描 / 导入（一次一个）；
@@ -284,6 +290,7 @@ src/
     curve-geometry.ts 曲线的纯几何计算（有单元测试）
     Ledger.tsx  ledger-rows.ts  记录列表：Turn、Step、ToolCall、Compaction、HeaderChange 行（虚拟滚动）；
                       被选中压缩遮蔽的步淡化显示；跳转时滚动到目标行；live 会话顶上的“跟随最新”开关
+    RawBody.tsx       Claude Code 原始请求（design §4.4、§7）：步的“原始请求 / 原始响应”、精确上下文一行、压缩调用（提示词和原始摘要）、设置页 #/raw-bodies
     IngestControls.tsx 顶栏的导入控制：实时状态（● live / ○ polling / 手动）、实时 / 手动开关、立即扫描按钮（进度、结果）；
                       IngestNotice：顶栏下面可关闭的横幅，完整显示请求被拒绝或任务失败的原因
     follow.ts         “跟随最新”：localStorage 偏好（try/catch，存储不可用时默认打开）、手动向上滚动时关掉的判断
@@ -306,6 +313,7 @@ src/
                     agent-observer import <路径>... [--agent claude-code|codex]
                                                      导入任意位置的 .jsonl / .jsonl.zst（目录会向下找）；serve 占着写锁时转给它
                     agent-observer rebuild [<session>] [--reset-derived]（强制重置派生层，先报告会丢掉的会话数）
+                    agent-observer rebuild --raw-bodies（把过期或文件当时不在的原始请求，从目录里还在的文件重新读入；design §5.6）
                     agent-observer prune [--dry-run]  按保留策略清理（真正执行时拿写锁）
                     agent-observer doctor            检查根目录、数据库、Node 版本、清理期限
 ```
@@ -364,7 +372,7 @@ src/
   "port": 3090,
   "storage": { "kind": "sqlite", "path": "~/.agent-observer/observer.db" },
   "sources": {
-    "claude-code": { "enabled": true, "roots": ["~/.claude/projects"] },
+    "claude-code": { "enabled": true, "roots": ["~/.claude/projects"], "rawBodiesDir": "~/.agent-observer/raw-bodies" },
     "codex": { "enabled": true, "roots": ["~/.codex/sessions", "~/.codex/archived_sessions"] }
   },
   "retention": {
@@ -372,7 +380,8 @@ src/
     "agents": { "codex": { "pruneAfterDays": 90 } },
     "maxDbBytes": 2147483648,
     "auto": false,
-    "intervalHours": 6
+    "intervalHours": 6,
+    "rawBodies": { "maxAgeDays": 30 }
   },
   "ingest": { "pollIntervalMs": 3000, "mode": "live" },
   "privacy": { "extraValues": [], "claudeJsonPath": "~/.claude.json" }
@@ -384,6 +393,8 @@ src/
 `privacy.claudeJsonPath`：Claude 账号来源读取的文件，默认 `~/.claude.json`；只取 `oauthAccount` 的邮箱、账号 uuid 和组织 uuid，只在内存里用。`~/.codex/auth.json` 存的是 token，任何代码都不读它。
 
 `ingest.mode`：`live`（默认，`serve` 监视根目录并持有写锁）或 `manual`（不监视、空闲时不持有写锁，点页面上的“立即扫描”或在另一个终端运行 `ingest --once` 时才导入；design.md §5.4 第 8 步）。`serve --manual` 覆盖配置；页面上的开关和 `POST /api/ingest/mode` 只改这次运行，不写回配置。`manual` 下不做定时清理（`retention.auto`）。
+
+`sources.claude-code.rawBodiesDir`：Claude Code 原始请求的目录（design.md §4.4），默认 `~/.agent-observer/raw-bodies`；目录不存在时不起作用。agent-observer 只读这个目录：不设置让 Claude Code 往里写的环境变量（`doctor` 和设置页告诉你那一行），也从不删除里面的文件。`retention.rawBodies.maxAgeDays`：原始请求的内容在数据库里保留的天数，默认 30，`0` = 永久保留。到期自动清除（每次扫描结束时，由 Coordinator 调 `IngestRepository.expireRawBodies`），和 `retention.auto` 无关。
 
 `retention`：保留策略（design.md §5.6）。`agents` 按 agent 覆盖天数；`maxDbBytes` 至少 16 MiB；`auto` 默认 false，`true` 时 `serve` 每 `intervalHours` 在写队列里清理一次（否则只能手动 `prune`，界面和 doctor 会提示可释放的空间）；`intervalHours` 为 0.25–720。未知字段报错。
 
@@ -408,6 +419,8 @@ src/
 
 只看 Codex（466 个文件）：M3 21.0 s、283.5 MB；M4 27.4 s、347.8 MB。`search_bodies` 约 23 MB（6.6 万个文档里 4.7 千个存了正文）。剩下的成本基本都是 FTS5 的 trigram 分词和写段（`search_docs_data` 约 48 MB，补全部索引约 5.6 s），和每个文档的长度上限（4 Ki 与 16 Ki 字符几乎一样）、合并参数关系不大。
 
+**原始请求目录里“已放弃”的 body 的代价**（索引里有、文件一直没来的那些；合成数据：一个索引 20,000 行、文件都不在的目录）：改动前每趟扫描都把它们列一遍、对照一次目录：约 30 ms；每条都有一个读不出来的文件时（要逐个 lstat）约 250 ms。改成“目录的 mtime 变了才重新看、每趟最多 2,000 条”之后：空闲时每趟约 2 ms（两种情况都是）；目录变化后十趟各约 7 ms / 43 ms，然后回到 2 ms。代价是：排在最后一批的 body，它的文件出现后要到第十趟才被读到（实时模式默认 3 秒轮询一次，即最多约 30 秒；放弃的 body 不到 2,000 条时就是下一趟）。
+
 **建索引时脱敏的代价**（同一份数据）：导入时每个文档多做一次 `redactValues`，导入耗时在噪声范围内（上表 M5 一行；新增的 1.3 s 主要是多出来的数据）；因脱敏而存正文的文档从 42 个变为 98 个，`search_bodies` 只多了约 0.3 MB；0011 的外键索引约 9.2 MB（其中 `context_items_block_id` 8.8 MB）。重新脱敏（账号值集合变大；实测加一个在 3155 个文档里出现的值）：8 片、共 0.65 s，最长一片 214 ms，改写 3155 个文档；集合不变时每次启动只算一次 hash（约 60 ms），之后为 0。隐私扫描（`~/.claude.json` 的账号值只在内存里）：被截断的账号值剩余 0 个，FTS 里能按 trigram 找到账号值的文档 0 个。
 
 **重建（`agent-observer rebuild`，全部 490 个会话）**：
@@ -424,13 +437,13 @@ src/
 
 | 层 | 测试方式 |
 |---|---|
-| adapter | 用 fixture 做快照测试：输入一个脱敏后的会话，断言输出的 ObsEvent 序列。另有针对每种记录类型的小用例 |
-| source | 在临时目录里模拟追加、半行写入、改写、迁移成 `.zst`、文件删除；手动导入（`import.test.ts`）：只收 `.jsonl` / `.jsonl.zst` 普通文件、目录里的符号链接不跟、名字像会话文件却指向别处的链接被拒绝、文件数和深度上限；按内容识别 Codex / Claude 主会话 / 子 agent，认不出来时的固定原因；`open.test.ts`：每个读取函数对符号链接、FIFO、目录、不存在的路径都拒绝且不挂起，`exact` 下父目录被换成链接也拒绝，`readSourceSlice` 只读检查点记录的那个 inode |
-| ingest | 用内存 SQLite 跑端到端：导入 fixture → 断言实体树；分多次追加后的结果必须和一次性导入完全一致（幂等性） |
-| storage | 契约测试，任何实现都跑同一套 |
-| server | 用 Hono 的 `app.request()` 直接测路由，不起真实端口；SSE、ingest worker 宿主、账号来源用临时目录和 fixture 起真实的 server；`manual-ingest.test.ts`（design §5.4 第 8 步）：手动模式空闲时不持有写锁、扫描结果和 `ingest --once` 的派生数据逐项相同、写锁被占时 409、一次一个任务；运行中切换模式（放锁 / 拿锁 / 409）；三个 POST 路由的每一条防护（跨源 `Origin`、`Sec-Fetch-Site`、缺自定义头、错误的 content-type、错误的 `Host`、GET 等其他方法、预检没有 CORS 头、body 校验）；导入根目录之外的文件后扫描不标 missing、路径删除后 `source_missing` 且数据保留、重复导入幂等、Codex / Claude 的副本身份（含在导入副本和根目录副本之间来回转移不重复计数、存档跟着检查点）、压缩的 Claude transcript、CLI 路径转给运行中的 server、响应不含文件内容且路径脱敏；同一文件还覆盖修复轮的内容：导入令牌（0600、每次启动换新、退出删除、没有令牌时在看任何路径之前 401）；`/api/raw` 只给已导入的整行记录；导入的路径被换成符号链接 / FIFO / 目录 / 父目录链接 / 另一个普通文件（复制或硬链接）时从不读取、会话变 `source_missing`、数据保留；同一路径换成另一个会话；重复导入不登记；Claude 副本按长度选；任务状态里的导入报告有上限；请求体边收边限（原始 socket 发分块体）；`host.test.ts` 用假 worker 测崩溃重启定时器被 `stop()` / `start()` 取消 |
-| cli | `apps/cli/test/cli.test.ts`：在进程里调用 `run(argv, io)`（`src/cli.ts`；`main.ts` 只是可执行文件的包装），临时 home 里放 fixture 的副本，跑 `ingest --once`（再跑一次不变）、`rebuild`（全部 / 单个会话，行数不变）、`prune --dry-run`（有可清理的会话、数据库字节不变）、`doctor`、用法错误的退出码；`cli-rebuild.test.ts`：活动状态的 Codex 源文件被删、Codex 来源被停用时全量重建都不丢数据，`rebuild --reset-derived` 先报告再重置，`ingest --once` 之后旧文档已重新脱敏；`cli-import.test.ts`：`import`（相对路径、摘要和跳过原因、`--agent`、用法错误、转给占着写锁的 serve、没有 server 应答时说明谁占着锁）、`ingest.mode` 配置，以及转交时读不到令牌 / 令牌不对的报错 |
-| web | 纯函数单元测试（曲线几何、跳转、行 diff、跟随最新的偏好和滚动判断）；组件测试用 happy-dom（`apps/web` 的 devDependency，精确版本）：`*.dom.test.tsx` 用文件头的 `// @vitest-environment happy-dom` 切换环境，`src/testing/` 提供渲染（新的 QueryClient）和按路径应答的 `fetch` 桩、带类型的 API 数据。覆盖上下文曲线（折线、压缩标记、窗口线、窗口未知时不画）、压缩详情（四个标签页的内容、占上下文窗口的比例，窗口未知时为“–”）、检索页（按会话分组、跳转链接、按游标翻页、空查询不发请求）；`IngestControls.dom.test.tsx`：立即扫描按钮（请求带自定义头、进行中禁用并显示进度、结束后显示结果、409 时显示原因）、实时 / 手动开关（当前模式、切换请求、悬停提示写明不保存、被拒绝时模式不变）、任务结束时刷新数据 |
-| 浏览器冒烟（可选） | `pnpm build && pnpm smoke:browser`（`scripts/smoke-browser.ts`），不在默认的 `pnpm test` 里：临时 home 里放 fixture 副本，在空闲端口（从不用 3090）起 `agent-observer serve`，headless 运行本机的浏览器：设了 `$CHROME` 就只用它；否则优先用单独安装的包（PATH 里的 chrome-headless-shell、/Applications 里的 Chrome for Testing、puppeteer / playwright 缓存里的这两种；不自动下载），每个先确认能启动、DevTools 端点能应答（旧缓存的包在新系统上可能崩溃），不行就跳过并打印一行原因；都没有时才用平时用的 Chrome / Chromium，并打印一行提示：它会更新真实 HOME 下的 Crashpad 文件（`~/Library/Application Support/Google/Chrome/Crashpad/` 的 `settings.dat` 等，只是崩溃上报的元数据；`--disable-crash-reporter` 挡不住）。浏览器用真实的环境变量启动（在临时 HOME 下 Chrome 157 的 `Page.navigate` 永不应答），`--user-data-dir` 仍是临时目录，所以不碰用户的 profile；每条 DevTools 命令 15 s 不应答就报错退出。通过 DevTools 协议（Node 自带的 WebSocket）打开会话列表、一个会话（曲线和记录列表）、它的压缩详情（四个标签页、前后对比）、检索并点开一条命中。选 CDP 脚本而不是 Playwright：不用下载浏览器、不加依赖，检查项一样；结束时停掉 server 和 Chrome、删掉临时目录；最后点一次“立即扫描”，等按钮恢复并显示结果 |
+| adapter | 用 fixture 做快照测试：输入一个脱敏后的会话，断言输出的 ObsEvent 序列。另有针对每种记录类型的小用例；`raw-body.test.ts`：原始请求的索引行和请求体（拆块、`cache_control` 拿出再放回、thread、`metadata.user_id` 里的账号值、任意形状都不抛错）；`packages/model/test/raw-request.test.ts`：`parseJsonExact`（数字保留原文，过隐私过滤也不变）、`joinRawRequest` / `restoreCacheMarks`（布局、标记放回原位）、响应的文本和 content、`pickSummaryCall`（按行比对，Claude Code 包装过的摘要也认得出）；`raw-body.test.ts` 另有“请求原样还原”的属性测试：一组手写形状（system 是字符串、空数组、没有 messages、只有 user_id 的 metadata、超过 2^53 的整数、工具输入里叫 cache_control 的键…）加 400 个生成的请求 |
+| source | 在临时目录里模拟追加、半行写入、改写、迁移成 `.zst`、文件删除；手动导入（`import.test.ts`）：只收 `.jsonl` / `.jsonl.zst` 普通文件、目录里的符号链接不跟、名字像会话文件却指向别处的链接被拒绝、文件数和深度上限；按内容识别 Codex / Claude 主会话 / 子 agent，认不出来时的固定原因；`open.test.ts`：每个读取函数对符号链接、FIFO、目录、不存在的路径都拒绝且不挂起，`exact` 下父目录被换成链接也拒绝，`readSourceSlice` 只读检查点记录的那个 inode；`raw-bodies.test.ts`：body 文件只按纯文件名读（路径、链接、目录、超大文件都拒绝），目录统计不改动任何东西；`raw-bodies.test.ts` 另测文件名的种类（request / response 不能互换）、`rawBodyFileSig`、`listRawBodyDir` |
+| ingest | 用内存 SQLite 跑端到端：导入 fixture → 断言实体树；分多次追加后的结果必须和一次性导入完全一致（幂等性）；`raw-bodies.test.ts`：`ingestRawBodies` 对内存仓储——每次调用提交一次、块和响应都有 blob、检查点、半行留到下次、文件迟迟不来时有限次重试后记为缺失、超过期限的不读文件、没有目录或索引时不起作用；`raw-bodies.test.ts` 另测：按时间等文件（一秒内看 50 次不放弃、满 10 分钟放弃一次、文件之后出现再读、半截文件只多读一次）、没有时间戳 / 时间戳在未来的行、Coordinator 每次扫描结束都让存储做过期并在清掉东西时记一行；另：已放弃的 body 只在目录变化后重看、每趟一批（多于一批时的行为）、原地改写由 `restoreRawBodies` 找回、同样的输入和时钟结果相同、内容已清除的 body 重读索引时不读文件 |
+| storage | 契约测试，任何实现都跑同一套；`raw-bodies.spec.ts`：原始请求的提交和检查点、先后两种顺序的链接、块的共享、rebuild 后重新挂上、按期限过期并清扫 blob、压缩提示词可搜索（只在挂着压缩时；请求的其余部分搜不到；账号值照样脱敏）；`raw-bodies.spec.ts` 另测：`expireRawBodies`（只清到期 body 的内容和它们独占的 blob，会话数据不变，dry run 计数，0 = 不清，终态不回来）、按布局还原（没有块、字符串 system、大整数）、等待 / 缺失列表、压缩调用的时间配对和两次调用的压缩、会话被清理时 body 一起清理；`storage.test.ts`：`pairCompactBodies`；另：重读索引后 blob 库里没有无人引用的 blob（`sweepUnreferenced()` 为 0）、`restore` 提交能找回 `expired` 而不能找回 `pruned`、等待 / 放弃列表按行号分页、`rawBodyStatuses`、被清理的会话重新导入后步上显示 `pruned` |
+| server | 用 Hono 的 `app.request()` 直接测路由，不起真实端口；SSE、ingest worker 宿主、账号来源用临时目录和 fixture 起真实的 server；`manual-ingest.test.ts`（design §5.4 第 8 步）：手动模式空闲时不持有写锁、扫描结果和 `ingest --once` 的派生数据逐项相同、写锁被占时 409、一次一个任务；运行中切换模式（放锁 / 拿锁 / 409）；三个 POST 路由的每一条防护（跨源 `Origin`、`Sec-Fetch-Site`、缺自定义头、错误的 content-type、错误的 `Host`、GET 等其他方法、预检没有 CORS 头、body 校验）；导入根目录之外的文件后扫描不标 missing、路径删除后 `source_missing` 且数据保留、重复导入幂等、Codex / Claude 的副本身份（含在导入副本和根目录副本之间来回转移不重复计数、存档跟着检查点）、压缩的 Claude transcript、CLI 路径转给运行中的 server、响应不含文件内容且路径脱敏；同一文件还覆盖修复轮的内容：导入令牌（0600、每次启动换新、退出删除、没有令牌时在看任何路径之前 401）；`/api/raw` 只给已导入的整行记录；导入的路径被换成符号链接 / FIFO / 目录 / 父目录链接 / 另一个普通文件（复制或硬链接）时从不读取、会话变 `source_missing`、数据保留；同一路径换成另一个会话；重复导入不登记；Claude 副本按长度选；任务状态里的导入报告有上限；请求体边收边限（原始 socket 发分块体）；`host.test.ts` 用假 worker 测崩溃重启定时器被 `stop()` / `start()` 取消；`raw-bodies.test.ts`（design §4.4）：fixture `claude-code/raw-bodies` 全部 6 次调用挂到步和压缩上、还原的请求等于文件、先 body 后 transcript / 索引逐行追加（含半行）/ 重复读结果相同、rebuild 和派生层重置之后还在（目录被清理后也是）、各种容错（坏行、未知字段和 query_source、文件迟到 / 不来、带路径或是链接的文件名、索引从头重写、没有索引行的文件）、目录从不被改动、保留期限（dry run 计数、过期后压缩提示词还在、过期的不再导入）、每个新路由只有 GET 且经过脱敏；`raw-bodies.test.ts` 另测：到期自动清除（任意一次扫描，`retention.auto` 关着）、`maxAgeDays: 0`、`prune --dry-run` 报告 blob 数、文件晚到 / 之后才出现、两次调用的压缩和 `?call=`、各种形状的请求经 HTTP 原样还原、目录删掉后 doctor 仍报告已存的 body；另：清理会话或过期之后重读索引 blob 数不变（两个复现）、`rebuild --raw-bodies`（找回、仍超期、文件不在、pruned 不找回）、两次调用的压缩在各种到达顺序下结果和一次读完相同、`ingest --once` 那一行的写法 |
+| cli | `apps/cli/test/cli.test.ts`：在进程里调用 `run(argv, io)`（`src/cli.ts`；`main.ts` 只是可执行文件的包装），临时 home 里放 fixture 的副本，跑 `ingest --once`（再跑一次不变）、`rebuild`（全部 / 单个会话，行数不变）、`prune --dry-run`（有可清理的会话、数据库字节不变）、`doctor`、用法错误的退出码；`cli-rebuild.test.ts`：活动状态的 Codex 源文件被删、Codex 来源被停用时全量重建都不丢数据，`rebuild --reset-derived` 先报告再重置，`ingest --once` 之后旧文档已重新脱敏；`cli-import.test.ts`：`import`（相对路径、摘要和跳过原因、`--agent`、用法错误、转给占着写锁的 serve、没有 server 应答时说明谁占着锁）、`ingest.mode` 配置，以及转交时读不到令牌 / 令牌不对的报错；`rebuild --raw-bodies`（没有目录时的提示、用法错误、找回一条原地放回的文件）和 `ingest --once` 输出里原始请求的去向 |
+| web | 纯函数单元测试（曲线几何、跳转、行 diff、跟随最新的偏好和滚动判断）；组件测试用 happy-dom（`apps/web` 的 devDependency，精确版本）：`*.dom.test.tsx` 用文件头的 `// @vitest-environment happy-dom` 切换环境，`src/testing/` 提供渲染（新的 QueryClient）和按路径应答的 `fetch` 桩、带类型的 API 数据。覆盖上下文曲线（折线、压缩标记、窗口线、窗口未知时不画）、压缩详情（四个标签页的内容、占上下文窗口的比例，窗口未知时为“–”）、检索页（按会话分组、跳转链接、按游标翻页、空查询不发请求）；`IngestControls.dom.test.tsx`：立即扫描按钮（请求带自定义头、进行中禁用并显示进度、结束后显示结果、409 时显示原因）、实时 / 手动开关（当前模式、切换请求、悬停提示写明不保存、被拒绝时模式不变）、任务结束时刷新数据；`RawBody.dom.test.tsx`：步的原始请求（按块、按需加载、整份 JSON）、三种“没有”的原因、精确上下文一行、设置页；`CompactionDetail.dom.test.tsx` 增加压缩提示词和原始摘要；`jump.test.ts` 增加压缩提示词命中的链接（`?compaction=`）；`RawBody.dom.test.tsx` 另测：从未捕获时什么都不显示也不发请求、有捕获但这一步没有时只有折叠的一行、近似部分的标注、自动清除的说明；`CompactionDetail.dom.test.tsx`：两次调用、内容已过期的调用显示原因、从搜索命中打开时停在“摘要” |
+| 浏览器冒烟（可选） | `pnpm build && pnpm smoke:browser`（`scripts/smoke-browser.ts`），不在默认的 `pnpm test` 里：临时 home 里放 fixture 副本，在空闲端口（从不用 3090）起 `agent-observer serve`，headless 运行本机的浏览器：设了 `$CHROME` 就只用它；否则优先用单独安装的包（PATH 里的 chrome-headless-shell、/Applications 里的 Chrome for Testing、puppeteer / playwright 缓存里的这两种；不自动下载），每个先确认能启动、DevTools 端点能应答（旧缓存的包在新系统上可能崩溃），不行就跳过并打印一行原因；都没有时才用平时用的 Chrome / Chromium，并打印一行提示：它会更新真实 HOME 下的 Crashpad 文件（`~/Library/Application Support/Google/Chrome/Crashpad/` 的 `settings.dat` 等，只是崩溃上报的元数据；`--disable-crash-reporter` 挡不住）。浏览器用真实的环境变量启动（在临时 HOME 下 Chrome 157 的 `Page.navigate` 永不应答），`--user-data-dir` 仍是临时目录，所以不碰用户的 profile；每条 DevTools 命令 15 s 不应答就报错退出。通过 DevTools 协议（Node 自带的 WebSocket）打开会话列表、一个会话（曲线和记录列表）、它的压缩详情（四个标签页、前后对比）、检索并点开一条命中。选 CDP 脚本而不是 Playwright：不用下载浏览器、不加依赖，检查项一样；结束时停掉 server 和 Chrome、删掉临时目录；最后点一次“立即扫描”，等按钮恢复并显示结果；再打开带原始请求的那个 fixture 会话的一步，看“原始请求”和它的整份 JSON，最后打开设置页 |
 
 **fixture**：`scripts/collect-fixtures.ts` 从本机会话中挑样本，用脱敏规则处理：文本内容替换为等长占位符；邮箱、主机名、git 远端、用户目录和 Claude 项目目录用编号的规范占位符；agent 定义的结构保留字段名和数字，用户内容（文件内容、自定义工具参数、工具打印的 JSON）连字段名和数字一起打乱；结构和 ID 的关联关系保持不变，然后放进 `fixtures/claude-code/`、`fixtures/codex/`。每个 fixture 配一份 `README` 说明它覆盖了什么场景（压缩、子 agent、hook、加密推理……）。

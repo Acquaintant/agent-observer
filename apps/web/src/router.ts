@@ -8,11 +8,15 @@ export interface JumpTarget {
   turn: number;
   step?: number;
   call?: string;
+  /** A compaction listed in the turn (a search hit in its prompt). */
+  compaction?: number;
 }
 
 export type Route =
   | { page: 'list' }
   | { page: 'search'; q: string; agent?: string; kind?: string }
+  /** The raw-bodies setup page (design.md §7). */
+  | { page: 'raw-bodies' }
   | { page: 'session'; sessionId: string; jump?: JumpTarget };
 
 function num(v: string | null): number | undefined {
@@ -32,6 +36,7 @@ export function parseRoute(hash: string): Route {
       ...(kind ? { kind } : {}),
     };
   }
+  if (path === '#/raw-bodies') return { page: 'raw-bodies' };
   const m = /^#\/session\/(.+)$/.exec(path);
   if (m?.[1]) {
     let sessionId: string;
@@ -44,10 +49,16 @@ export function parseRoute(hash: string): Route {
     if (turn === undefined) return { page: 'session', sessionId };
     const step = num(params.get('step'));
     const call = params.get('call');
+    const compaction = num(params.get('compaction'));
     return {
       page: 'session',
       sessionId,
-      jump: { turn, ...(step !== undefined ? { step } : {}), ...(call ? { call } : {}) },
+      jump: {
+        turn,
+        ...(step !== undefined ? { step } : {}),
+        ...(call ? { call } : {}),
+        ...(compaction !== undefined ? { compaction } : {}),
+      },
     };
   }
   return { page: 'list' };
@@ -69,6 +80,7 @@ export function sessionHref(id: string, jump?: JumpTarget): string {
   const p = new URLSearchParams({ turn: String(jump.turn) });
   if (jump.step !== undefined) p.set('step', String(jump.step));
   if (jump.call) p.set('call', jump.call);
+  if (jump.compaction !== undefined) p.set('compaction', String(jump.compaction));
   return `${base}?${p}`;
 }
 

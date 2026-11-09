@@ -36,15 +36,20 @@ export {
   workerEntryAvailable,
 } from './ingest-host';
 export {
+  formatOnceReport,
   formatPruneReport,
+  formatRestoreReport,
   type ImportRun,
   type OnceReport,
+  type RawBodiesRestoreReport,
   runImport,
   runIngestOnce,
   runPrune,
   runRebuild,
+  runRestoreRawBodies,
 } from './once';
 export { PRIVATE_KEYS, scrubPrivate, stripPrivate } from './privacy';
+export { RAW_BODIES_ENV, rawBodiesStatus } from './raw-bodies-status';
 export { type RunningServer, type ServeOptions, startServer } from './serve';
 export {
   createServerToken,

@@ -12,6 +12,11 @@ import type {
   IngestBatch,
   IngestRepository,
   PruneReport,
+  RawBodyBatch,
+  RawBodyDir,
+  RawBodyExpiry,
+  RawBodyPending,
+  RawBodyStatus,
   RawChunk,
 } from '@agent-observer/storage';
 
@@ -128,6 +133,101 @@ export class MemoryIngestRepo implements IngestRepository {
   }
 
   async markFileSuperseded(): Promise<void> {}
+
+  readonly rawBodies: RawBodyBatch[] = [];
+  #rawDir: RawBodyDir | null = null;
+
+  async ensureRawBodyDir(path: string): Promise<RawBodyDir> {
+    this.#rawDir ??= {
+      dirId: 1,
+      path,
+      dev: null,
+      ino: null,
+      size: 0,
+      mtimeMs: null,
+      headHash: null,
+      committedOffset: 0,
+      committedLine: 0,
+      badLines: 0,
+      givenUpDirMtime: null,
+      sweepDirMtime: null,
+      sweepAfter: 0,
+    };
+    return structuredClone(this.#rawDir);
+  }
+
+  async commitRawBodies(batch: RawBodyBatch): Promise<{ linked: number }> {
+    this.rawBodies.push(structuredClone(batch));
+    if (this.#rawDir) {
+      Object.assign(this.#rawDir, batch.checkpoint ?? {});
+      this.#rawDir.badLines += batch.badLines ?? 0;
+    }
+    return { linked: 0 };
+  }
+
+  /** How often the given-up bodies were asked for (a scan should not, while nothing changed). */
+  givenUpListings = 0;
+
+  /** The row each request id has now (what a store would hold), in first-seen order. */
+  #rawRows(): (RawBodyBatch['bodies'][number] & { rowId: number })[] {
+    const rows = new Map<string, RawBodyBatch['bodies'][number] & { rowId: number }>();
+    for (const b of this.rawBodies) {
+      for (const x of b.bodies) {
+        const was = rows.get(x.requestId);
+        // As a store does: content that was dropped stays dropped (unless restored), and
+        // what is stored is not given up for a poorer look.
+        if (was?.status === 'pruned' || (was?.status === 'expired' && !b.restore)) continue;
+        if (was?.status === 'ok' && x.status !== 'expired') continue;
+        rows.set(x.requestId, { ...x, rowId: was?.rowId ?? rows.size + 1 });
+      }
+    }
+    return [...rows.values()];
+  }
+
+  async listPendingRawBodies(
+    _dirId?: number,
+    opts: {
+      which?: 'pending' | 'missing' | 'restorable';
+      afterRowId?: number;
+      limit?: number;
+    } = {},
+  ): Promise<RawBodyPending[]> {
+    const which = opts.which ?? 'pending';
+    if (which === 'missing') this.givenUpListings++;
+    const missing = (s: string) => s === 'request_missing' || s === 'response_missing';
+    return this.#rawRows()
+      .filter((x) =>
+        which === 'pending'
+          ? x.status === 'pending'
+          : which === 'missing'
+            ? missing(x.status)
+            : missing(x.status) || x.status === 'expired',
+      )
+      .filter((x) => x.rowId > (opts.afterRowId ?? 0))
+      .slice(0, opts.limit ?? Number.POSITIVE_INFINITY);
+  }
+
+  async rawBodyStatuses(
+    _dirId: number,
+    requestIds: readonly string[],
+  ): Promise<Map<string, RawBodyStatus>> {
+    const want = new Set(requestIds);
+    return new Map(
+      this.#rawRows()
+        .filter((x) => want.has(x.requestId))
+        .map((x) => [x.requestId, x.status]),
+    );
+  }
+
+  readonly expiries: { maxAgeDays: number }[] = [];
+  /** What the next `expireRawBodies` reports (then nothing again). */
+  nextExpiry: RawBodyExpiry | null = null;
+  async expireRawBodies(opts: { maxAgeDays: number }): Promise<RawBodyExpiry> {
+    this.expiries.push({ maxAgeDays: opts.maxAgeDays });
+    const r = this.nextExpiry ?? { expired: 0, blobsRemoved: 0 };
+    this.nextExpiry = null;
+    return r;
+  }
 
   async putRawChunk(_chunk: RawChunk): Promise<void> {}
 

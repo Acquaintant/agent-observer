@@ -5,7 +5,8 @@
  * Starts `agent-observer serve` on a temp home whose projects / sessions roots hold copies of
  * `fixtures/`, on a free port (never 3090), then drives headless Chrome over the DevTools
  * protocol (no Playwright download; Node's built-in WebSocket): open the session list, a
- * session, its compaction detail, run a search, and click 立即扫描 once.
+ * session, its compaction detail, run a search, click 立即扫描 once, and open the raw request of
+ * a step and the raw-bodies setup page.
  *
  * Browser: `$CHROME` when set; else a separate bundle when one is installed (chrome-headless-shell
  * on PATH, Chrome for Testing in /Applications, or either in the puppeteer / playwright caches;
@@ -293,14 +294,25 @@ async function main(): Promise<void> {
     cpSync(join(repo, 'fixtures/codex/subagent-compaction/sessions'), sessions, {
       recursive: true,
     });
+    // A session with its raw API bodies (design.md §4.4): the transcript under the root, the
+    // bodies where Claude Code would have written them.
+    const RAW = 'fixtures/claude-code/raw-bodies';
+    cpSync(join(repo, RAW, 'project-1'), join(projects, 'project-3'), { recursive: true });
+    const rawBodies = join(home, '.agent-observer', 'raw-bodies');
+    cpSync(join(repo, RAW, 'raw-bodies'), rawBodies, { recursive: true });
     mkdirSync(join(home, '.agent-observer'), { recursive: true });
     const config = join(home, '.agent-observer', 'config.json');
     writeFileSync(
       config,
       JSON.stringify({
         storage: { path: join(home, '.agent-observer', 'observer.db') },
-        sources: { 'claude-code': { roots: [projects] }, codex: { roots: [sessions] } },
+        sources: {
+          'claude-code': { roots: [projects], rawBodiesDir: rawBodies },
+          codex: { roots: [sessions] },
+        },
         privacy: { claudeJsonPath: join(home, '.claude.json') },
+        // The fixture's bodies do not age out of the smoke test.
+        retention: { rawBodies: { maxAgeDays: 36500 } },
       }),
     );
     const port = await freePort();
@@ -432,6 +444,38 @@ async function main(): Promise<void> {
         st.ingestMode === 'live' && st.job?.kind === 'scan' && st.job.state === 'done',
         `status reports the mode (${st.ingestMode}) and the finished scan`,
       );
+
+      // 6. raw API bodies: a step's request, then the setup page
+      const rawSession = 'claude:81ef124f-c95f-4fde-8182-b1b52230c0ce';
+      await page.send('Page.navigate', {
+        url: `${base}/#/session/${encodeURIComponent(rawSession)}`,
+      });
+      const stepRow = `[...document.querySelectorAll('[role="tree"][aria-label="session ledger"] [role="treeitem"]')].find((r) => r.textContent.startsWith('Step 1'))`;
+      await page.waitFor(`!!${stepRow}`, 'a step row of the raw-bodies session');
+      await page.eval(`${stepRow}.click()`);
+      const section = `[...document.querySelectorAll('section')].find((x) => x.querySelector('h3')?.textContent === '原始请求')`;
+      const req = await page.waitFor<string>(
+        `(() => { const s = ${section}; return s && s.textContent.includes('query_source') ? s.textContent : null; })()`,
+        'the raw request of the step',
+      );
+      check(
+        /KiB/.test(req) && /tools：12 项/.test(req),
+        'step inspector shows the raw request (size, 12 tools)',
+      );
+      await page.eval(
+        `[...${section}.querySelectorAll('button')].find((b) => b.textContent === '显示原始 JSON').click()`,
+      );
+      await page.waitFor(
+        `${section}.querySelector('pre')?.textContent.includes('"messages"')`,
+        'the raw request JSON',
+      );
+      check(true, 'the whole raw request opens as JSON');
+      await page.send('Page.navigate', { url: `${base}/#/raw-bodies` });
+      const state = await page.waitFor<string>(
+        `document.querySelector('[data-testid="raw-bodies-state"]')?.textContent`,
+        'the raw-bodies setup page',
+      );
+      check(/正在接收（已读 6 条索引）/.test(state), `setup page: ${state}`);
     } finally {
       page.close();
     }

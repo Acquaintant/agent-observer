@@ -22,6 +22,11 @@ import {
   type IngestRepository,
   NotFoundError,
   type PruneReport,
+  type RawBodyBatch,
+  type RawBodyDir,
+  type RawBodyExpiry,
+  type RawBodyPending,
+  type RawBodyStatus,
   type RawChunk,
   REPLACED_PATH_PREFIX,
   type RetentionPolicy,
@@ -55,6 +60,16 @@ export const TRIMMED_KEY = 'change_log_trimmed_through';
 
 import { resetDerived } from './derived-reset';
 /** app_state key holding the learned account values (JSON array; never served). */
+import {
+  commitRawBodies,
+  countExpirableRawBodies,
+  ensureRawBodyDir,
+  expireRawBodies,
+  linkRawBodies,
+  listPendingRawBodies,
+  rawBodyStatuses,
+  unlinkRawBodies,
+} from './raw-bodies';
 import { PRIVATE_VALUES_KEY } from './search';
 
 export { PRIVATE_VALUES_KEY };
@@ -1215,6 +1230,12 @@ export class SqliteIngestRepository implements IngestRepository {
         if (row) before.set(s.id, sessionFingerprint(row));
       }
       await writeRows(db, batch, now, mask);
+      // Bodies that arrived before these steps / compactions find them now (design.md §4.4).
+      await linkRawBodies(
+        db,
+        batch.sessions.map((x) => x.id as string),
+        docContext(db, mask),
+      );
       const own = new Set(batch.sessions.map((x) => x.id as string));
       const rerooted = await fixCodexRoots(db, [
         ...own,
@@ -1408,6 +1429,8 @@ export class SqliteIngestRepository implements IngestRepository {
         );
       }
       await dropSessionRows(db, sessionId);
+      // Its raw bodies stay (archive); they find the re-imported steps again (design.md §4.4).
+      await unlinkRawBodies(db, sessionId);
       if (opts.discardRawOf !== undefined) {
         await db.deleteFrom('raw_chunks').where('file_id', '=', opts.discardRawOf).execute();
       }
@@ -1615,6 +1638,53 @@ export class SqliteIngestRepository implements IngestRepository {
 
   prune(policy: RetentionPolicy): Promise<PruneReport> {
     return pruneStore(this.#db, policy, this.#now, { writeTx, logChanges, trimChangeLog });
+  }
+
+  ensureRawBodyDir(path: string): Promise<RawBodyDir> {
+    return writeTx(this.#db, (db) => ensureRawBodyDir(db, path));
+  }
+
+  commitRawBodies(batch: RawBodyBatch): Promise<{ linked: number }> {
+    const now = this.#now();
+    return writeTx(this.#db, async (db) => {
+      // The account values these bodies carry are learned first, so the prompt docs written
+      // with them are masked like every other doc.
+      if (batch.privateValues && batch.privateValues.length > 0) {
+        await mergePrivateValues(db, batch.privateValues);
+      }
+      const mask = await maskValues(db, this.#extra, batch.privateValues ?? []);
+      return commitRawBodies(db, batch, now, docContext(db, mask));
+    });
+  }
+
+  listPendingRawBodies(
+    dirId: number,
+    opts?: { which?: 'pending' | 'missing' | 'restorable'; afterRowId?: number; limit?: number },
+  ): Promise<RawBodyPending[]> {
+    return listPendingRawBodies(this.#db, dirId, opts);
+  }
+
+  rawBodyStatuses(
+    dirId: number,
+    requestIds: readonly string[],
+  ): Promise<Map<string, RawBodyStatus>> {
+    return rawBodyStatuses(this.#db, dirId, requestIds);
+  }
+
+  async expireRawBodies(opts: {
+    maxAgeDays: number;
+    now?: number;
+    dryRun?: boolean;
+  }): Promise<RawBodyExpiry> {
+    // 0 (or less): kept forever.
+    if (!(opts.maxAgeDays > 0)) return { expired: 0, blobsRemoved: 0 };
+    const now = opts.now ?? this.#now();
+    const cutoff = now - opts.maxAgeDays * 86_400_000;
+    // The usual case, asked at the end of every scan: nothing is past its age, nothing is written.
+    if ((await countExpirableRawBodies(this.#db, cutoff)) === 0)
+      return { expired: 0, blobsRemoved: 0 };
+    if (opts.dryRun) return expireRawBodies(this.#db, cutoff, now, true);
+    return writeTx(this.#db, (db) => expireRawBodies(db, cutoff, now, false));
   }
 
   backfillSearchIndex(maxRows: number): Promise<{ indexed: number; done: boolean }> {

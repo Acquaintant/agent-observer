@@ -10,6 +10,7 @@ export * from './identity';
 export * from './import';
 export * from './liveness';
 export * from './open';
+export * from './raw-bodies';
 export * from './reader';
 export * from './roots';
 export * from './watcher';

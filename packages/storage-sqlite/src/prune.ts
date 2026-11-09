@@ -14,6 +14,7 @@ import type { AgentKind, ChangeKind, SessionId } from '@agent-observer/model';
 import type { PrunedTree, PruneReport, RetentionPolicy } from '@agent-observer/storage';
 import { type Kysely, type RawBuilder, sql } from 'kysely';
 import { BLOB_REFS, sweepUnreferencedBlobs } from './blob-store';
+import { expireRawBodies, pruneRawBodies, rawBodyBlobRefs } from './raw-bodies';
 import { summaryFromRow } from './rows';
 import type { Database } from './schema';
 import { deleteDocs, optimizeIndex, SEARCH_OPTIMIZE_KEY, TOOL_ROWID_BASE } from './search';
@@ -37,7 +38,7 @@ export interface PruneDeps {
 
 /** Blob reference columns of a session's own rows (request headers are shared). */
 const SESSION_BLOB_REFS: readonly (readonly [string, string])[] = BLOB_REFS.filter(
-  ([t]) => t !== 'request_headers',
+  ([t]) => t !== 'request_headers' && !t.startsWith('raw_bod'),
 );
 /** Size pruning stops once a batch frees less than this share of `maxDbBytes`. */
 const SIZE_MIN_GAIN = 0.01;
@@ -115,9 +116,8 @@ async function footprint(
   if (sessions.length === 0) return { bytes: 0, blobs: 0, chunks: 0, docs: 0 };
   const ids = sql.join([...sessions]);
   const b = await sql<{ n: number; bytes: number | null }>`
-    SELECT count(*) AS n, sum(length(data)) AS bytes FROM blobs WHERE id IN (${refsOf(ids)})`.execute(
-    db,
-  );
+    SELECT count(*) AS n, sum(length(data)) AS bytes FROM blobs
+    WHERE id IN (${refsOf(ids)} UNION ${rawBodyBlobRefs(ids)})`.execute(db);
   const c = await sql<{ n: number; bytes: number | null }>`
     SELECT count(*) AS n, sum(length(data)) AS bytes FROM raw_chunks
     WHERE file_id IN (${ownedFiles(ids)})`.execute(db);
@@ -157,6 +157,9 @@ async function pruneTrees(
     const docs =
       (await deleteDocs(tx, 'content_blocks', sql`session_id IN (${ids})`)) +
       (await deleteDocs(tx, 'tool_calls', sql`session_id IN (${ids})`));
+    // The raw API bodies of these sessions go with their content (design.md §5.6): pieces,
+    // responses, compaction prompts and their search docs; the rows stay, as `pruned`.
+    await pruneRawBodies(tx, sessions);
     if (docs > 0) {
       // Cleared by the merge at the end of the prune, or at the next start (`backfill`).
       await sql`INSERT OR REPLACE INTO app_state(key, value) VALUES (${SEARCH_OPTIMIZE_KEY}, '1')`.execute(
@@ -258,6 +261,7 @@ export async function pruneStore(
     blobsRemoved: 0,
     rawChunksRemoved: 0,
     searchDocsRemoved: 0,
+    rawBodiesExpired: 0,
     bytesBefore,
     bytesAfter: bytesBefore,
     bytesReleased: 0,
@@ -280,6 +284,18 @@ export async function pruneStore(
   const countSessions = async (batch: PrunedTree[]) => {
     for (const t of batch) t.sessions = (await treeSessions(db, [t.rootSessionId])).length;
   };
+
+  // 0. Raw API bodies past their own (shorter) retention lose their content; the row, its
+  // counts and the compaction prompt stay (design.md §5.6).
+  // It also runs by itself at the end of every scan (`IngestRepository.expireRawBodies`).
+  if (policy.rawBodiesMaxAgeDays !== undefined && policy.rawBodiesMaxAgeDays > 0) {
+    const cutoff = now - policy.rawBodiesMaxAgeDays * DAY;
+    const r = dryRun
+      ? await expireRawBodies(db, cutoff, now, true)
+      : await deps.writeTx(db, (tx) => expireRawBodies(tx, cutoff, now, false));
+    report.rawBodiesExpired = r.expired;
+    report.blobsRemoved += r.blobsRemoved;
+  }
 
   // 1. Age.
   const byAge: PrunedTree[] = [];

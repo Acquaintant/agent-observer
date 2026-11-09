@@ -1,4 +1,5 @@
 /** fetch wrappers + TanStack Query hooks for the server API (design.md §6). */
+
 import type {
   ApiError,
   CleanupReminder,
@@ -9,6 +10,8 @@ import type {
   IngestJobResponse,
   IngestJobState,
   IngestMode,
+  RawBodiesStatus,
+  RawBodyResponse,
   RequestHeader,
   SearchResponse,
   SessionListResponse,
@@ -16,6 +19,7 @@ import type {
   Turn,
   TurnDetail,
 } from '@agent-observer/model';
+import { parseJsonExact } from '@agent-observer/model';
 import {
   useInfiniteQuery,
   useMutation,
@@ -33,7 +37,11 @@ export class HttpError extends Error {
   }
 }
 
-async function getJson<T>(path: string): Promise<T> {
+/**
+ * `exact`: numbers JavaScript cannot hold keep their text (raw request bodies; where the
+ * browser has no `JSON.rawJSON` they are rounded as usual).
+ */
+async function getJson<T>(path: string, exact = false): Promise<T> {
   const r = await fetch(path, { headers: { accept: 'application/json' } });
   if (!r.ok) {
     let msg = `${r.status} ${r.statusText}`;
@@ -44,7 +52,7 @@ async function getJson<T>(path: string): Promise<T> {
     }
     throw new HttpError(r.status, msg);
   }
-  return (await r.json()) as T;
+  return (exact ? parseJsonExact(await r.text()) : await r.json()) as T;
 }
 
 /**
@@ -215,6 +223,38 @@ export function useHeaderDiff(a: string | undefined, b: string | undefined) {
     enabled: a !== undefined && b !== undefined,
     queryFn: () => getJson<HeaderDiff>(`/api/headers/diff?a=${a}&b=${b}`),
     staleTime: Number.POSITIVE_INFINITY,
+  });
+}
+
+/** The raw request / response of a step, when Claude Code's raw bodies captured it. */
+export function useStepRawBody(sessionId: string, stepSeq: number, enabled = true) {
+  return useQuery({
+    queryKey: ['raw-body', sessionId, stepSeq],
+    enabled,
+    queryFn: () =>
+      getJson<RawBodyResponse>(`/api/sessions/${enc(sessionId)}/steps/${stepSeq}/raw-body`, true),
+  });
+}
+
+/** The whole request (put back together) or response as JSON; `base` is the raw-body URL. */
+export function useRawBodyJson(base: string, which: string, enabled: boolean) {
+  return useQuery({
+    queryKey: ['raw-body-json', base, which],
+    enabled,
+    staleTime: Number.POSITIVE_INFINITY,
+    queryFn: () => getJson<{ json: unknown }>(`${base}/${which}`, true),
+  });
+}
+
+/**
+ * `/api/raw-bodies/status`. The setup page polls it; the session pages only ask whether
+ * anything was ever captured (`poll: false`: once a minute at most, no interval).
+ */
+export function useRawBodiesStatus(poll = true) {
+  return useQuery({
+    queryKey: ['raw-bodies-status'],
+    queryFn: () => getJson<RawBodiesStatus>('/api/raw-bodies/status'),
+    ...(poll ? { refetchInterval: 10_000 } : { staleTime: 60_000, retry: false }),
   });
 }
 

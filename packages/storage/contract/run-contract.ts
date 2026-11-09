@@ -18,6 +18,7 @@ import type { ContractContext } from './context';
 import { ingestSpecs } from './ingest.spec';
 import { lifecycleSpecs } from './lifecycle.spec';
 import { querySpecs } from './query.spec';
+import { rawBodySpecs } from './raw-bodies.spec';
 
 export type { ContractContext } from './context';
 
@@ -73,6 +74,7 @@ export function runStorageContract(
     describe('blobs', () => blobSpecs(ctx, fixtures));
     // Codex specs all replay golden data; the empty test double has none to run.
     if (fixtures) describe('codex', () => codexSpecs(ctx));
+    if (fixtures) describe('raw bodies', () => rawBodySpecs(ctx));
   });
 }
 export { dump, replay, sessionsOf } from './golden-data';

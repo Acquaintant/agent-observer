@@ -119,6 +119,11 @@ export async function ensureDerivedCurrent(
 export async function resetDerived(db: Db): Promise<void> {
   await writeTxNoFk(db, async (c) => {
     for (const t of DERIVED_TABLES) await sql`DELETE FROM ${sql.table(t)}`.execute(c);
+    // Raw API bodies are archive rows (kept, like blobs and raw_chunks): only their links to
+    // the steps and compactions that are now gone are cleared; `commitBatch` restores them as
+    // the sessions are re-imported (design.md §4.4, §5.4 step 6).
+    await sql`UPDATE raw_bodies SET link_session_id = NULL, step_seq = NULL, compaction_seq = NULL
+      WHERE link_session_id IS NOT NULL`.execute(c);
     await sql`INSERT INTO search_docs(search_docs) VALUES ('delete-all')`.execute(c);
     await c.deleteFrom('app_state').where('key', 'in', DERIVED_STATE_KEYS).execute();
     // Connected or reconnecting clients resync: the next change gets seq+2, and every cursor up

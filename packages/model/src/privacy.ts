@@ -3,6 +3,7 @@
  * values are masked wherever they reappear inside text (e.g. Claude Code renders the user's
  * email into a `session_context` attachment).
  */
+import { isRawJson } from './raw-request';
 
 /** Keys whose values identify the user's account. */
 export const PRIVATE_KEYS: ReadonlySet<string> = new Set([
@@ -330,12 +331,15 @@ export function scrubPrivate<T>(value: T, extra?: Iterable<string>, opts: ScrubO
       return redactValues(v, values);
     }
     if (Array.isArray(v)) return v.map(visit);
-    if (v === null || typeof v !== 'object') return v;
-    const out: Record<string, unknown> = {};
-    for (const [k, x] of Object.entries(v as Record<string, unknown>)) {
-      if (!PRIVATE_KEYS.has(k)) out[k] = visit(x);
-    }
-    return out;
+    // A number kept as its source text (`parseJsonExact`) goes out as it is.
+    if (v === null || typeof v !== 'object' || isRawJson(v)) return v;
+    // `fromEntries` defines own properties: a key named `__proto__` (JSON may have one) stays
+    // data, where an assignment would set the copy's prototype and lose the key.
+    return Object.fromEntries(
+      Object.entries(v as Record<string, unknown>)
+        .filter(([k]) => !PRIVATE_KEYS.has(k))
+        .map(([k, x]) => [k, visit(x)]),
+    );
   };
   return visit(value) as T;
 }

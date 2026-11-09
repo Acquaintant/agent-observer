@@ -17,6 +17,7 @@ import {
   type IngestMode,
   InvalidIdError,
   parseEntityIdOf,
+  type RawBodiesStatus,
   type SearchFilter,
   type SearchHit,
   type SearchResponse,
@@ -34,6 +35,7 @@ import {
   InvalidArgumentError,
   NotFoundError,
   type QueryRepository,
+  type RawBodyTarget,
   SourceChangedError,
   StorageError,
 } from '@agent-observer/storage';
@@ -66,6 +68,8 @@ export interface AppDeps {
   extraPrivateValues?: () => readonly string[];
   /** Live updates for `/api/stream` (design.md §5.5); omitted → 501. */
   events?: EventHub;
+  /** `/api/raw-bodies/status` (design.md §7 setup page); omitted → 501. */
+  rawBodies?: () => Promise<RawBodiesStatus>;
   /** Claude cleanup reminder for `/api/cleanup` (design.md §5.6); omitted → 501. */
   cleanup?: () => Promise<CleanupReminder>;
   /**
@@ -487,6 +491,48 @@ export function createApp(deps: AppDeps): Hono {
     json(c, await query.getRequestHeader(c.req.param('id'))),
   );
 
+  // Raw API bodies of Claude Code (design.md §4.4, §6): what was sent for a step or for a
+  // compaction, and what came back. Read-only, masked like everything else (the pieces
+  // themselves are blobs, served by the route below).
+  const stepTarget = (c: Context) => ({
+    sessionId: sessionParam(c),
+    stepSeq: int(c.req.param('seq'), 'seq'),
+  });
+  const compactionTarget = (c: Context) => {
+    const raw = c.req.param('id') ?? '';
+    const id = parseEntityIdOf(raw, 'compaction');
+    if (!id) throw new BadRequest(`not a compaction id: ${raw}`);
+    // A compaction can have several calls: `?call=<request id>` names one (default: the one
+    // that produced the summary).
+    const call = c.req.query('call');
+    if (call !== undefined && !/^[A-Za-z0-9_.-]{1,200}$/.test(call))
+      throw new BadRequest('call must be a request id');
+    return {
+      sessionId: id.sessionId,
+      compactionSeq: id.seq,
+      ...(call !== undefined ? { requestId: call } : {}),
+    };
+  };
+  const whole = async (c: Context, target: RawBodyTarget) => {
+    const which = c.req.param('which');
+    if (which !== 'request' && which !== 'response') throw new BadRequest('request or response');
+    const value = await query.getRawBodyJson(target, which);
+    if (value === null) return fail(c, 404, 'not_found', `no raw ${which} for this target`);
+    return json(c, { json: value });
+  };
+  app.get('/api/sessions/:id/steps/:seq/raw-body', async (c) =>
+    json(c, await query.getRawBody(stepTarget(c))),
+  );
+  app.get('/api/sessions/:id/steps/:seq/raw-body/:which', (c) => whole(c, stepTarget(c)));
+  app.get('/api/compactions/:id/raw-body', async (c) =>
+    json(c, await query.getRawBody(compactionTarget(c))),
+  );
+  app.get('/api/compactions/:id/raw-body/:which', (c) => whole(c, compactionTarget(c)));
+  app.get('/api/raw-bodies/status', async (c) => {
+    if (!deps.rawBodies) throw new NotImplemented('no raw-bodies status in this server');
+    return json(c, await deps.rawBodies());
+  });
+
   app.get('/api/blobs/:ref', async (c) => {
     const ref = c.req.param('ref');
     if (!/^[0-9a-f]{64}$/i.test(ref)) throw new BadRequest('blob ref must be a sha256 hex digest');
@@ -545,7 +591,8 @@ export function createApp(deps: AppDeps): Hono {
     if (session) filter.sessionId = toSessionId(session);
     const kind = c.req.query('kind');
     if (kind) {
-      if (kind !== 'block' && kind !== 'tool_call') throw new BadRequest(`unknown kind ${kind}`);
+      if (kind !== 'block' && kind !== 'tool_call' && kind !== 'compaction_prompt')
+        throw new BadRequest(`unknown kind ${kind}`);
       filter.kind = kind;
     }
     const from = epochParam(c, 'from');

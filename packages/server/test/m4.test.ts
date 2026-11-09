@@ -608,8 +608,26 @@ describe('retention', () => {
     expect(r.retention).toEqual({
       pruneAfterDays: 90,
       maxDbBytes: 1024 ** 3,
+      // Raw API bodies have their own, shorter limit (30 days unless configured).
+      rawBodiesMaxAgeDays: 30,
       agents: { codex: { pruneAfterDays: 30 } },
     });
+    expect(
+      resolveConfig({ retention: { rawBodies: { maxAgeDays: 7 } } }, {}, '/h').retention
+        .rawBodiesMaxAgeDays,
+    ).toBe(7);
+    // 0: kept forever (no age limit at all); a negative number is not a setting.
+    expect(
+      resolveConfig(parseConfig('{"retention":{"rawBodies":{"maxAgeDays":0}}}'), {}, '/h').retention
+        .rawBodiesMaxAgeDays,
+    ).toBeUndefined();
+    expect(() => parseConfig('{"retention":{"rawBodies":{"maxAgeDays":-1}}}')).toThrow();
+    const dirs = (c: Parameters<typeof resolveConfig>[0]) =>
+      resolveConfig(c, {}, '/h').rawBodiesDir;
+    expect(dirs({})).toBe('/h/.agent-observer/raw-bodies');
+    expect(dirs({ sources: { 'claude-code': { rawBodiesDir: '~/b' } } })).toBe('/h/b');
+    expect(dirs({ sources: { 'claude-code': { enabled: false } } })).toBeNull();
+    expect(() => parseConfig('{"sources":{"codex":{"rawBodiesDir":"/x"}}}')).toThrow();
     expect(r.retentionSchedule).toEqual({ intervalMs: 12 * 3_600_000 });
     expect(resolveConfig({ retention: { auto: false } }, {}, '/h').retentionSchedule).toBeNull();
     // Off unless asked for.

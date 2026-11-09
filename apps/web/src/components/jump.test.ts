@@ -1,6 +1,7 @@
 import type { Turn, TurnDetail } from '@agent-observer/model';
 import { describe, expect, it } from 'vitest';
-import { jumpToTool, useUi } from '../state/selection';
+import { parseRoute, sessionHref } from '../router';
+import { jumpToCompaction, jumpToTool, useUi } from '../state/selection';
 import { buildRows } from './ledger-rows';
 
 describe('jump to a tool call (search ?call=)', () => {
@@ -34,5 +35,42 @@ describe('jump to a tool call (search ?call=)', () => {
     if (row?.kind !== 'tool' || ui.selected?.kind !== 'tool') throw new Error('no tool row');
     expect(row.sessionId).toBe(ui.selected.sessionId);
     expect(row.tool.nativeCallId).toBe(ui.selected.callId);
+  });
+});
+
+describe('jump to a compaction (a search hit in its prompt, ?compaction=)', () => {
+  it('the link round-trips through the router and selects the compaction row of that turn', () => {
+    const sid = 'claude:00000000-0000-4000-8000-000000000002';
+    const href = sessionHref(sid, { turn: 3, compaction: 0 });
+    const route = parseRoute(href);
+    expect(route).toEqual({ page: 'session', sessionId: sid, jump: { turn: 3, compaction: 0 } });
+    useUi.getState().reset();
+    // As the session page does for `?compaction=`: the detail opens on 摘要, where the prompt is.
+    jumpToCompaction(sid, 3, 0, 'summary');
+    const ui = useUi.getState();
+    expect(ui.selected).toEqual({
+      kind: 'compaction',
+      sessionId: sid,
+      turnSeq: 3,
+      seq: 0,
+      tab: 'summary',
+    });
+    const turns = Array.from({ length: 30 }, (_, seq) => ({ seq, status: 'completed' }) as Turn);
+    const turnId = `${sid}#t3`;
+    const detail = {
+      turn: turns[3],
+      steps: [{ seq: 9, seqInTurn: 0, contextEpoch: 1 }],
+      blocks: [],
+      toolCalls: [],
+      hooks: [],
+      compactions: [{ sessionId: sid, seq: 0, beforeStepSeq: 9, missing: [] }],
+    } as unknown as TurnDetail;
+    const rows = buildRows(sid, {
+      turnsBySession: new Map([[sid, turns]]),
+      details: new Map([[turnId, detail]]),
+      isTurnExpanded: (id, _t, i, n) => ui.expandedTurns[id] ?? (n <= 20 || i >= n - 3),
+      expandedSubagents: {},
+    });
+    expect(rows.find((r) => r.key === ui.focus)?.kind).toBe('compaction');
   });
 });

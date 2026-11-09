@@ -93,6 +93,81 @@ CREATE TABLE raw_chunks(  -- 原始行，只有 archive_policy='raw' 的来源�
   PRIMARY KEY (file_id, start_offset)
 ) STRICT;
 
+-- 迁移 0014：Claude Code 原始请求和响应（design.md §4.4、§5.3）。存档层：派生层重置保留这三张表，只清链接列
+CREATE TABLE raw_body_dirs(  -- 一个原始请求目录的 index.jsonl 读到哪了
+  id               INTEGER PRIMARY KEY,
+  path             TEXT    NOT NULL UNIQUE,
+  dev              INTEGER,
+  ino              INTEGER,
+  size             INTEGER NOT NULL DEFAULT 0,
+  mtime_ms         INTEGER,
+  head_hash        BLOB,
+  committed_offset INTEGER NOT NULL DEFAULT 0,
+  committed_line   INTEGER NOT NULL DEFAULT 0,
+  bad_lines        INTEGER NOT NULL DEFAULT 0,         -- 读不懂、跳过的索引行数
+  given_up_mtime   INTEGER,                            -- 已放弃的 body 上次全部看过一遍时目录的 mtime（微秒）；目录没变就不再看
+  sweep_mtime      INTEGER,                            -- 正在看的这一遍开始时目录的 mtime（每趟扫描看一批）；NULL = 没有在看
+  sweep_after      INTEGER NOT NULL DEFAULT 0          -- 这一遍看到了哪（raw_bodies.id）
+) STRICT;
+
+CREATE TABLE raw_bodies(  -- 一次被捕获的 API 调用
+  id               INTEGER PRIMARY KEY,
+  dir_id           INTEGER NOT NULL REFERENCES raw_body_dirs(id),
+  session_id       TEXT    NOT NULL,                   -- 索引行的会话（'claude:<uuid>'）；可能还没导入，所以没有外键
+  request_id       TEXT    NOT NULL,
+  message_id       TEXT,                               -- = steps.native_request_id，按它挂到步上
+  message_uuid     TEXT,
+  query_source     TEXT    NOT NULL,                   -- sdk / repl_main_thread / compact / …（不限定取值）
+  model            TEXT,
+  at               INTEGER NOT NULL,                   -- 索引行的时间戳；没有时是第一次读到这一行的时间
+  age_at           INTEGER NOT NULL,                   -- 这次调用算作发生的时间（保留期限和等待都按它）：at，at 在未来时是第一次读到的时间
+  index_line       INTEGER NOT NULL,
+  request_file     TEXT,
+  response_file    TEXT,
+  status           TEXT    NOT NULL
+                   CHECK (status IN ('ok', 'pending', 'request_missing', 'response_missing',
+                                     'expired', 'pruned')),  -- expired / pruned 是终态
+  attempts         INTEGER NOT NULL DEFAULT 0,         -- 看过几次它的文件
+  files_sig        TEXT,                               -- 上次看时两个文件的样子 '<size>:<mtime>|<size>:<mtime>'（'-' = 不在）；变了才重读
+  thread_type      TEXT,                               -- create（完整上下文）| continue（只有新增）
+  prev_message_id  TEXT,
+  params           TEXT,                               -- JSON：请求里除 system / tools / messages / metadata.user_id 以外的部分
+  extra            TEXT,                               -- JSON：索引行里不认识的字段
+  cache_marks      TEXT,                               -- JSON：从各块里拿出来的 cache_control 标记 [{part, path, value, index}]
+  layout           TEXT,                               -- JSON：请求的布局 {keys, pieces, systemString?}，还原整份请求用
+  request_bytes    INTEGER,
+  response_bytes   INTEGER,
+  response_content_bytes INTEGER,                      -- 响应里 content 的字节数（之后的 continue 请求的上下文里有的那部分）
+  response_blob_id INTEGER REFERENCES blobs(id),
+  prompt_blob_id   INTEGER REFERENCES blobs(id),       -- 压缩提示词（compact 调用）；内容过期后仍保留
+  prompt_bytes     INTEGER,
+  link_session_id  TEXT,                               -- 派生的链接：挂到哪个会话的哪一步 / 哪个压缩；重置和 rebuild 时清空再重建
+  step_seq         INTEGER,
+  compaction_seq   INTEGER,                            -- 一个压缩可以有不止一次调用
+  summary_call     INTEGER,                            -- compact 调用：1 = 生成摘要的那一次；NULL = 还没判断过。不随链接清空
+  UNIQUE (dir_id, request_id)
+) STRICT;
+CREATE INDEX raw_bodies_session ON raw_bodies(session_id, message_id);
+CREATE INDEX raw_bodies_link ON raw_bodies(link_session_id, step_seq) WHERE link_session_id IS NOT NULL;
+CREATE INDEX raw_bodies_age ON raw_bodies(age_at) WHERE status NOT IN ('expired', 'pruned');
+CREATE INDEX raw_bodies_waiting ON raw_bodies(dir_id) WHERE status IN ('pending', 'request_missing', 'response_missing');
+-- app_state('raw_bodies_expiry') = {"at", "bodies"}：最近一次清除了内容的自动过期
+CREATE INDEX raw_bodies_response_blob_id ON raw_bodies(response_blob_id) WHERE response_blob_id IS NOT NULL;
+CREATE INDEX raw_bodies_prompt_blob_id ON raw_bodies(prompt_blob_id) WHERE prompt_blob_id IS NOT NULL;
+
+CREATE TABLE raw_body_parts(  -- 请求拆成的块：每个 system block、工具定义、消息各一个按内容寻址的 blob，请求之间共享
+  body_id INTEGER NOT NULL REFERENCES raw_bodies(id) ON DELETE CASCADE,
+  ord     INTEGER NOT NULL,                            -- 请求里的顺序：system…、tools…、messages…
+  kind    TEXT    NOT NULL CHECK (kind IN ('system', 'tool', 'message')),
+  role    TEXT,                                        -- 消息的 role
+  name    TEXT,                                        -- 工具名
+  blob_id INTEGER NOT NULL REFERENCES blobs(id),
+  bytes   INTEGER NOT NULL,
+  PRIMARY KEY (body_id, ord)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX raw_body_parts_blob_id ON raw_body_parts(blob_id);
+-- 同一迁移：CREATE INDEX steps_native_request_id ON steps(native_request_id) WHERE native_request_id IS NOT NULL;
+
 -- ============================================================
 -- 派生层：可从源文件或 raw_chunks 重建
 -- ============================================================
@@ -385,7 +460,7 @@ CREATE VIRTUAL TABLE search_docs USING fts5(
 -- 内容块的 text，或工具调用的 name / input_summary / input_json / output_preview 用换行连起来。
 -- 短词的 LIKE 扫描、候选核对和片段都读这份正文
 CREATE TABLE search_bodies(
-  rowid INTEGER PRIMARY KEY,   -- = search_docs 的 rowid
+  rowid INTEGER PRIMARY KEY,   -- = search_docs 的 rowid：content_blocks.id、tool_calls.id + 2^40，或 raw_bodies.id + 2^41（压缩提示词，正文总是存着）
   sig   INTEGER NOT NULL,
   body  TEXT
 ) STRICT;

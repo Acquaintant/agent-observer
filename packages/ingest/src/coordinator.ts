@@ -41,6 +41,7 @@ import {
   type FileCheckpoint,
   type IngestRepository,
   type PruneReport,
+  type RawBodyExpiry,
   REPLACED_PATH_PREFIX,
   type RetentionPolicy,
   SourceMissingError,
@@ -58,6 +59,7 @@ import {
   sessionIdForFile,
   WORKER_CRASH_ERROR,
 } from './file-task';
+import { ingestRawBodies, type RawBodiesConfig, type RawBodyScan } from './raw-bodies';
 import { BACKFILL_SLICE, Maintenance, type RetentionSchedule } from './retention';
 
 export { WORKER_CRASH_ERROR };
@@ -106,6 +108,13 @@ export interface CoordinatorOptions {
   onPrune?: (report: PruneReport) => void;
   /** Search-index backfill progress (rows indexed so far, done). */
   onBackfill?: (progress: { indexed: number; done: boolean }) => void;
+  /**
+   * Raw-bodies directories of Claude Code (design.md §4.4): read at the end of every scan, and
+   * when their `index.jsonl` changes while following.
+   */
+  rawBodies?: readonly RawBodiesConfig[];
+  /** Something worth a log line that is not an error (e.g. raw bodies past their age dropped). */
+  onNotice?: (message: string) => void;
 }
 
 export interface ScanReport {
@@ -115,6 +124,10 @@ export interface ScanReport {
   archiveRebuilt: number;
   /** `<path>: <message>` of every file whose ingest failed in this scan. */
   errors: string[];
+  /** What the raw-bodies directories gave (absent when none is configured or active). */
+  rawBodies?: RawBodyScan;
+  /** Raw bodies whose content this scan dropped for their age (absent when none). */
+  rawBodiesExpired?: RawBodyExpiry;
 }
 
 export function summarizeScan(r: ScanReport): ScanSummary {
@@ -666,6 +679,72 @@ export class Coordinator {
     }
   }
 
+  /** Reads what is new in the raw-bodies directories; never throws. */
+  async #scanRawBodies(): Promise<RawBodyScan | undefined> {
+    let total: RawBodyScan | undefined;
+    for (const cfg of this.#opts.rawBodies ?? []) {
+      try {
+        const r = await ingestRawBodies(
+          { repo: this.#opts.repo, onError: (m) => this.#opts.onError?.(m) },
+          cfg,
+        );
+        if (!r.active) continue;
+        total ??= {
+          active: true,
+          lines: 0,
+          badLines: 0,
+          stored: 0,
+          linked: 0,
+          pending: 0,
+          missing: 0,
+          expired: 0,
+          final: 0,
+        };
+        for (const k of [
+          'lines',
+          'badLines',
+          'stored',
+          'linked',
+          'pending',
+          'missing',
+          'expired',
+          'final',
+        ] as const)
+          total[k] += r[k];
+      } catch (e) {
+        this.#opts.onError?.(
+          `raw bodies ${cfg.dir}: ${e instanceof Error ? e.message : String(e)}`,
+        );
+      }
+    }
+    return total;
+  }
+
+  /**
+   * Stored raw bodies past `retention.rawBodies.maxAgeDays` lose their content (design.md
+   * §5.6). At the end of every scan, whatever `retention.auto` says: it only drops raw-body
+   * content, never session data, and the usual answer (nothing is past its age) is one index
+   * lookup. Never throws.
+   */
+  async #expireRawBodies(): Promise<RawBodyExpiry | undefined> {
+    const days = (this.#opts.rawBodies ?? [])
+      .map((c) => c.maxAgeDays)
+      .filter((d): d is number => d !== undefined && d > 0);
+    if (days.length === 0) return undefined;
+    const maxAgeDays = Math.min(...days);
+    try {
+      const r = await this.#opts.repo.expireRawBodies({ maxAgeDays });
+      if (r.expired === 0) return undefined;
+      this.#opts.onNotice?.(
+        `raw bodies: dropped the stored content of ${r.expired} call(s) older than ${maxAgeDays} day(s) (${r.blobsRemoved} blob(s) freed); the files in the directory are not touched`,
+      );
+      return r;
+    } catch (e) {
+      this.#opts.onError?.(`raw bodies expiry: ${e instanceof Error ? e.message : String(e)}`);
+      return undefined;
+    }
+  }
+
   /** Liveness of sessions whose files did not change (e.g. the CLI exited). */
   async #syncStatuses(files: DiscoveredFile[]): Promise<void> {
     const groups = new Map<SessionStatus, SessionId[]>();
@@ -737,8 +816,18 @@ export class Coordinator {
       const archiveRebuilt = this.#archiveChecked ? 0 : await this.#rebuildStaleMissing();
       // A held shorter copy does not speak for the session's liveness (it stays source_missing).
       await this.#syncStatuses(files.filter((f) => !this.#held.has(f.path)));
+      // After the transcripts, so most bodies find their step at once (either order works).
+      const rawBodies = await this.#scanRawBodies();
+      const rawBodiesExpired = await this.#expireRawBodies();
       this.#opts.onProgress?.({ phase: 'idle', filesDone: done, filesTotal: total });
-      return { files: total, results, archiveRebuilt, errors };
+      return {
+        files: total,
+        results,
+        archiveRebuilt,
+        errors,
+        ...(rawBodies ? { rawBodies } : {}),
+        ...(rawBodiesExpired ? { rawBodiesExpired } : {}),
+      };
     });
     this.#queuedScan = p;
     return p;
@@ -1002,14 +1091,22 @@ export class Coordinator {
     this.#stopped = false;
     await this.scanOnce();
     if (this.#stopped) return;
+    const bodyDirs = (this.#opts.rawBodies ?? []).map((c) => c.dir);
     const w = new SourceWatcher({
-      roots: [...this.#opts.roots.claudeCode, ...this.#opts.roots.codex],
+      roots: [...this.#opts.roots.claudeCode, ...this.#opts.roots.codex, ...bodyDirs],
       ...(this.#opts.pollIntervalMs !== undefined
         ? { pollIntervalMs: this.#opts.pollIntervalMs }
         : {}),
     });
     w.on('change', (paths) => {
-      this.ingestPaths(paths).catch((e) => this.#opts.onError?.(String(e)));
+      // A change in a raw-bodies directory is not a transcript: only that directory is read.
+      const inBodies = (p: string) => bodyDirs.some((d) => p === d || p.startsWith(`${d}/`));
+      const rest = paths.filter((p) => !inBodies(p));
+      if (rest.length < paths.length) {
+        this.#enqueue(() => this.#scanRawBodies()).catch((e) => this.#opts.onError?.(String(e)));
+      }
+      if (rest.length === 0) return;
+      this.ingestPaths(rest).catch((e) => this.#opts.onError?.(String(e)));
     });
     w.on('poll', () => {
       this.scanOnce().catch((e) => this.#opts.onError?.(String(e)));

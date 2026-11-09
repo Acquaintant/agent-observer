@@ -9,6 +9,7 @@ import { BlockView, FullText, RawView, UsageView } from './blocks';
 import { CompactionDetail, ContextAtStep, HeaderDiffView } from './ContextView';
 import { KV, NotRecorded, Pre, Section, ToolStatus } from './common';
 import { duration, tokens, turnIdOf, when } from './format';
+import { ExactContext, StepRawBody } from './RawBody';
 
 /** Request-shaping settings worth surfacing (Codex turn_context: approval / sandbox policy). */
 const PARAM_KEYS = [
@@ -235,6 +236,8 @@ function Body({ sel, d }: { sel: Selection; d: TurnDetail }) {
     const s = d.steps.find((x) => x.seq === sel.stepSeq);
     if (!s) return <p className="text-sm text-zinc-500">Step not found.</p>;
     const blocks = d.blocks.filter((b) => b.stepSeq === s.seq);
+    // Raw API bodies exist for Claude Code only (Codex exposes none; design.md §4.4).
+    const claude = sel.sessionId.startsWith('claude:');
     return (
       <>
         <Section title={`Step ${s.seqInTurn + 1} (#${s.seq})`}>
@@ -276,7 +279,15 @@ function Body({ sel, d }: { sel: Selection; d: TurnDetail }) {
             sessionId={sel.sessionId}
             stepSeq={s.seq}
           />
+          {claude ? <ExactContext sessionId={sel.sessionId} stepSeq={s.seq} /> : null}
         </Section>
+        {claude ? (
+          <StepRawBody
+            key={`raw:${sel.sessionId}:${s.seq}`}
+            sessionId={sel.sessionId}
+            stepSeq={s.seq}
+          />
+        ) : null}
         <RawView raw={s.raw} />
       </>
     );
@@ -349,7 +360,12 @@ function Body({ sel, d }: { sel: Selection; d: TurnDetail }) {
     );
   }
   return (
-    <CompactionDetail key={`${sel.sessionId}:${sel.seq}`} sessionId={sel.sessionId} seq={sel.seq} />
+    <CompactionDetail
+      key={`${sel.sessionId}:${sel.seq}:${sel.tab ?? ''}`}
+      sessionId={sel.sessionId}
+      seq={sel.seq}
+      {...(sel.tab ? { initialTab: sel.tab } : {})}
+    />
   );
 }
 

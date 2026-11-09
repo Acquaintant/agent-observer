@@ -108,6 +108,64 @@ describe('agent-observer CLI', () => {
     expect(rows()).toEqual(before);
   });
 
+  it('rebuild --raw-bodies reads raw API bodies again, and ingest --once says what became of them', async () => {
+    // Not in use: it says so (and the ingest line says nothing about raw bodies).
+    const none = await cli('rebuild', '--raw-bodies');
+    expect(none.code).toBe(0);
+    expect(none.out).toEqual([
+      `raw bodies: nothing to read (${join(home, '.agent-observer', 'raw-bodies')} has no index.jsonl)`,
+    ]);
+    expect((await cli('rebuild', '--raw-bodies', 'some-session')).code).toBe(2);
+    expect((await cli('rebuild', '--raw-bodies', '--reset-derived')).code).toBe(2);
+    // A directory with the fixture's bodies, one request file not there; kept 30 days, so the
+    // fixture's calls are past it when it is older than that.
+    const bodies = join(home, '.agent-observer', 'raw-bodies');
+    const raw = join(repo, 'fixtures/claude-code/raw-bodies');
+    cpSync(join(raw, 'raw-bodies'), bodies, { recursive: true });
+    cpSync(join(raw, 'project-1'), join(home, '.claude', 'projects', 'project-3'), {
+      recursive: true,
+    });
+    const keep = join(home, '.agent-observer', 'keep.json');
+    const base = JSON.parse(readFileSync(config, 'utf8')) as Record<string, unknown>;
+    writeFileSync(
+      keep,
+      JSON.stringify({
+        ...base,
+        retention: { pruneAfterDays: 1, rawBodies: { maxAgeDays: 0 } },
+      }),
+    );
+    const first = JSON.parse(
+      readFileSync(join(bodies, 'index.jsonl'), 'utf8').split('\n')[0] as string,
+    ) as { request_file: string };
+    const held = readFileSync(join(bodies, first.request_file));
+    rmSync(join(bodies, first.request_file));
+    const withConfig = async (cfg: string, ...argv: string[]) => {
+      const out: string[] = [];
+      const err: string[] = [];
+      const code = await run([...argv, '--config', cfg], {
+        out: (l) => out.push(l),
+        err: (l) => err.push(l),
+        home,
+      });
+      return { code, out, err };
+    };
+    const once = await withConfig(keep, 'ingest', '--once');
+    expect(once.code).toBe(0);
+    // The calls are old: a file that is not there is not waited for. The line says which.
+    expect(once.out[0]).toMatch(
+      /; raw bodies: 6 index line\(s\) read, 5 stored, 1 with a file not there \(given up\)$/,
+    );
+    // The file is put back in place: a scan would see it only when the directory changes;
+    // rebuild --raw-bodies looks at every body without content.
+    writeFileSync(join(bodies, first.request_file), held);
+    const back = await withConfig(keep, 'rebuild', '--raw-bodies');
+    expect(back.code).toBe(0);
+    expect(back.out[0]).toMatch(
+      /^raw bodies: restored 1 of 1 looked at \(expired, or with a file gone\); 0 still older than any limit \(there is none\), 0 without their files in the directory; 0 of pruned sessions are not restored; in \d+ ms$/,
+    );
+    expect(count("SELECT count(*) AS n FROM raw_bodies WHERE status = 'ok'")).toBe(6);
+  });
+
   it('prune --dry-run reports what it would prune and changes nothing', async () => {
     const bytes = readFileSync(db);
     const r = await cli('prune', '--dry-run');

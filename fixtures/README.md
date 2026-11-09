@@ -10,12 +10,22 @@ Layout mirrors the agents' own directories so the source layer can be pointed at
 - `claude-code/<fixture>/<project-dir>/<session>.jsonl` (+ `<session>/subagents/agent-*.jsonl`
   and `.meta.json`)
 - `codex/<fixture>/sessions/YYYY/MM/DD/rollout-*.jsonl`
+- `claude-code/raw-bodies/raw-bodies/`: the directory Claude Code writes raw API bodies to
+  (`index.jsonl`, `<id>.request.json`, `<request id>.response.json`), next to that session's
+  transcript under `project-N/`
 
 Each fixture has a `README.md` (what it covers) and a `fixture.json` (the same, machine-readable).
 `--only claude-code/compaction-full` (comma-separated) selects and writes just the named fixtures and
 leaves the others untouched. `claude-code/compaction-full` is a whole session (every record except
 `api-request-blob`, inline base64 media shortened), so the context before its compaction is complete;
 `claude-code/compaction` is a window around the same compaction.
+`claude-code/raw-bodies` is one short session captured for the purpose with
+`OTEL_LOG_RAW_API_BODIES=file:<dir>` set on the command line; it is written only when asked for:
+`--only claude-code/raw-bodies --claude-raw-bodies <session uuid> --raw-bodies-dir <dir>`. Its
+index keeps `request_file`, `response_file` and `query_source` as they are (file names made of
+ids, and an enum). `metadata.user_id` of the request bodies is JSON inside a string: its keys
+(`device_id`, `account_uuid`, `session_id`) and the session id are kept, the device id and the
+account uuid are replaced by placeholders of the same shape.
 
 ## Redaction
 

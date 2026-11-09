@@ -26,6 +26,7 @@ import {
   type QuarantinedFile,
   summarizeScan,
 } from './coordinator';
+import type { RawBodiesConfig } from './raw-bodies';
 import type { RetentionSchedule } from './retention';
 
 export interface IngestWorkerConfig {
@@ -36,6 +37,8 @@ export interface IngestWorkerConfig {
   quarantine?: QuarantinedFile[];
   /** Scheduled retention prune (`CoordinatorOptions.retention`). */
   retention?: RetentionSchedule;
+  /** Raw-bodies directories (`CoordinatorOptions.rawBodies`). */
+  rawBodies?: RawBodiesConfig[];
 }
 
 /**
@@ -76,6 +79,8 @@ export type WorkerToHost =
   | { type: 'progress'; progress: IngestProgress }
   | { type: 'error'; message: string; path?: string }
   | { type: 'error-cleared'; path: string }
+  /** A log line that is not an error. */
+  | { type: 'notice'; message: string }
   /** A prune finished: scheduled (`id` absent) or requested by a `prune` message. */
   | { type: 'pruned'; id?: number; report?: PruneReport; error?: string }
   | { type: 'backfill'; indexed: number; done: boolean }
@@ -138,12 +143,14 @@ export async function serveIngest(
     ...(config.pollIntervalMs !== undefined ? { pollIntervalMs: config.pollIntervalMs } : {}),
     ...(config.quarantine !== undefined ? { quarantine: config.quarantine } : {}),
     ...(config.retention !== undefined ? { retention: config.retention } : {}),
+    ...(config.rawBodies !== undefined ? { rawBodies: config.rawBodies } : {}),
     onChanges: (c) => changes.push(c),
     onPrune: (report) => send({ type: 'pruned', report }),
     onBackfill: (p) => send({ type: 'backfill', ...p }),
     onProgress: (progress) => send({ type: 'progress', progress }),
     onError: (message, path) => send({ type: 'error', message, ...(path ? { path } : {}) }),
     onErrorCleared: (path) => send({ type: 'error-cleared', path }),
+    onNotice: (message) => send({ type: 'notice', message }),
   });
   const fail = (e: unknown) =>
     send({ type: 'error', message: e instanceof Error ? e.message : String(e) });

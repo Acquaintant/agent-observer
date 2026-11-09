@@ -43,6 +43,8 @@ export interface IngestHostOptions {
   onPrune?: (report: PruneReport) => void;
   onProgress?: (progress: IngestProgress) => void;
   onError?: (message: string) => void;
+  /** A log line from ingest that is not an error. */
+  onNotice?: (message: string) => void;
   /** Worker entry; default: the built `ingest-worker.mjs` next to this module (tests override). */
   workerUrl?: URL;
   /** First restart delay; doubles per consecutive crash up to 30 s. Default 1000 ms. */
@@ -159,6 +161,9 @@ export class IngestHost {
         break;
       case 'error-cleared':
         this.#errorCleared(m.path);
+        break;
+      case 'notice':
+        this.#opts.onNotice?.(m.message);
         break;
       case 'ready':
         // The account values first, so the first scan already masks them.
@@ -328,6 +333,7 @@ export class IngestHost {
       ...(c.claudeSessionsDirs ? { claudeSessionsDirs: c.claudeSessionsDirs } : {}),
       ...(c.pollIntervalMs !== undefined ? { pollIntervalMs: c.pollIntervalMs } : {}),
       ...(c.retention !== undefined ? { retention: c.retention } : {}),
+      ...(c.rawBodies !== undefined ? { rawBodies: c.rawBodies } : {}),
       onChanges: (cs) => changes.push(cs),
       onPrune: (r) => this.#pruned(r),
       onBackfill: (p) => {
@@ -339,6 +345,7 @@ export class IngestHost {
       },
       onError: (m, path) => this.#error(m, path),
       onErrorCleared: (path) => this.#errorCleared(path),
+      onNotice: (m) => this.#opts.onNotice?.(m),
     });
     coordinator.setPrivateValues(this.#privateValues);
     this.#thread = { storage, coordinator };
