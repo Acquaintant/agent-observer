@@ -1,10 +1,12 @@
-import { readdir, readFile, stat } from 'node:fs/promises';
+import { readdir } from 'node:fs/promises';
 import { basename, dirname, join, relative, sep } from 'node:path';
 import type { DiscoveredFile } from '@agent-observer/model';
+import { openSourceFile, type SourceOpenOptions } from './open';
 
-const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
-const MAIN_RE = new RegExp(`^(${UUID})\\.jsonl$`, 'i');
-const SUB_RE = /^agent-([A-Za-z0-9_-]{1,128})\.jsonl$/;
+/** A lower- or upper-case UUID (session / thread ids in file names and records). */
+export const UUID: string = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+export const MAIN_RE: RegExp = new RegExp(`^(${UUID})\\.jsonl$`, 'i');
+export const SUB_RE: RegExp = /^agent-([A-Za-z0-9_-]{1,128})\.jsonl$/;
 const META_RE = /^agent-([A-Za-z0-9_-]{1,128})\.meta\.json$/;
 const SESSION_DIR_RE = new RegExp(`^${UUID}$`, 'i');
 
@@ -70,18 +72,37 @@ export function subagentMetaPath(subagentPath: string): string {
 /** Parsed `.meta.json` files by path, reused while their size and mtime are unchanged. */
 const jsonCache = new Map<string, { size: number; mtimeMs: number; value: unknown }>();
 
-async function readJson(path: string): Promise<unknown> {
+/** A `.meta.json` is a few hundred bytes; anything larger is not one. */
+const META_MAX_BYTES = 1024 * 1024;
+
+async function readJson(path: string, opts: SourceOpenOptions = {}): Promise<unknown> {
+  // Opened like any source file: a regular file, never through a link (`open.ts`).
+  const f = await openSourceFile(path, opts);
   try {
-    const st = await stat(path);
+    if (!f || f.stat.size > META_MAX_BYTES) throw new Error('not a meta file');
+    const st = f.stat;
     const hit = jsonCache.get(path);
     if (hit && hit.size === st.size && hit.mtimeMs === st.mtimeMs) return hit.value;
-    const value: unknown = JSON.parse(await readFile(path, 'utf8'));
+    const value: unknown = JSON.parse(await f.fh.readFile('utf8'));
     jsonCache.set(path, { size: st.size, mtimeMs: st.mtimeMs, value });
     return value;
   } catch {
     jsonCache.delete(path);
     return undefined;
+  } finally {
+    await f?.fh.close().catch(() => {});
   }
+}
+
+/**
+ * The parsed sibling `.meta.json` of a subagent transcript (`agent-<id>.meta.json` next to
+ * `agent-<id>.jsonl`), or undefined when absent / unreadable.
+ */
+export function readSubagentMeta(
+  subagentPath: string,
+  opts: SourceOpenOptions = {},
+): Promise<unknown> {
+  return readJson(subagentMetaPath(subagentPath), opts);
 }
 
 async function list(dir: string): Promise<{ name: string; dir: boolean }[]> {
@@ -125,7 +146,7 @@ export async function discoverClaude(rootPath: string): Promise<DiscoveredFile[]
   return out;
 }
 
-const CODEX_RE = new RegExp(`^rollout-.*-(${UUID})\\.jsonl(\\.zst)?$`, 'i');
+export const CODEX_RE: RegExp = new RegExp(`^rollout-.*-(${UUID})\\.jsonl(\\.zst)?$`, 'i');
 
 /**
  * Classifies a Codex rollout file (architecture.md §3.2): `rollout-<time>-<uuid>.jsonl` or

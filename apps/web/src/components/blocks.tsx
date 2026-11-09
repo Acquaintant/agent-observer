@@ -7,7 +7,7 @@ import {
   type Usage,
 } from '@agent-observer/model';
 import { useState } from 'react';
-import { useBlobText, useRaw } from '../api/client';
+import { HttpError, useBlobText, useIngestProgress, useRaw } from '../api/client';
 import { Encrypted, KV, Pre, Section } from './common';
 import { tokens } from './format';
 
@@ -61,6 +61,35 @@ export function UsageView({ u, context }: { u: Usage; context?: number | null })
   );
 }
 
+/**
+ * Why a raw record cannot be shown (design.md §6). 409: the source file changed since the last
+ * import, and the next scan brings the record back (in manual mode the reader has to ask for
+ * that scan). Otherwise the server's reason (原始记录不可用: source deleted or pruned).
+ */
+function RawError({
+  error,
+  retrying,
+  retry,
+}: {
+  error: Error;
+  retrying: boolean;
+  retry: () => void;
+}) {
+  const manual = useIngestProgress().data?.ingestMode === 'manual';
+  const changed = error instanceof HttpError && error.status === 409;
+  return (
+    <span className="text-xs text-zinc-500" role="status">
+      {error.message}
+      {changed && manual ? '。现在是手动模式：点「立即扫描」' : ''}{' '}
+      {changed ? (
+        <button type="button" className="text-sky-600" disabled={retrying} onClick={retry}>
+          {retrying ? '重试中…' : '重试'}
+        </button>
+      ) : null}
+    </span>
+  );
+}
+
 export function RawView({ raw, label = 'Raw JSON' }: { raw: RawRef | undefined; label?: string }) {
   const [show, setShow] = useState(false);
   const q = useRaw(raw, show);
@@ -75,10 +104,10 @@ export function RawView({ raw, label = 'Raw JSON' }: { raw: RawRef | undefined; 
         <Pre>
           {q.data.unparsable ? '(line is not valid JSON)' : JSON.stringify(q.data.json, null, 2)}
         </Pre>
+      ) : q.error ? (
+        <RawError error={q.error} retrying={q.isFetching} retry={() => q.refetch()} />
       ) : (
-        <span className="text-xs text-zinc-400">
-          {q.error ? (q.error as Error).message : 'loading…'}
-        </span>
+        <span className="text-xs text-zinc-400">loading…</span>
       )}
     </Section>
   );

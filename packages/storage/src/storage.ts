@@ -99,6 +99,14 @@ export interface IngestRepository {
   derivedResetLoss(): Promise<SessionId[]>;
   markFileMissing(fileId: number): Promise<void>;
   /**
+   * The path of an imported file now holds another session's file (design.md §5.4 step 8).
+   * Like `markFileMissing` (the sessions read `source_missing`; rows and raw archive are kept),
+   * and the registration gives up its path: it becomes `replaced:<fileId>:<path>`
+   * (`REPLACED_PATH_PREFIX`; not a file-system path, never opened), so the path can be
+   * registered again for the new content.
+   */
+  markFileReplaced(fileId: number): Promise<void>;
+  /**
    * Sets the liveness status (`live` / `idle` / `ended`) of sessions whose source files did not
    * change, e.g. when the agent process exits. Bumps the revision of every session whose status
    * actually changed and returns those changes. `pruned` sessions are left as they are: only new
@@ -112,6 +120,7 @@ export interface IngestRepository {
    * adapter version) to the new file, marks the old one `superseded` (`superseded_by`), moves its
    * session_files rows to the new file and re-points every derived row's `raw_file_id`, so raw
    * lines are read from the surviving copy and the new file's checkpoint governs re-imports.
+   * The old file's raw archive (Claude sources) moves to the new file with the checkpoint.
    */
   markFileSuperseded(oldFileId: number, newFileId: number): Promise<void>;
   /**
@@ -166,7 +175,11 @@ export interface QueryRepository {
   getContextAt(sessionId: SessionId, stepSeq: number): Promise<ContextSnapshot>;
   getRequestHeader(hash: string): Promise<RequestHeader>;
   diffRequestHeaders(a: string, b: string): Promise<HeaderDiff>;
-  /** Raw JSON line from the source file or raw_chunks; `null` when neither has it. */
+  /**
+   * One ingested raw JSON line, from raw_chunks or the source file; `null` when the range is
+   * not a known record or neither has it (source deleted). Throws `SourceChangedError` when
+   * the record is known and the source file is there but changed since it was imported.
+   */
   getRaw(ref: RawRef): Promise<string | null>;
   /** Change log entries after `changeSeq`, or `'resync'` when they were already trimmed. */
   changesSince(changeSeq: number): Promise<Change[] | Resync>;

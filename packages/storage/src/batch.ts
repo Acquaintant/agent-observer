@@ -28,6 +28,8 @@ export interface FileCheckpoint {
   fileId: number;
   agent: AgentKind;
   rootPath: string;
+  /** The file belongs to an import source (`sources.origin = 'import'`), not a configured root. */
+  imported: boolean;
   path: string;
   role: FileRole;
   nativeSessionId: string | null;
@@ -56,6 +58,17 @@ export interface FileCheckpoint {
   lastIngestAt: EpochMs | null;
 }
 
+/** Prefix of the path of a registration whose path was taken by another file (`markFileReplaced`). */
+export const REPLACED_PATH_PREFIX: string = 'replaced:';
+
+/**
+ * The path to show for a registration: the one it had before another file took it
+ * (`replaced:<fileId>:<path>` → `<path>`). The stored form is never shown to a user.
+ */
+export function originalPath(path: string): string {
+  return path.startsWith(REPLACED_PATH_PREFIX) ? path.replace(/^replaced:\d+:/, '') : path;
+}
+
 /** Identity of a newly discovered file; `ensureFile` assigns its `fileId`. */
 export interface FileRegistration {
   agent: AgentKind;
@@ -64,6 +77,8 @@ export interface FileRegistration {
   role: FileRole;
   codec: FileCodec;
   nativeSessionId?: string;
+  /** Register under the agent's import source (`rootPath` must be `importRootPath(agent)`). */
+  imported?: boolean;
 }
 
 export interface FileFilter {
@@ -72,6 +87,8 @@ export interface FileFilter {
   nativeSessionId?: string;
   /** Files whose `adapterVersion` is lower than this. */
   adapterVersionBelow?: number;
+  /** Only files of import sources (true) or of configured roots (false). */
+  imported?: boolean;
 }
 
 /** New checkpoint values written in the same transaction as the batch. */

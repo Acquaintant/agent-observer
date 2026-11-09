@@ -4,6 +4,7 @@
  */
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   ConfigError,
@@ -11,6 +12,7 @@ import {
   formatPruneReport,
   loadConfig,
   runDoctor,
+  runImport,
   runIngestOnce,
   runPrune,
   runRebuild,
@@ -18,19 +20,28 @@ import {
 } from '@agent-observer/server';
 
 const USAGE = `usage:
-  agent-observer [serve] [--port <n>] [--db <path>] [--config <path>] [--no-open] [--no-ingest]
+  agent-observer [serve] [--port <n>] [--db <path>] [--config <path>] [--no-open] [--manual]
   agent-observer ingest --once [--db <path>] [--config <path>]
+  agent-observer import <file-or-directory>... [--agent claude-code|codex] [--db <path>] [--config <path>]
   agent-observer rebuild [<session-id>] [--reset-derived] [--db <path>] [--config <path>]
   agent-observer prune [--dry-run] [--db <path>] [--config <path>]
   agent-observer doctor [--db <path>] [--config <path>]
+
+serve --manual   watch nothing; scan when asked (the page's 立即扫描 button, or \`ingest --once\`
+                 from another terminal). --no-ingest is the older name of the same flag.
+import           session files from anywhere (.jsonl / .jsonl.zst; directories are searched for
+                 them); when a running serve holds the database, the request is handed to it.
 `;
 
 interface Args {
-  command: 'serve' | 'ingest' | 'rebuild' | 'prune' | 'doctor' | 'help';
+  command: 'serve' | 'ingest' | 'import' | 'rebuild' | 'prune' | 'doctor' | 'help';
   positional: string[];
   flags: ConfigFlags;
   open: boolean;
-  ingest: boolean;
+  /** `serve --manual` (or its older name `--no-ingest`). */
+  manual: boolean;
+  /** `import --agent`. */
+  agent?: 'claude-code' | 'codex';
   once: boolean;
   dryRun: boolean;
   resetDerived: boolean;
@@ -44,7 +55,7 @@ function parseArgs(argv: string[]): Args {
     positional: [],
     flags: {},
     open: true,
-    ingest: true,
+    manual: false,
     once: false,
     dryRun: false,
     resetDerived: false,
@@ -52,7 +63,7 @@ function parseArgs(argv: string[]): Args {
   const rest = [...argv];
   const first = rest[0];
   if (first && !first.startsWith('-')) {
-    if (!['serve', 'ingest', 'rebuild', 'prune', 'doctor', 'help'].includes(first)) {
+    if (!['serve', 'ingest', 'import', 'rebuild', 'prune', 'doctor', 'help'].includes(first)) {
       throw new UsageError(`unknown command ${first}`);
     }
     args.command = first as Args['command'];
@@ -88,9 +99,17 @@ function parseArgs(argv: string[]): Args {
       case '--no-open':
         args.open = false;
         break;
+      case '--manual':
       case '--no-ingest':
-        args.ingest = false;
+        args.manual = true;
         break;
+      case '--agent': {
+        const v = value(a);
+        if (v !== 'claude-code' && v !== 'codex')
+          throw new UsageError('--agent must be claude-code or codex');
+        args.agent = v;
+        break;
+      }
       case '--once':
         args.once = true;
         break;
@@ -136,6 +155,8 @@ export interface CliIo {
   err(line: string): void;
   /** Home directory for the default config / data paths (tests: a temp dir). */
   home?: string;
+  /** Directory relative `import` paths are resolved against (default: the process's). */
+  cwd?: string;
 }
 
 const stdio: CliIo = {
@@ -178,7 +199,7 @@ async function dispatch(argv: string[], io: CliIo): Promise<number> {
       const server = await startServer({
         config,
         ...(dir ? { webDir: dir } : {}),
-        noIngest: !args.ingest,
+        manual: args.manual,
         log: err,
       });
       out(`agent-observer: ${server.url}`);
@@ -200,6 +221,28 @@ async function dispatch(argv: string[], io: CliIo): Promise<number> {
       out(`${r.files} files, ${r.sessions} sessions in ${r.ms} ms: ${JSON.stringify(r.outcomes)}`);
       for (const e of r.errors) err(`error: ${e}`);
       return r.errors.length > 0 ? 1 : 0;
+    }
+    case 'import': {
+      if (args.positional.length === 0)
+        throw new UsageError('import needs at least one file or directory');
+      const paths = args.positional.map((p) => resolve(io.cwd ?? process.cwd(), p));
+      const r = await runImport(config, paths, args.agent ? { agent: args.agent } : {});
+      const x = r.report;
+      out(
+        `${x.found} session file(s) found: ${x.imported} imported, ${x.unchanged} unchanged, ` +
+          `${x.duplicates} duplicate, ${x.skipped} skipped, ${x.errors} error(s); ` +
+          `${x.sessions} session(s) in ${r.ms} ms` +
+          (r.via === 'direct'
+            ? ''
+            : ` (by the running server, pid ${r.via.serverPid}, ${r.via.url})`),
+      );
+      for (const f of x.files) {
+        if (f.status === 'skipped') out(`skipped    ${f.path}: ${f.detail ?? ''}`);
+        else if (f.status === 'duplicate')
+          out(`duplicate  ${f.path}: the session is already imported from ${f.detail ?? ''}`);
+        else if (f.status === 'error') err(`error      ${f.path}: ${f.detail ?? ''}`);
+      }
+      return x.errors > 0 ? 1 : 0;
     }
     case 'rebuild': {
       const r = await runRebuild(config, args.positional[0], {

@@ -301,4 +301,130 @@ parentPort.postMessage({ type: 'ready' });
       'stop',
     ]);
   });
+
+  /**
+   * A worker that logs its life (`spawn`, `start`, `crash`, `stop` + thread id), crashes on the
+   * first job it is ever given, and answers the later ones.
+   */
+  function loggingWorker() {
+    const dir = tmp();
+    const log = join(dir, 'workers.log');
+    const entry = join(dir, 'worker.mjs');
+    writeFileSync(
+      entry,
+      `import { appendFileSync, existsSync, writeFileSync } from 'node:fs';
+import { parentPort, threadId, workerData } from 'node:worker_threads';
+const say = (w) => appendFileSync(${JSON.stringify(log)}, w + ' ' + threadId + '\\n');
+say('spawn');
+parentPort.on('message', (m) => {
+  if (m.type === 'start') {
+    say('start');
+    parentPort.postMessage({ type: 'progress', progress: { phase: 'scan', filesDone: 3, filesTotal: 9, current: '/x' } });
+  }
+  if (m.type === 'job') {
+    if (!existsSync(workerData.dbPath)) { writeFileSync(workerData.dbPath, ''); say('crash'); process.exit(1); }
+    parentPort.postMessage({ type: 'job-done', id: m.id, result: { kind: 'scan', summary: { files: 0, outcomes: {}, sessions: 0, errors: [] } } });
+  }
+  if (m.type === 'stop') { say('stop'); parentPort.postMessage({ type: 'stopped' }); process.exit(0); }
+});
+setInterval(() => {}, 1000);
+parentPort.postMessage({ type: 'ready' });
+`,
+    );
+    const host = new IngestHost({
+      dbPath: join(dir, 'crashed-once'),
+      config: { roots: { claudeCode: [], codex: [] } },
+      mode: 'worker',
+      workerUrl: pathToFileURL(entry),
+      restartBaseMs: 150,
+    });
+    const lines = () =>
+      existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean) : [];
+    /** Workers spawned and neither crashed nor stopped. */
+    const alive = () => {
+      const gone = new Set(
+        lines()
+          .filter((l) => !l.startsWith('spawn') && !l.startsWith('start'))
+          .map((l) => l.split(' ')[1]),
+      );
+      return lines()
+        .filter((l) => l.startsWith('spawn'))
+        .map((l) => l.split(' ')[1])
+        .filter((t) => !gone.has(t)).length;
+    };
+    const count = (what: string) => lines().filter((l) => l.startsWith(what)).length;
+    return { host, alive, count };
+  }
+  const past = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+  it('a pending restart is cancelled by stop() and by a new start(): never two writers', async () => {
+    const { host, alive, count } = loggingWorker();
+    await host.start({ follow: true });
+    await until(() => count('start') === 1);
+    await expect(host.job({ kind: 'scan' })).rejects.toThrow(/worker exited/);
+    // The restart of the crashed worker is pending. Live → manual → live inside the delay:
+    await host.stop();
+    await host.start({ follow: true });
+    await past(400); // well past the restart delay
+    expect(alive()).toBe(1);
+    expect(count('spawn')).toBe(2);
+    expect((await host.job({ kind: 'scan' })).kind).toBe('scan');
+    await host.stop();
+    expect(alive()).toBe(0);
+  });
+
+  it('lastError says "restarting" while the restart is pending, and is cleared once the worker is up again', async () => {
+    const { host, count } = loggingWorker();
+    await host.start({ follow: true });
+    await until(() => count('start') === 1);
+    await expect(host.job({ kind: 'scan' })).rejects.toThrow(/worker exited/);
+    await until(() => host.status.lastError !== null);
+    expect(host.status.lastError).toMatch(/exited with code 1; restarting in 150 ms$/);
+    expect(host.status.running).toBe(false);
+    await until(() => count('start') === 2 && host.status.running);
+    await until(() => host.status.lastError === null);
+    expect(host.status.restarts).toBe(1);
+    // An error the new worker reports itself is not touched by this.
+    await host.stop();
+  });
+
+  it('a pending restart does not bring a writer back after stop() (the lock is released then)', async () => {
+    const { host, alive, count } = loggingWorker();
+    await host.start({ follow: true });
+    await until(() => count('start') === 1);
+    await expect(host.job({ kind: 'scan' })).rejects.toThrow(/worker exited/);
+    await host.stop();
+    await past(400);
+    expect(alive()).toBe(0);
+    expect(count('spawn')).toBe(1);
+    expect(host.status.running).toBe(false);
+  });
+
+  it('a one-shot writer (manual mode) that crashes is not restarted; the next job gets one worker', async () => {
+    const { host, alive, count } = loggingWorker();
+    await host.start({ follow: false });
+    await expect(host.job({ kind: 'scan' })).rejects.toThrow(/worker exited/);
+    await host.stop();
+    await past(400);
+    expect(alive()).toBe(0);
+    expect(host.status.restarts).toBe(0);
+    // The next requested job, started inside what would have been the restart delay.
+    await host.start({ follow: false });
+    expect((await host.job({ kind: 'scan', settle: true })).kind).toBe('scan');
+    await past(400);
+    expect(alive()).toBe(1);
+    expect(count('spawn')).toBe(2);
+    expect(count('start')).toBe(0);
+    await host.stop();
+    expect(alive()).toBe(0);
+  });
+
+  it('a scan cut short by stop() is not left "in progress" in the status', async () => {
+    const { host, count } = loggingWorker();
+    await host.start({ follow: true });
+    await until(() => count('start') === 1 && host.status.progress?.phase === 'scan');
+    expect(host.status.progress).toMatchObject({ phase: 'scan', filesDone: 3, current: '/x' });
+    await host.stop();
+    expect(host.status.progress).toEqual({ phase: 'idle', filesDone: 3, filesTotal: 9 });
+  });
 });

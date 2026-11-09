@@ -318,6 +318,83 @@ export interface CleanupReminder {
   retention?: { autoPrune: boolean; sessions: number; bytes: number };
 }
 
+/**
+ * How `serve` ingests (design.md §5.4 step 8): `live` watches the roots and holds the writer
+ * lock; `manual` watches nothing and takes the lock only while a requested scan or import runs.
+ */
+export type IngestMode = 'live' | 'manual';
+
+/** What the pipeline did with one file. */
+export type IngestOutcome = 'unchanged' | 'ingested' | 'rebuilt' | 'missing' | 'skipped' | 'error';
+
+/** What one scan did, in numbers (`ingest --once`, `POST /api/ingest/scan`). */
+export interface ScanSummary {
+  files: number;
+  outcomes: Partial<Record<IngestOutcome, number>>;
+  sessions: number;
+  /** `<path>: <message>` of every file whose ingest failed. */
+  errors: string[];
+}
+
+/** One file of an explicit import (design.md §5.4 step 8). Never carries file content. */
+export interface ImportFileResult {
+  path: string;
+  /**
+   * `imported`: rows were written; `unchanged`: already imported, nothing new; `duplicate`: a
+   * copy of a session that another file (`detail`: its path) already represents; `skipped`: not
+   * a session file (`detail` says why); `error`: the pipeline failed on it (`detail`).
+   */
+  status: 'imported' | 'unchanged' | 'duplicate' | 'skipped' | 'error';
+  agent?: AgentKind;
+  sessionId?: SessionId;
+  detail?: string;
+}
+
+export interface ImportReport {
+  /** `.jsonl` / `.jsonl.zst` files found under the given paths. */
+  found: number;
+  imported: number;
+  unchanged: number;
+  duplicates: number;
+  skipped: number;
+  errors: number;
+  /** Distinct sessions the imported and unchanged files belong to. */
+  sessions: number;
+  /**
+   * One entry per file. The copy kept in the job state (`/api/status`, the `progress` event) is
+   * cut down to the first `IMPORT_JOB_FILES` entries that need a word (skipped, duplicate,
+   * error); `omitted` then counts the entries left out. The full report is what the CLI prints
+   * (`POST /api/ingest/import/report`).
+   */
+  files: ImportFileResult[];
+  omitted?: number;
+}
+
+/** Entries of an import report kept in the job state. */
+export const IMPORT_JOB_FILES = 50;
+
+/**
+ * The scan or import a server last ran, or is running (`/api/status`, the SSE `progress` event,
+ * and the 202 answer of `POST /api/ingest/scan | import`). One at a time.
+ */
+export interface IngestJobState {
+  id: number;
+  kind: 'scan' | 'import';
+  state: 'running' | 'done' | 'error';
+  startedAt: EpochMs;
+  finishedAt?: EpochMs;
+  scan?: ScanSummary;
+  import?: ImportReport;
+  error?: string;
+}
+
+/** Answer of `POST /api/ingest/scan` and `POST /api/ingest/import`. */
+export interface IngestJobResponse {
+  /** False when the request joined a scan that was already running. */
+  started: boolean;
+  job: IngestJobState;
+}
+
 export interface BlobResponseMeta {
   ref: BlobRef;
 }

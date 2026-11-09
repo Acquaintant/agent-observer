@@ -1,9 +1,18 @@
-/** One-shot commands: `ingest --once`, `rebuild` and `prune` (architecture.md §3.9). */
+/**
+ * One-shot commands: `ingest --once`, `import`, `rebuild` and `prune` (architecture.md §3.9).
+ */
 
 import { existsSync } from 'node:fs';
 import { resolve, sep } from 'node:path';
-import { Coordinator, type FileTaskOutcome } from '@agent-observer/ingest';
-import { toSessionId } from '@agent-observer/model';
+import { Coordinator, type FileTaskOutcome, summarizeScan } from '@agent-observer/ingest';
+import {
+  type AgentKind,
+  type ApiError,
+  type ImportReport,
+  type IngestJobResponse,
+  type IngestJobState,
+  toSessionId,
+} from '@agent-observer/model';
 import {
   type MigrateOptions,
   type PruneReport,
@@ -11,9 +20,11 @@ import {
   SourceMissingError,
 } from '@agent-observer/storage';
 import { accountSources, learnAccountValues } from './account-sources';
-import type { ResolvedConfig } from './config';
+import { MUTATION_HEADER } from './app';
+import { LISTEN_HOST, type ResolvedConfig } from './config';
+import { readServerToken, serverTokenPath } from './server-token';
 import { openStorage } from './storage';
-import { acquireWriterLock } from './writer-lock';
+import { acquireWriterLock, WriterLockError } from './writer-lock';
 
 export interface OnceReport {
   files: number;
@@ -78,15 +89,135 @@ async function withCoordinator<T>(
 export function runIngestOnce(config: ResolvedConfig): Promise<OnceReport> {
   const t0 = Date.now();
   return withCoordinator(config, async (c, { errors }) => {
-    const r = await c.scanOnce();
-    const outcomes: OnceReport['outcomes'] = {};
-    for (const x of r.results) outcomes[x.outcome] = (outcomes[x.outcome] ?? 0) + 1;
-    // Sessions whose missing sources were re-imported from the raw archive (design.md §5.4.6).
-    if (r.archiveRebuilt > 0) outcomes.rebuilt = (outcomes.rebuilt ?? 0) + r.archiveRebuilt;
-    const sessions = new Set(r.results.map((x) => x.sessionId).filter(Boolean)).size;
-    return { files: r.files, outcomes, errors, sessions, ms: Date.now() - t0 };
+    const s = summarizeScan(await c.scanOnce());
+    return {
+      files: s.files,
+      outcomes: s.outcomes,
+      errors,
+      sessions: s.sessions,
+      ms: Date.now() - t0,
+    };
   });
 }
+
+export interface ImportRun {
+  report: ImportReport;
+  /** Who did it: this process, or the running server that holds the writer lock (its pid). */
+  via: 'direct' | { serverPid: number; url: string };
+  ms: number;
+}
+
+/**
+ * `agent-observer import <path>...` (design.md §5.4 step 8). With the writer lock free, this
+ * process imports the files itself. When a running `serve` holds the lock, the request is handed
+ * to it (`POST /api/ingest/import` on the configured port) and its result is waited for; when
+ * the lock's owner is not a server on that port, the lock error says who holds it.
+ */
+export async function runImport(
+  config: ResolvedConfig,
+  paths: readonly string[],
+  opts: { agent?: AgentKind; pollMs?: number; timeoutMs?: number } = {},
+): Promise<ImportRun> {
+  const t0 = Date.now();
+  try {
+    const report = await withCoordinator(config, (c) => c.importPaths(paths, opts.agent));
+    return { report, via: 'direct', ms: Date.now() - t0 };
+  } catch (e) {
+    if (!(e instanceof WriterLockError)) throw e;
+    const r = await forwardImport(config, paths, e, opts);
+    return { ...r, ms: Date.now() - t0 };
+  }
+}
+
+async function forwardImport(
+  config: ResolvedConfig,
+  paths: readonly string[],
+  lock: WriterLockError,
+  opts: { agent?: AgentKind; pollMs?: number; timeoutMs?: number },
+): Promise<Pick<ImportRun, 'report' | 'via'>> {
+  const url = `http://${LISTEN_HOST}:${config.port}`;
+  interface Status {
+    pid?: number;
+    job?: IngestJobState | null;
+  }
+  const status = async (): Promise<Status | null> => {
+    try {
+      const r = await fetch(`${url}/api/status`, { signal: AbortSignal.timeout(5000) });
+      return r.ok ? ((await r.json()) as Status) : null;
+    } catch {
+      return null;
+    }
+  };
+  const s = await status();
+  if (!s) throw new Error(`${lock.message}; no agent-observer server answers on ${url}`);
+  // Only the lock's owner writes to this database: a server on that port with another pid
+  // serves some other database (or is in manual mode while another command holds the lock).
+  if (s.pid !== lock.pid)
+    throw new Error(`${lock.message}; the server on ${url} is not that process`);
+  // Import needs the server's token (design.md §6): readable only by the user who runs it.
+  const token = readServerToken(config.dbPath);
+  if (!token)
+    throw new Error(
+      `${lock.message}; cannot read that server's import token (${serverTokenPath(config.dbPath)})`,
+    );
+  const headers = {
+    'content-type': 'application/json',
+    [MUTATION_HEADER]: '1',
+    authorization: `Bearer ${token}`,
+  };
+  const res = await fetch(`${url}/api/ingest/import`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ paths, ...(opts.agent ? { agent: opts.agent } : {}) }),
+  });
+  if (res.status !== 202) {
+    const err = (await res.json().catch(() => null)) as ApiError | null;
+    throw new Error(
+      `the server on ${url} did not take the import: ${err?.error.message ?? `HTTP ${res.status}`}`,
+    );
+  }
+  const { job } = (await res.json()) as IngestJobResponse;
+  const end = Date.now() + (opts.timeoutMs ?? 3_600_000);
+  let unreachable = 0;
+  for (;;) {
+    const st = await status();
+    if (!st) {
+      // The server went away with the import in it (stopped, crashed): do not wait for it.
+      if (++unreachable >= UNREACHABLE_POLLS)
+        throw new Error(
+          `the server on ${url} stopped answering while it was importing; what it had imported so far is kept — run the import again`,
+        );
+    } else {
+      unreachable = 0;
+      // A server that restarted in between has its own job numbers: its job 1 is not ours.
+      if (st.pid !== lock.pid)
+        throw new Error(
+          `the server on ${url} was restarted while it was importing (pid ${st.pid ?? '?'}, was ${lock.pid ?? '?'}); what it had imported so far is kept — run the import again`,
+        );
+      const cur = st.job;
+      if (cur && cur.id === job.id && cur.kind === 'import' && cur.state !== 'running') {
+        if (cur.state === 'error' || !cur.import)
+          throw new Error(`the import failed in the server: ${cur.error ?? 'no result'}`);
+        // The job state carries a bounded part of the report; the whole is asked for once.
+        const full = await fetch(`${url}/api/ingest/import/report`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ id: job.id }),
+        }).catch(() => null);
+        const report = full?.ok ? ((await full.json()) as ImportReport) : cur.import;
+        return { report, via: { serverPid: lock.pid ?? 0, url } };
+      }
+      if (cur && cur.id > job.id) throw new Error('the server ran another job; result lost');
+      if (!cur || cur.id < job.id)
+        throw new Error(`the server on ${url} no longer knows import job ${job.id}`);
+    }
+    if (Date.now() > end) throw new Error('timed out waiting for the server to finish the import');
+    await new Promise((r) => setTimeout(r, opts.pollMs ?? 250));
+  }
+}
+
+/** Status polls in a row that may fail before a forwarded import gives the server up. */
+const UNREACHABLE_POLLS = 5;
 
 function under(root: string, path: string): boolean {
   const r = root.endsWith(sep) ? root : root + sep;
@@ -108,6 +239,8 @@ async function canResetAll(storage: OpenStorage, config: ResolvedConfig): Promis
   };
   for (const f of await storage.ingest.listFiles()) {
     if (f.status === 'superseded') continue;
+    // An imported file is re-read from its recorded path by any scan, whatever the roots are.
+    if (f.imported) continue;
     const rs = roots[f.agent] ?? [];
     if (!rs.some((r) => resolve(r) === resolve(f.rootPath) && under(resolve(r), resolve(f.path))))
       return false;
@@ -150,12 +283,20 @@ export function runRebuild(
   };
   if (opts.resetDerived) {
     if (session) throw new Error('--reset-derived rebuilds every session; drop the session id');
+    let lost: string[] = [];
     return withCoordinator(
       config,
-      (_c, x) => resetAll(x),
+      async (_c, x) => {
+        const r = await resetAll(x);
+        // The loss was announced before the reset: the scan's "was not rebuilt" for the same
+        // sessions (their archive cannot stand in) is not said a second time.
+        const again = (m: string) =>
+          lost.some((id) => m.startsWith(`session ${id} was not rebuilt`));
+        return { ...r, errors: r.errors.filter((m) => !again(m)) };
+      },
       { resetDerived: 'force' },
       async (s) => {
-        const lost = await s.ingest.derivedResetLoss();
+        lost = await s.ingest.derivedResetLoss();
         opts.notice?.(
           `resetting the derived layer: ${lost.length} session(s) will be lost (sources gone without a complete raw archive)${lost.length > 0 ? `: ${lost.slice(0, 10).join(', ')}${lost.length > 10 ? ', …' : ''}` : ''}`,
         );

@@ -30,12 +30,26 @@ export interface RawRecord extends RawRef {
 export type FileRole = 'main' | 'subagent' | 'subagent_meta';
 export type FileCodec = 'none' | 'zstd';
 
+/**
+ * Root path of the per-agent *import source* (design.md §5.4 step 8): files brought in with
+ * `agent-observer import` / `POST /api/ingest/import` belong to it instead of a configured root.
+ * Not a file-system path (no leading slash), so it never collides with a real root.
+ */
+export function importRootPath(agent: AgentKind): string {
+  return `import:${agent}`;
+}
+
 /** A session file found by the source layer (input to `Adapter.matches`). */
 export interface DiscoveredFile {
   agent: AgentKind;
   path: string;
-  /** The configured root this file was found under. */
+  /** The configured root this file was found under (`importRootPath()` for an imported file). */
   rootPath: string;
+  /**
+   * Brought in by an explicit import, from any location: identified by its content instead of
+   * its place under a root, never watched, and kept by scans for as long as the path exists.
+   */
+  imported?: boolean;
   role: FileRole;
   codec: FileCodec;
   /** Session id as it appears in the file name, when it can be read from the name. */

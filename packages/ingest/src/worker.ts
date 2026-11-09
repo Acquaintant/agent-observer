@@ -3,14 +3,15 @@
  * the server, which owns the worker entry file and passes a factory here; ingest itself only
  * knows the storage interfaces.
  *
- * Messages (typed): host → worker `start | scan | rebuild | prune | stop`;
+ * Messages (typed): host → worker `start | scan | job | rebuild | prune | stop`;
  * worker → host `ready | changes | progress | error | error-cleared | pruned | backfill |
- * stopped`. `changes` messages are coalesced (`coalesceChanges`): during a first import the
+ * job-done | stopped`. `start` is the live mode (first scan, then watch and poll); a worker that
+ * is never sent `start` only does the jobs it is given (manual mode, design.md §5.4 step 8). `changes` messages are coalesced (`coalesceChanges`): during a first import the
  * worker commits a batch every ~50 ms, and the main thread only needs to know which sessions
  * changed and the latest change_log seq (it reads the entries from change_log for SSE).
  */
 import { parentPort } from 'node:worker_threads';
-import type { SessionId } from '@agent-observer/model';
+import type { AgentKind, ImportReport, ScanSummary, SessionId } from '@agent-observer/model';
 import type {
   ChangeSet,
   PruneReport,
@@ -23,6 +24,7 @@ import {
   type IngestProgress,
   type IngestRoots,
   type QuarantinedFile,
+  summarizeScan,
 } from './coordinator';
 import type { RetentionSchedule } from './retention';
 
@@ -36,9 +38,32 @@ export interface IngestWorkerConfig {
   retention?: RetentionSchedule;
 }
 
+/**
+ * A requested piece of work (design.md §5.4 step 8): one full scan, or an explicit import.
+ * `settle` also waits for the search backfill and remask (a one-shot run, where no background
+ * maintenance follows).
+ */
+export type IngestJob =
+  | { kind: 'scan'; settle?: boolean }
+  | { kind: 'import'; paths: string[]; agent?: AgentKind; settle?: boolean };
+
+export type IngestJobResult =
+  | { kind: 'scan'; summary: ScanSummary }
+  | { kind: 'import'; report: ImportReport };
+
+export async function runIngestJob(c: Coordinator, job: IngestJob): Promise<IngestJobResult> {
+  const result: IngestJobResult =
+    job.kind === 'scan'
+      ? { kind: 'scan', summary: summarizeScan(await c.scanOnce()) }
+      : { kind: 'import', report: await c.importPaths(job.paths, job.agent) };
+  if (job.settle) await c.settle();
+  return result;
+}
+
 export type HostToWorker =
   | { type: 'start' }
   | { type: 'scan' }
+  | { type: 'job'; id: number; job: IngestJob }
   | { type: 'rebuild'; sessionId: SessionId }
   | { type: 'prune'; id: number; policy: RetentionPolicy }
   | { type: 'stop' }
@@ -54,6 +79,7 @@ export type WorkerToHost =
   /** A prune finished: scheduled (`id` absent) or requested by a `prune` message. */
   | { type: 'pruned'; id?: number; report?: PruneReport; error?: string }
   | { type: 'backfill'; indexed: number; done: boolean }
+  | { type: 'job-done'; id: number; result?: IngestJobResult; error?: string }
   | { type: 'stopped' };
 
 /**
@@ -128,6 +154,21 @@ export async function serveIngest(
         break;
       case 'scan':
         coordinator.scanOnce().catch(fail);
+        break;
+      case 'job':
+        runIngestJob(coordinator, m.job).then(
+          (result) => {
+            // Its changes first, so the host hears of the rows before it hears "done".
+            changes.flush();
+            send({ type: 'job-done', id: m.id, result });
+          },
+          (e: unknown) =>
+            send({
+              type: 'job-done',
+              id: m.id,
+              error: e instanceof Error ? e.message : String(e),
+            }),
+        );
         break;
       case 'rebuild':
         coordinator.rebuild(m.sessionId).catch(fail);

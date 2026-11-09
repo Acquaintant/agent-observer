@@ -127,6 +127,11 @@ function linkOurs(target: string, unique: () => string): boolean {
   }
 }
 
+/** The pid recorded in the writer lock of `dbPath`, or null when there is no (readable) lock. */
+export function writerLockOwner(dbPath: string): number | null {
+  return dbPath === ':memory:' ? null : (ownerOf(`${dbPath}.writer.lock`) ?? null);
+}
+
 /** Takes the writer lock for `dbPath` (no-op for `:memory:`); throws `WriterLockError`. */
 export function acquireWriterLock(dbPath: string): WriterLock {
   if (dbPath === ':memory:') return { path: null, release: () => {} };

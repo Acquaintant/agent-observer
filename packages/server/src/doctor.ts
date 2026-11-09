@@ -5,20 +5,22 @@
 
 import { existsSync } from 'node:fs';
 import { createServer } from 'node:net';
-import { DEFAULT_ADAPTERS, sessionIdForFile } from '@agent-observer/ingest';
-import type { DiscoveredFile } from '@agent-observer/model';
+import { DEFAULT_ADAPTERS, fileOfCheckpoint, sessionIdForFile } from '@agent-observer/ingest';
+import type { DiscoveredFile, IngestMode } from '@agent-observer/model';
+import { discoverClaude, discoverCodex, pickCodexPrimaries } from '@agent-observer/source';
 import {
-  classifyClaudePath,
-  discoverClaude,
-  discoverCodex,
-  pickCodexPrimaries,
-} from '@agent-observer/source';
-import { DerivedResetBlockedError } from '@agent-observer/storage';
+  DerivedResetBlockedError,
+  originalPath,
+  REPLACED_PATH_PREFIX,
+} from '@agent-observer/storage';
 import { accountSources, learnAccountValues } from './account-sources';
+import { MUTATION_HEADER } from './app';
 import { cleanupReminder, cleanupSettingsPaths, readCleanupPeriod } from './cleanup';
 import { LISTEN_HOST, type ResolvedConfig } from './config';
 import { formatPruneReport } from './once';
+import { readServerToken } from './server-token';
 import { openStorage } from './storage';
+import { writerLockOwner } from './writer-lock';
 
 export interface DoctorCheck {
   name: string;
@@ -34,6 +36,44 @@ function portFree(port: number): Promise<boolean> {
   });
 }
 
+/**
+ * The server for this database on the configured port, when there is one, with the mode it is
+ * in now (which a runtime switch may have changed; the config only says how it starts). "For
+ * this database": it holds the writer lock, or (a manual-mode server holds none while idle) it
+ * accepts the token found next to the database.
+ */
+async function runningServer(
+  config: ResolvedConfig,
+): Promise<{ pid: number; mode: IngestMode } | null> {
+  const url = `http://${LISTEN_HOST}:${config.port}`;
+  const opts = () => ({ signal: AbortSignal.timeout(1500) });
+  try {
+    const r = await fetch(`${url}/api/status`, opts());
+    const st = (await r.json()) as { pid?: unknown; ingestMode?: unknown };
+    if (typeof st.pid !== 'number' || (st.ingestMode !== 'live' && st.ingestMode !== 'manual'))
+      return null;
+    const found = { pid: st.pid, mode: st.ingestMode as IngestMode };
+    if (writerLockOwner(config.dbPath) === st.pid) return found;
+    const token = readServerToken(config.dbPath);
+    if (!token) return null;
+    // Asks for a report that does not exist: 404 from the server whose token this is, 401
+    // from any other.
+    const probe = await fetch(`${url}/api/ingest/import/report`, {
+      ...opts(),
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        [MUTATION_HEADER]: '1',
+        authorization: `Bearer ${token}`,
+      },
+      body: '{"id":0}',
+    });
+    return probe.status === 404 ? found : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function runDoctor(config: ResolvedConfig): Promise<DoctorCheck[]> {
   const out: DoctorCheck[] = [];
   const major = Number(process.versions.node.split('.')[0]);
@@ -47,6 +87,22 @@ export async function runDoctor(config: ResolvedConfig): Promise<DoctorCheck[]> 
     status: 'ok',
     detail: config.configPath ?? 'defaults (no config file)',
   });
+  out.push({
+    name: 'ingest mode',
+    status: 'ok',
+    detail:
+      config.ingestMode === 'manual'
+        ? 'manual (ingest.mode): serve watches nothing; scan from the page, or run `ingest --once`'
+        : 'live (ingest.mode): serve watches the roots; `serve --manual` starts it in manual mode',
+  });
+  if (config.ingestMode === 'manual' && config.retentionSchedule !== null) {
+    out.push({
+      name: 'retention',
+      status: 'warn',
+      detail:
+        'retention.auto is on, but automatic pruning only runs in live mode: with ingest.mode manual nothing is pruned until you run `agent-observer prune`',
+    });
+  }
 
   for (const root of config.claudeRoots) {
     if (!existsSync(root)) {
@@ -151,11 +207,29 @@ export async function runDoctor(config: ResolvedConfig): Promise<DoctorCheck[]> 
           status: errors.length > 0 ? 'warn' : 'ok',
           detail: `${config.dbPath}: ${files.length} files, ${sessions.length}${sessions.length === 500 ? '+' : ''} sessions, ${errors.length} files with errors`,
         });
+        // Files brought in by `import` (design.md §5.4 step 8): kept while their path exists.
+        const all = files.filter((f) => f.imported && f.status !== 'superseded');
+        if (all.length > 0) {
+          // A registration whose path another session's file took is not a file any more.
+          const replaced = all.filter((f) => f.path.startsWith(REPLACED_PATH_PREFIX)).length;
+          const imported = all.length - replaced;
+          const gone = all.filter((f) => f.status === 'missing').length - replaced;
+          out.push({
+            name: 'imported files',
+            status: 'ok',
+            detail:
+              `${imported} file(s) imported from outside the roots, ${gone} of them no longer exist` +
+              (replaced > 0
+                ? `, ${replaced} earlier import(s) replaced by other content at the same path`
+                : '') +
+              ' (those sessions read as source deleted)',
+          });
+        }
         for (const f of errors.slice(0, 5)) {
           out.push({
             name: 'file error',
             status: 'warn',
-            detail: `${f.path}: ${f.lastError ?? ''}`,
+            detail: `${originalPath(f.path)}: ${f.lastError ?? ''}`,
           });
         }
         // Missing sources parsed by an older adapter: re-imported from the raw archive at the next
@@ -168,7 +242,7 @@ export async function runDoctor(config: ResolvedConfig): Promise<DoctorCheck[]> 
             status: ['missing'],
             adapterVersionBelow: a.version,
           })) {
-            const d = classifyClaudePath(f.rootPath, f.path);
+            const d = f.agent === 'claude-code' ? fileOfCheckpoint(f) : null;
             let id: string | undefined;
             try {
               id = d ? sessionIdForFile(d) : undefined;
@@ -180,7 +254,7 @@ export async function runDoctor(config: ResolvedConfig): Promise<DoctorCheck[]> 
             else
               blocked.set(
                 id,
-                `raw archive of ${f.path} has a gap or is incomplete (source deleted)`,
+                `raw archive of ${originalPath(f.path)} has a gap or is incomplete (source deleted)`,
               );
           }
         }
@@ -242,10 +316,14 @@ export async function runDoctor(config: ResolvedConfig): Promise<DoctorCheck[]> 
         out.push({ name: 'database', status: 'fail', detail: (e as Error).message });
     }
   }
+  const free = await portFree(config.port);
+  const running = free ? null : await runningServer(config);
   out.push({
     name: 'port',
-    status: (await portFree(config.port)) ? 'ok' : 'warn',
-    detail: `${LISTEN_HOST}:${config.port}`,
+    status: free || running ? 'ok' : 'warn',
+    detail: running
+      ? `${LISTEN_HOST}:${config.port}: agent-observer serve is running for this database (pid ${running.pid}), ingest mode now: ${running.mode}${running.mode === config.ingestMode ? '' : ` (the config says ${config.ingestMode}; switched for this run, or started with --manual)`}`
+      : `${LISTEN_HOST}:${config.port}`,
   });
   return out;
 }

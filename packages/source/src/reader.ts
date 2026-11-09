@@ -1,5 +1,5 @@
-import { open } from 'node:fs/promises';
 import type { RawRecord } from '@agent-observer/model';
+import { openSourceFile, type SourceOpenOptions } from './open';
 
 export interface ReadOptions {
   fileId: number;
@@ -11,6 +11,8 @@ export interface ReadOptions {
   end?: number;
   /** Read size per syscall; 1–4 MiB (design.md §5.4). Default 1 MiB. */
   chunkSize?: number;
+  /** The file was imported: its path must still be its own real path (`open.ts`). */
+  exact?: boolean | undefined;
 }
 
 /** A run of complete lines read from a file. */
@@ -63,7 +65,9 @@ export function parseLine(
  */
 export async function* readLines(path: string, opts: ReadOptions): AsyncGenerator<LineChunk> {
   const chunkSize = opts.chunkSize ?? 1024 * 1024;
-  const fh = await open(path, 'r');
+  const f = await openSourceFile(path, opts);
+  if (!f) throw new Error(`${path}: not a regular file any more`);
+  const fh = f.fh;
   try {
     let pos = opts.offset;
     let line = opts.line;
@@ -160,9 +164,11 @@ export async function readRange(
   path: string,
   offset: number,
   len: number,
+  opts: SourceOpenOptions = {},
 ): Promise<Uint8Array | null> {
   try {
-    const fh = await open(path, 'r');
+    const fh = (await openSourceFile(path, opts))?.fh;
+    if (!fh) return null;
     try {
       const buf = new Uint8Array(len);
       const { bytesRead } = await fh.read(buf, 0, len, offset);
@@ -179,9 +185,15 @@ export async function readRange(
  * True when `[from, to)` contains a line terminator, i.e. at least one complete new line was
  * appended after `from`. Reads in 64 KiB steps and stops at the first `\n`.
  */
-export async function hasCompleteLine(path: string, from: number, to: number): Promise<boolean> {
+export async function hasCompleteLine(
+  path: string,
+  from: number,
+  to: number,
+  opts: SourceOpenOptions = {},
+): Promise<boolean> {
   try {
-    const fh = await open(path, 'r');
+    const fh = (await openSourceFile(path, opts))?.fh;
+    if (!fh) return false;
     try {
       const buf = new Uint8Array(64 * 1024);
       for (let pos = from; pos < to; ) {

@@ -28,6 +28,8 @@ export interface SourcesTable {
   kind: string;
   root_path: string;
   archive_policy: string;
+  /** 'root' (a configured, scanned root) | 'import' (files named by an explicit import). */
+  origin: Generated<string>;
 }
 
 export interface FilesTable {

@@ -3,7 +3,7 @@
  * the data are relative to the repository root and resolved against it, so `getRaw` can read
  * the fixture source files.
  */
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import {
@@ -14,7 +14,7 @@ import {
   type TurnDetail,
   turnId,
 } from '@agent-observer/model';
-import type { IngestBatch } from '../src/batch';
+import { emptyBatch, type IngestBatch } from '../src/batch';
 import type { ChangeSet } from '../src/changes';
 import { decodeGolden, type GoldenData, remapFileIds } from '../src/golden';
 import type { Storage } from '../src/storage';
@@ -83,7 +83,33 @@ export async function replay(
   const batches = data[mode].map((b) => remapFileIds(b, fileIds));
   const changeSets: ChangeSet[] = [];
   for (const b of batches) changeSets.push(await storage.ingest.commitBatch(b));
+  // Golden batches carry no stat. Ingest records the one of the file it read, and `getRaw`
+  // only opens a source file that is still that inode.
+  for (const [i, f] of data.files.entries()) {
+    const fileId = fileIds.get(i + 1);
+    if (fileId !== undefined) await recordStat(storage, fileId, resolve(repoRoot(dataDir), f.path));
+  }
   return { data, fileIds, changeSets, batches };
+}
+
+/** Records the stat of `path` on the checkpoint of `fileId`, as ingest does after reading it. */
+export async function recordStat(storage: Storage, fileId: number, path: string): Promise<void> {
+  let st: ReturnType<typeof statSync>;
+  try {
+    st = statSync(path);
+  } catch {
+    return;
+  }
+  await storage.ingest.commitBatch(
+    emptyBatch({
+      fileId,
+      dev: st.dev,
+      ino: st.ino,
+      size: st.size,
+      mtimeMs: Math.trunc(st.mtimeMs),
+      ctimeMs: Math.trunc(st.ctimeMs),
+    }),
+  );
 }
 
 export function sessionsOf(batches: IngestBatch[]): SessionId[] {

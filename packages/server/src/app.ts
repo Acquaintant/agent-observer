@@ -1,13 +1,20 @@
 /**
- * Hono application (design.md §6). Read-only: every route goes through QueryRepository /
- * BlobStore on the read connection. JSON responses pass through the privacy filter.
+ * Hono application (design.md §6). Every GET route is read-only: it goes through
+ * QueryRepository / BlobStore on the read connection. The only routes that make the server do
+ * something are `POST /api/ingest/*` (scan now, switch the ingest mode, import files): they sit
+ * behind a guard that a page from another origin cannot pass, and import also needs the server
+ * token (`server-token.ts`). JSON responses pass through the privacy filter.
  */
+import { isAbsolute } from 'node:path';
 import {
   type AgentKind,
   type ApiError,
   type CleanupReminder,
   compactionId,
   fileRootSessionId,
+  type ImportReport,
+  type IngestJobResponse,
+  type IngestMode,
   InvalidIdError,
   parseEntityIdOf,
   type SearchFilter,
@@ -27,13 +34,17 @@ import {
   InvalidArgumentError,
   NotFoundError,
   type QueryRepository,
+  SourceChangedError,
   StorageError,
 } from '@agent-observer/storage';
 import { type Context, Hono } from 'hono';
 import { streamSSE } from 'hono/streaming';
+import { IngestBusyError } from './ingest-control';
 import { redactValues, scrubPrivate, searchRevealsPrivate } from './privacy';
+import { tokenMatches } from './server-token';
 import type { EventHub, StreamFrame } from './sse';
 import { staticHandler } from './static';
+import { WriterLockError } from './writer-lock';
 
 export interface AppDeps {
   query: QueryRepository;
@@ -57,7 +68,38 @@ export interface AppDeps {
   events?: EventHub;
   /** Claude cleanup reminder for `/api/cleanup` (design.md §5.6); omitted → 501. */
   cleanup?: () => Promise<CleanupReminder>;
+  /**
+   * The mutating routes (design.md §5.4 step 8, §6); omitted → 501. `scan` / `import` start a
+   * job and return at once; they throw `WriterLockError` / `IngestBusyError` (answered 409).
+   */
+  ingest?: {
+    scan(): IngestJobResponse;
+    import(paths: string[], agent?: AgentKind): IngestJobResponse;
+    /** The full report of a finished import job, or null when it is not kept (any more). */
+    importReport(id: number): ImportReport | null;
+    setMode(mode: IngestMode): Promise<IngestMode>;
+    /** Bearer token the import routes require (`server-token.ts`). */
+    token: string;
+  };
 }
+
+/**
+ * What `/api/raw` says when it has no record to show (design.md §5.3, §6); the page shows these
+ * as they are. 404: not a record this store read, or its source is gone with no archive.
+ */
+export const RAW_UNAVAILABLE: string =
+  '原始记录不可用：源文件已删除（或已被清理），或者这不是一条已导入的记录';
+/** 409: the source file is there but changed since the last import. */
+export const RAW_CHANGED: string = '源文件在上次导入之后有变化，下一次扫描后可以查看原始记录';
+
+/** Custom header every mutating request must carry (a cross-origin page cannot set it). */
+export const MUTATION_HEADER: string = 'x-agent-observer';
+/** Largest body of a mutating request. */
+const MAX_BODY_BYTES = 256 * 1024;
+/** Bytes past the limit that are still read (and dropped) before the connection is given up. */
+const MAX_BODY_DRAIN = 1024 * 1024;
+/** Most paths one import request names. */
+const MAX_IMPORT_PATHS = 1000;
 
 /** `Host` values a server listening on `port` accepts. */
 export function loopbackHosts(port: number): string[] {
@@ -72,8 +114,17 @@ const SEARCH_SCAN = 10_000;
 
 class BadRequest extends Error {}
 class NotImplemented extends Error {}
+class PayloadTooLarge extends Error {
+  /** The body was not read to its end: the connection cannot be reused. */
+  readonly close: boolean;
+  constructor(message: string, close = false) {
+    super(message);
+    this.close = close;
+  }
+}
+class Unauthorized extends Error {}
 
-type Status = 200 | 400 | 403 | 404 | 500 | 501 | 503;
+type Status = 200 | 202 | 400 | 401 | 403 | 404 | 405 | 409 | 413 | 415 | 500 | 501 | 503;
 
 /**
  * Account values learned by ingest (design.md §6), refreshed per request. Every JSON response
@@ -161,6 +212,15 @@ export function createApp(deps: AppDeps): Hono {
     )
       return fail(c, 400, 'bad_request', err.message);
     if (err instanceof NotFoundError) return fail(c, 404, 'not_found', err.message);
+    if (err instanceof PayloadTooLarge) {
+      if (err.close) c.header('connection', 'close');
+      return fail(c, 413, 'too_large', err.message);
+    }
+    if (err instanceof Unauthorized) return fail(c, 401, 'unauthorized', err.message);
+    if (err instanceof SourceChangedError) return fail(c, 409, 'source_changed', RAW_CHANGED);
+    // The writer lock is held by another process, or a job is already running (§5.4 step 8).
+    if (err instanceof WriterLockError) return fail(c, 409, 'writer_locked', err.message);
+    if (err instanceof IngestBusyError) return fail(c, 409, 'busy', err.message);
     if (
       err instanceof NotImplemented ||
       (err instanceof StorageError && /not implemented/i.test(err.message))
@@ -209,6 +269,132 @@ export function createApp(deps: AppDeps): Hono {
     await next();
     c.header('cache-control', 'no-store');
     c.header('x-content-type-options', 'nosniff');
+  });
+
+  // The only routes that change anything (design.md §6). Every other route is a GET, which a
+  // page from another site may fire but which does nothing; these must not be reachable from
+  // one. A cross-origin page can send a "simple" POST without asking, so each condition below
+  // is one such a request cannot meet: a JSON content type and a custom header both need a CORS
+  // preflight, and this server never answers one (it sends no CORS header at all).
+  app.use('/api/ingest/*', async (c, next) => {
+    if (c.req.method !== 'POST') {
+      c.header('allow', 'POST');
+      return fail(c, 405, 'method_not_allowed', `${c.req.path} only accepts POST`);
+    }
+    // Browsers say where a request comes from; other clients (the CLI) send neither header.
+    const site = c.req.header('sec-fetch-site');
+    if (site !== undefined && site !== 'same-origin' && site !== 'none')
+      return fail(c, 403, 'cross_site', 'cross-site requests are not accepted');
+    const origin = c.req.header('origin');
+    if (origin !== undefined) {
+      const own = deps.allowedHosts
+        ? deps.allowedHosts().map((h) => `http://${h}`)
+        : [`http://${c.req.header('host') ?? ''}`];
+      if (!own.includes(origin.toLowerCase()))
+        return fail(c, 403, 'cross_origin', 'requests from another origin are not accepted');
+    }
+    if (c.req.header(MUTATION_HEADER) !== '1')
+      return fail(c, 403, 'missing_header', `the ${MUTATION_HEADER}: 1 header is required`);
+    const type = c.req.header('content-type')?.split(';')[0]?.trim().toLowerCase();
+    if (type !== 'application/json')
+      return fail(c, 415, 'unsupported_media_type', 'content-type must be application/json');
+    await next();
+  });
+
+  /**
+   * The JSON body of a mutating request (an object; empty body = {}). At most `MAX_BODY_BYTES`
+   * are taken off the wire: a larger `content-length` is refused before anything is read, and a
+   * body without one (chunked) is read piece by piece and dropped at the limit.
+   */
+  const body = async (c: Context): Promise<Record<string, unknown>> => {
+    const declared = c.req.header('content-length');
+    if (declared !== undefined && !(Number(declared) <= MAX_BODY_BYTES))
+      throw new PayloadTooLarge('request body too large', true);
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    const reader = c.req.raw.body?.getReader();
+    while (reader) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.length;
+      if (size > MAX_BODY_BYTES + MAX_BODY_DRAIN) {
+        // Still coming: the 413 goes out with `connection: close` and the rest is never read
+        // (a client still sending may see the connection reset instead of the answer).
+        reader.releaseLock();
+        throw new PayloadTooLarge('request body too large', true);
+      }
+      // Past the limit nothing is kept; a little more is read and dropped, so that a body
+      // which ends soon gets a clean 413.
+      if (size <= MAX_BODY_BYTES) chunks.push(value);
+    }
+    if (size > MAX_BODY_BYTES) throw new PayloadTooLarge('request body too large');
+    const text = Buffer.concat(chunks).toString('utf8');
+    if (text.trim() === '') return {};
+    let v: unknown;
+    try {
+      v = JSON.parse(text);
+    } catch {
+      throw new BadRequest('the body is not valid JSON');
+    }
+    if (v === null || typeof v !== 'object' || Array.isArray(v))
+      throw new BadRequest('the body must be a JSON object');
+    return v as Record<string, unknown>;
+  };
+  /**
+   * Import only (design.md §6): the caller must present the server token, i.e. be able to read
+   * the user's own files. Checked before the body is read and before any path is looked at, so
+   * a caller without it learns nothing about the file system.
+   */
+  const authorize = (c: Context): void => {
+    const m = /^Bearer ([0-9a-f]{1,128})$/.exec(c.req.header('authorization') ?? '');
+    if (!tokenMatches(ingest().token, m?.[1]))
+      throw new Unauthorized('the import token is required (authorization: Bearer <token>)');
+  };
+  const ingest = () => {
+    if (!deps.ingest) throw new NotImplemented('ingest control is not available in this server');
+    return deps.ingest;
+  };
+
+  // Scan now (design.md §5.4 step 8): 202 at once; progress and the result follow on the SSE
+  // `progress` event and in `/api/status`.
+  app.post('/api/ingest/scan', async (c) => {
+    await body(c);
+    return json(c, ingest().scan(), 202);
+  });
+
+  app.post('/api/ingest/mode', async (c) => {
+    const { mode } = await body(c);
+    if (mode !== 'live' && mode !== 'manual')
+      throw new BadRequest('mode must be "live" or "manual"');
+    return json(c, { mode: await ingest().setMode(mode) });
+  });
+
+  // Import session files from anywhere on this machine. Only names go in and only counts and
+  // per-file statuses come out: the files are read by the ingest writer, which opens nothing
+  // but regular `.jsonl` / `.jsonl.zst` files (`collectImportFiles`) and, next to a subagent
+  // transcript named `agent-<id>.jsonl`, its `agent-<id>.meta.json`.
+  app.post('/api/ingest/import', async (c) => {
+    authorize(c);
+    const { paths, agent } = await body(c);
+    if (!Array.isArray(paths) || paths.length === 0 || paths.length > MAX_IMPORT_PATHS)
+      throw new BadRequest(`paths must be an array of 1 to ${MAX_IMPORT_PATHS} absolute paths`);
+    for (const p of paths) {
+      if (typeof p !== 'string' || p.includes('\0') || !isAbsolute(p))
+        throw new BadRequest('every path must be an absolute path');
+    }
+    if (agent !== undefined && !AGENTS.includes(agent as AgentKind))
+      throw new BadRequest(`unknown agent ${String(agent)}`);
+    return json(c, ingest().import(paths as string[], agent as AgentKind | undefined), 202);
+  });
+
+  // The full per-file report of a finished import (the job state keeps a bounded part of it).
+  app.post('/api/ingest/import/report', async (c) => {
+    authorize(c);
+    const { id } = await body(c);
+    if (typeof id !== 'number' || !Number.isSafeInteger(id)) throw new BadRequest('id is required');
+    const report = ingest().importReport(id);
+    if (!report) throw new NotFoundError('import report', String(id));
+    return json(c, report);
   });
 
   app.get('/api/status', (c) => json(c, { ok: true, ...((deps.status?.() as object) ?? {}) }));
@@ -332,8 +518,10 @@ export function createApp(deps: AppDeps): Hono {
       line: int(c.req.query('line'), 'line', 0),
     };
     if (ref.len > 64 * 1024 * 1024) throw new BadRequest('len too large');
+    // 409 `source_changed` (below, from `SourceChangedError`): the record is known and the file
+    // is there, but it changed since the last import; a scan makes the record readable again.
     const text = await query.getRaw(ref);
-    if (text === null) throw new NotFoundError('raw record', `${ref.fileId}@${ref.offset}`);
+    if (text === null) return fail(c, 404, 'not_found', RAW_UNAVAILABLE);
     let value: unknown;
     try {
       value = JSON.parse(text);
@@ -438,8 +626,11 @@ export function createApp(deps: AppDeps): Hono {
               await s.write(': ping\n\n');
               continue;
             }
-            // Payloads carry ids and counts only; masked like every response all the same
-            // (values re-read at most once a second; none known → the stream ends).
+            // `change` / `resync` carry ids and counts only. `progress` also carries the path
+            // of the file being read, the ingest mode and the requested job (for an import: the
+            // counts and at most `IMPORT_JOB_FILES` paths with the reason they were not
+            // imported). All of it is masked like every response (values re-read at most once
+            // a second; none known → the stream ends).
             const values = await loadMask(1000);
             if (values === null) return;
             const data = JSON.stringify(scrubPrivate(f.data, values, { keepIds: true }));

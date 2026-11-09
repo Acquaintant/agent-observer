@@ -1,7 +1,7 @@
 /** Session list (design.md §7): grouped by project (cwd), with agent, status and stats. */
 import type { SessionSummary } from '@agent-observer/model';
 import { useMemo, useState } from 'react';
-import { useSessions } from '../api/client';
+import { useIngestProgress, useSessions } from '../api/client';
 import { AgentTag, StatusBadge } from '../components/common';
 import { shortModel, tokens, totalTokens, when } from '../components/format';
 import { sessionHref } from '../router';
@@ -50,6 +50,7 @@ export function SessionList() {
   const [agent, setAgent] = useState('');
   const [text, setText] = useState('');
   const q = useSessions({ ...(status ? { status } : {}), ...(agent ? { agent } : {}) });
+  const manual = useIngestProgress().data?.ingestMode === 'manual';
   const sessions = useMemo(() => q.data?.pages.flatMap((p) => p.sessions) ?? [], [q.data]);
   const groups = useMemo(() => {
     const needle = text.trim().toLowerCase();
@@ -124,8 +125,9 @@ export function SessionList() {
       ) : null}
       {!q.isLoading && sessions.length === 0 ? (
         <p className="p-6 text-sm text-zinc-500">
-          No sessions yet. The ingest worker imports ~/.claude/projects and ~/.codex/sessions in the
-          background.
+          {manual
+            ? '还没有会话。现在是手动模式，不会自动导入：点顶栏的“立即扫描”，或在另一个终端运行 agent-observer ingest --once。'
+            : 'No sessions yet. The ingest worker imports ~/.claude/projects and ~/.codex/sessions in the background.'}
         </p>
       ) : null}
     </div>

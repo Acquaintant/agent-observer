@@ -158,6 +158,9 @@ importers:
       '@agent-observer/model':
         specifier: workspace:*
         version: link:../model
+      '@agent-observer/source':
+        specifier: workspace:*
+        version: link:../source
       '@agent-observer/storage':
         specifier: workspace:*
         version: link:../storage
