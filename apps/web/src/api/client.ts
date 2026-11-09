@@ -6,6 +6,9 @@ import type {
   ContextCurve,
   ContextSnapshot,
   HeaderDiff,
+  IngestJobResponse,
+  IngestJobState,
+  IngestMode,
   RequestHeader,
   SearchResponse,
   SessionListResponse,
@@ -13,7 +16,13 @@ import type {
   Turn,
   TurnDetail,
 } from '@agent-observer/model';
-import { useInfiniteQuery, useQueries, useQuery } from '@tanstack/react-query';
+import {
+  useInfiniteQuery,
+  useMutation,
+  useQueries,
+  useQuery,
+  useQueryClient,
+} from '@tanstack/react-query';
 import { pollInterval } from './live';
 
 export class HttpError extends Error {
@@ -26,6 +35,32 @@ export class HttpError extends Error {
 
 async function getJson<T>(path: string): Promise<T> {
   const r = await fetch(path, { headers: { accept: 'application/json' } });
+  if (!r.ok) {
+    let msg = `${r.status} ${r.statusText}`;
+    try {
+      msg = ((await r.json()) as ApiError).error.message;
+    } catch {
+      // keep the status text
+    }
+    throw new HttpError(r.status, msg);
+  }
+  return (await r.json()) as T;
+}
+
+/**
+ * The mutating routes (design.md §6): JSON plus the custom header. A page from another origin
+ * cannot send either without a CORS preflight, which the server never grants.
+ */
+async function postJson<T>(path: string, body: unknown): Promise<T> {
+  const r = await fetch(path, {
+    method: 'POST',
+    headers: {
+      accept: 'application/json',
+      'content-type': 'application/json',
+      'x-agent-observer': '1',
+    },
+    body: JSON.stringify(body),
+  });
   if (!r.ok) {
     let msg = `${r.status} ${r.statusText}`;
     try {
@@ -137,6 +172,9 @@ export function useRaw(ref: RawRefLike | undefined, enabled: boolean) {
     queryKey: ['raw', ref?.fileId, ref?.offset, ref?.len],
     enabled: enabled && ref !== undefined,
     staleTime: Number.POSITIVE_INFINITY,
+    // 404 (source deleted) and 409 (source changed since the last import) do not get better by
+    // asking again at once; a change event, a finished scan or the retry button asks again.
+    retry: false,
     queryFn: () =>
       getJson<{ json: unknown; unparsable?: boolean }>(
         `/api/raw?file=${ref?.fileId}&offset=${ref?.offset}&len=${ref?.len}&line=${ref?.line}`,
@@ -184,6 +222,10 @@ export function useHeaderDiff(a: string | undefined, b: string | undefined) {
 export interface StatusResponse {
   ok: boolean;
   adapterVersions?: Record<string, number>;
+  /** `live` (watching) or `manual` (scan on request); design.md §5.4 step 8. */
+  ingestMode?: IngestMode;
+  /** The scan or import that is running, or the last one that finished. */
+  job?: IngestJobState | null;
   ingest?: {
     running?: boolean;
     progress?: { phase: 'scan' | 'idle'; filesDone: number; filesTotal: number } | null;
@@ -208,11 +250,42 @@ export function useIngestProgress() {
     queryFn: () => getJson<StatusResponse>('/api/status'),
     refetchInterval: (q) => {
       const ingest = q.state.data?.ingest;
-      if (ingest === null) return 30_000; // no ingest in this server (--no-ingest)
+      if (ingest === null) return 30_000; // a server without ingest status
       // Progress is pushed over the event stream while it is connected.
       if (pollInterval() === false) return 30_000;
+      if (q.state.data?.job?.state === 'running') return 1_000;
+      // A manual-mode server has no progress until a scan is asked for.
+      if (q.state.data?.ingestMode === 'manual') return 30_000;
       return ingest?.progress?.phase === 'idle' ? 30_000 : 2_000;
     },
+  });
+}
+
+type StatusPatch = Pick<StatusResponse, 'ingestMode' | 'job'>;
+
+function patchStatus(client: ReturnType<typeof useQueryClient>, patch: StatusPatch): void {
+  client.setQueryData(['status', 'progress'], (old: StatusResponse | undefined) => ({
+    ok: true,
+    ...old,
+    ...patch,
+  }));
+}
+
+/** `POST /api/ingest/scan`: one full scan now (design.md §5.4 step 8). */
+export function useScanNow() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: () => postJson<IngestJobResponse>('/api/ingest/scan', {}),
+    onSuccess: (r) => patchStatus(client, { job: r.job }),
+  });
+}
+
+/** `POST /api/ingest/mode`: live ↔ manual, for this run of the server only. */
+export function useSetIngestMode() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: (mode: IngestMode) => postJson<{ mode: IngestMode }>('/api/ingest/mode', { mode }),
+    onSuccess: (r) => patchStatus(client, { ingestMode: r.mode }),
   });
 }
 

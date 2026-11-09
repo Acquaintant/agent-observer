@@ -198,7 +198,9 @@ describe('rebuild --reset-derived', () => {
     // what 3f9c32a left after a crash in the window: the placeholder reads ended
     const d = new DatabaseSync(h.db);
     d.prepare("UPDATE sessions SET status = 'ended' WHERE id = ?").run(sid);
-    d.exec('DELETE FROM schema_migrations WHERE version = 12');
+    d.exec(
+      'ALTER TABLE sources DROP COLUMN origin; DELETE FROM schema_migrations WHERE version >= 12',
+    );
     d.close();
     expect((await h.cli('ingest', '--once')).code).toBe(0);
     const rows = h.q<{ status: string }>('SELECT status FROM sessions WHERE id = ?', sid);

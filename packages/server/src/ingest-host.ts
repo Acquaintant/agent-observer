@@ -3,6 +3,11 @@
  * entry is available (production), otherwise in the main thread (running from TypeScript
  * sources, e.g. tests). Restarts a crashed worker; checkpoints make that safe.
  *
+ * One host lives as long as the server and is started and stopped as the ingest mode asks
+ * (design.md §5.4 step 8): `start({ follow: true })` is the live mode (first scan, then watch and
+ * poll, background maintenance); `start({ follow: false })` only opens the writer for the jobs
+ * it is then given (`job()`: one scan or one import), and `stop()` closes it again.
+ *
  * The worker's heap is bounded (`resourceLimits`). A file that crashes it (out of memory, or two
  * crashes in a row while it was the current file) is quarantined: the next worker marks it
  * `error` ("too large / crashed the ingest worker") and skips it until its stat changes, instead
@@ -15,9 +20,12 @@ import {
   Coordinator,
   coalesceChanges,
   type HostToWorker,
+  type IngestJob,
+  type IngestJobResult,
   type IngestProgress,
   type IngestWorkerConfig,
   type QuarantinedFile,
+  runIngestJob,
   type WorkerToHost,
 } from '@agent-observer/ingest';
 import type { SessionId } from '@agent-observer/model';
@@ -156,8 +164,23 @@ export class IngestHost {
         // The account values first, so the first scan already masks them.
         if (this.#privateValues.length > 0)
           this.#post({ type: 'private-values', values: [...this.#privateValues] });
-        this.#post({ type: 'start' });
+        if (this.#follow) this.#post({ type: 'start' });
+        this.#ready?.resolve();
+        // The restarted worker is up: "exited …; restarting in N ms" is no longer the state
+        // of things (it stays while the restart is pending or keeps failing).
+        if (this.#restartNote !== null && this.status.lastError === this.#restartNote) {
+          this.status.lastError = null;
+          this.#errorPath = null;
+        }
+        this.#restartNote = null;
         break;
+      case 'job-done': {
+        const waiting = this.#jobs.get(m.id);
+        this.#jobs.delete(m.id);
+        if (m.result) waiting?.resolve(m.result);
+        else waiting?.reject(new Error(m.error ?? 'ingest job failed'));
+        break;
+      }
       case 'backfill':
         this.status.searchBackfill = { indexed: m.indexed, done: m.done };
         break;
@@ -178,6 +201,16 @@ export class IngestHost {
   };
 
   #privateValues: readonly string[] = [];
+  /** Live mode: the worker is sent `start` when it is ready. */
+  #follow = true;
+  /** Settles when the current worker is ready for messages (rejects when it exits first). */
+  #ready: { promise: Promise<void>; resolve: () => void; reject: (e: Error) => void } | undefined;
+  /** Jobs sent to the worker, by id. */
+  readonly #jobs = new Map<
+    number,
+    { resolve: (r: IngestJobResult) => void; reject: (e: Error) => void }
+  >();
+  #jobId = 0;
 
   #post(m: HostToWorker): void {
     this.#worker?.postMessage(m);
@@ -187,6 +220,15 @@ export class IngestHost {
     const spawnedAt = Date.now();
     this.#current = null;
     this.#outOfMemory = false;
+    let resolve = () => {};
+    let reject = (_e: Error) => {};
+    const promise = new Promise<void>((ok, fail) => {
+      resolve = ok;
+      reject = fail;
+    });
+    promise.catch(() => {});
+    const ready = { promise, resolve, reject };
+    this.#ready = ready;
     const config: IngestWorkerConfig =
       this.#quarantine.length > 0
         ? { ...this.#opts.config, quarantine: [...this.#quarantine] }
@@ -201,21 +243,39 @@ export class IngestHost {
       this.#error(`ingest worker crashed: ${e.message}`);
     });
     w.on('exit', (code) => {
+      ready.reject(new Error('ingest worker exited'));
+      // A worker that is no longer the current one has nothing of the host's to take down.
+      if (this.#worker !== w) return;
       this.#worker = undefined;
       this.status.running = false;
       for (const p of this.#prunes.values()) p.reject(new Error('ingest worker exited'));
       this.#prunes.clear();
+      for (const j of this.#jobs.values()) j.reject(new Error('ingest worker exited'));
+      this.#jobs.clear();
       if (this.#stopping) return;
       this.#noteCrash();
+      if (!this.#follow) {
+        // A one-shot writer (manual mode) is not brought back: its job has failed, and the
+        // caller closes the host and releases the writer lock.
+        this.#error(`ingest worker exited with code ${code}`);
+        return;
+      }
       if (Date.now() - spawnedAt >= (this.#opts.healthyMs ?? 60_000)) this.#failures = 0;
       this.#failures++;
       this.status.restarts++;
       const base = this.#opts.restartBaseMs ?? 1000;
       const delay = Math.min(30_000, base * 2 ** Math.min(this.#failures - 1, 5));
-      this.#error(`ingest worker exited with code ${code}; restarting in ${delay} ms`);
-      setTimeout(() => {
-        if (!this.#stopping) this.#spawn();
-      }, delay).unref();
+      const note = `ingest worker exited with code ${code}; restarting in ${delay} ms`;
+      this.#error(note);
+      this.#restartNote = note;
+      // The restart belongs to this start(): a stop() or another start() before it fires
+      // cancels it (otherwise it would open a second writer, or one without the lock).
+      const generation = this.#generation;
+      this.#restartTimer = setTimeout(() => {
+        this.#restartTimer = undefined;
+        if (!this.#stopping && generation === this.#generation && !this.#worker) this.#spawn();
+      }, delay);
+      this.#restartTimer.unref();
     });
     this.#worker = w;
     this.status.running = true;
@@ -244,12 +304,20 @@ export class IngestHost {
     }
   }
 
-  async start(): Promise<void> {
+  /**
+   * Opens the writer. `follow` (default): the live mode. `follow: false`: nothing runs until
+   * `job()` asks for it.
+   */
+  async start(opts: { follow?: boolean } = {}): Promise<void> {
+    await this.#stopP;
+    this.#cancelRestart();
     this.#stopping = false;
+    this.#follow = opts.follow ?? true;
     if (this.status.mode === 'worker') {
-      this.#spawn();
+      if (!this.#worker) this.#spawn();
       return;
     }
+    if (this.#thread) return;
     const storage = await openStorage({ dbPath: this.#opts.dbPath });
     await storage.migrate();
     const c = this.#opts.config;
@@ -275,7 +343,24 @@ export class IngestHost {
     coordinator.setPrivateValues(this.#privateValues);
     this.#thread = { storage, coordinator };
     this.status.running = true;
-    coordinator.start().catch((e) => this.#error(String(e)));
+    if (this.#follow) coordinator.start().catch((e) => this.#error(String(e)));
+  }
+
+  /**
+   * One scan or one import in the writer, queued behind whatever it is doing (design.md §5.4
+   * step 8). Rejects when the writer is not open, or when the worker exits before it answers.
+   */
+  async job(job: IngestJob): Promise<IngestJobResult> {
+    if (this.#thread) return runIngestJob(this.#thread.coordinator, job);
+    if (!this.#worker || !this.#ready) throw new Error('ingest is not running');
+    await this.#ready.promise;
+    const w = this.#worker;
+    if (!w) throw new Error('ingest is not running');
+    const id = ++this.#jobId;
+    return new Promise((resolve, reject) => {
+      this.#jobs.set(id, { resolve, reject });
+      w.postMessage({ type: 'job', id, job } satisfies HostToWorker);
+    });
   }
 
   /**
@@ -313,8 +398,31 @@ export class IngestHost {
     else this.#thread?.coordinator.rebuild(sessionId).catch((e) => this.#error(String(e)));
   }
 
-  async stop(): Promise<void> {
+  #stopP: Promise<void> | undefined;
+
+  /** Closes the writer once its current file is committed; safe to call again while stopping. */
+  stop(): Promise<void> {
+    this.#stopP ??= this.#stop().finally(() => {
+      this.#stopP = undefined;
+    });
+    return this.#stopP;
+  }
+
+  /** `lastError` text of the crash whose restart is pending (cleared when the worker is up). */
+  #restartNote: string | null = null;
+  /** Pending restart of a crashed worker, and the start() it belongs to. */
+  #restartTimer: NodeJS.Timeout | undefined;
+  #generation = 0;
+
+  #cancelRestart(): void {
+    this.#generation++;
+    if (this.#restartTimer) clearTimeout(this.#restartTimer);
+    this.#restartTimer = undefined;
+  }
+
+  async #stop(): Promise<void> {
     this.#stopping = true;
+    this.#cancelRestart();
     const w = this.#worker;
     if (w) {
       await new Promise<void>((resolve) => {
@@ -338,5 +446,12 @@ export class IngestHost {
       await t.storage.close();
     }
     this.status.running = false;
+    // A scan cut short by the stop is not "in progress" any more.
+    const p = this.status.progress;
+    if (p && p.phase !== 'idle') {
+      this.status.progress = { phase: 'idle', filesDone: p.filesDone, filesTotal: p.filesTotal };
+      this.#current = null;
+      this.#opts.onProgress?.(this.status.progress);
+    }
   }
 }

@@ -6,10 +6,9 @@
  * decompressed stream.
  */
 import { createHash } from 'node:crypto';
-import { createReadStream } from 'node:fs';
-import { open } from 'node:fs/promises';
 import { createZstdDecompress } from 'node:zlib';
 import { FINGERPRINT_BYTES } from './fingerprint';
+import { openSourceFile, type SourceOpenOptions } from './open';
 import { chunkOf, concat, type LineChunk, type ReadOptions } from './reader';
 
 const MAGIC = 0xfd2fb528;
@@ -20,10 +19,14 @@ const NL = 0x0a;
  * when the header does not declare it, the file is not zstd, or it is unreadable. Reads ≤ 18
  * bytes. Codex writes single-frame files with the size declared.
  */
-export async function zstdContentSize(path: string): Promise<number | null> {
+export async function zstdContentSize(
+  path: string,
+  opts: SourceOpenOptions = {},
+): Promise<number | null> {
   let buf: Buffer;
   try {
-    const fh = await open(path, 'r');
+    const fh = (await openSourceFile(path, opts))?.fh;
+    if (!fh) return null;
     try {
       buf = Buffer.alloc(18);
       const { bytesRead } = await fh.read(buf, 0, 18, 0);
@@ -65,8 +68,13 @@ export function zstdHeaderSize(buf: Uint8Array): number | null {
 }
 
 /** Decompressed pieces of a `.zst` file, in order. Throws when it is missing or not valid zstd. */
-export async function* zstdPieces(path: string): AsyncGenerator<Uint8Array> {
-  const src = createReadStream(path);
+export async function* zstdPieces(
+  path: string,
+  opts: SourceOpenOptions = {},
+): AsyncGenerator<Uint8Array> {
+  const f = await openSourceFile(path, opts);
+  if (!f) throw new Error(`${path}: not a regular file any more`);
+  const src = f.fh.createReadStream();
   const dec = createZstdDecompress({ chunkSize: 256 * 1024 });
   src.on('error', (e) => dec.destroy(e));
   src.pipe(dec);
@@ -95,10 +103,10 @@ function lastBytes(prev: Uint8Array, next: Uint8Array, n: number): Uint8Array {
  * corrupt, truncated or shorter / longer than its header declares. Used to validate a `.zst`
  * before it replaces another copy of a thread (design.md §5.4 step 5).
  */
-export async function zstdValidate(path: string): Promise<number> {
+export async function zstdValidate(path: string, opts: SourceOpenOptions = {}): Promise<number> {
   let n = 0;
-  for await (const p of zstdPieces(path)) n += p.length;
-  const declared = await zstdContentSize(path);
+  for await (const p of zstdPieces(path, opts)) n += p.length;
+  const declared = await zstdContentSize(path, opts);
   if (declared !== null && declared !== n) {
     throw new Error(`zstd: ${n} bytes decoded, header declares ${declared}`);
   }
@@ -120,15 +128,19 @@ export interface ZstdProbe {
  * Streams the prefix `[0, offset)` (and a little past it, up to the next newline) to compare a
  * `.zst` with a checkpoint, without holding the file in memory.
  */
-export async function zstdProbe(path: string, offset: number): Promise<ZstdProbe> {
-  const declared = await zstdContentSize(path);
+export async function zstdProbe(
+  path: string,
+  offset: number,
+  opts: SourceOpenOptions = {},
+): Promise<ZstdProbe> {
+  const declared = await zstdContentSize(path, opts);
   const headLen = Math.min(offset, FINGERPRINT_BYTES);
   let head: Uint8Array = new Uint8Array(0);
   let roll: Uint8Array = new Uint8Array(0);
   let tailFp: string | null = null;
   let lineAfter = false;
   let pos = 0;
-  for await (const piece of zstdPieces(path)) {
+  for await (const piece of zstdPieces(path, opts)) {
     const end = pos + piece.length;
     if (head.length < headLen) head = concat(head, piece.subarray(0, headLen - head.length));
     if (pos < offset) {
@@ -156,11 +168,13 @@ export async function zstdProbe(path: string, offset: number): Promise<ZstdProbe
  */
 export class ZstdLines {
   readonly #path: string;
+  readonly #open: SourceOpenOptions;
   #head: Uint8Array = new Uint8Array(0);
   readonly #tails = new Map<number, string | null>();
 
-  constructor(path: string) {
+  constructor(path: string, opts: SourceOpenOptions = {}) {
     this.#path = path;
+    this.#open = opts;
   }
 
   /** `headHash` for a checkpoint at `end`: only valid after a pass started. */
@@ -222,7 +236,7 @@ export class ZstdLines {
       return chunk;
     };
     if (opts.offset === 0) mark(0, roll);
-    for await (const piece of zstdPieces(this.#path)) {
+    for await (const piece of zstdPieces(this.#path, this.#open)) {
       const end = pos + piece.length;
       if (this.#head.length < FINGERPRINT_BYTES) {
         this.#head = concat(this.#head, piece.subarray(0, FINGERPRINT_BYTES - this.#head.length));
@@ -269,15 +283,16 @@ export class ZstdLines {
  * Decompresses a whole `.zst` file into memory. Only for small files and tests; ingest streams
  * (`ZstdLines`). Null when the file is missing; throws when it is not valid zstd.
  */
-export async function readZstd(path: string): Promise<Uint8Array | null> {
-  try {
-    await open(path, 'r').then((f) => f.close());
-  } catch {
-    return null;
-  }
+export async function readZstd(
+  path: string,
+  opts: SourceOpenOptions = {},
+): Promise<Uint8Array | null> {
+  const probe = await openSourceFile(path, opts);
+  if (!probe) return null;
+  await probe.fh.close();
   const parts: Uint8Array[] = [];
   let n = 0;
-  for await (const p of zstdPieces(path)) {
+  for await (const p of zstdPieces(path, opts)) {
     parts.push(p.slice());
     n += p.length;
   }

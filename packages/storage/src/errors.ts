@@ -1,3 +1,5 @@
+import { originalPath } from './batch';
+
 /** Base class for all storage errors. */
 export class StorageError extends Error {
   override readonly name: string = 'StorageError';
@@ -68,6 +70,8 @@ export class SourceMissingError extends StorageError {
     paths: string[],
     reason: 'missing' | 'archive_gap' | 'no_archive' = 'missing',
   ) {
+    // A registration whose path another file took is shown by the path it had.
+    const shown = paths.map(originalPath);
     const why =
       reason === 'archive_gap'
         ? `source file(s) are missing and their raw archive has a gap or is incomplete`
@@ -75,11 +79,24 @@ export class SourceMissingError extends StorageError {
           ? 'no missing source file has a raw archive to replay'
           : 'source file(s) are missing';
     super(
-      `session ${sessionId} was not rebuilt: ${paths.length > 0 ? `${paths.length} ` : ''}${why}${paths.length > 0 ? ` (${paths.join(', ')})` : ''}`,
+      `session ${sessionId} was not rebuilt: ${shown.length > 0 ? `${shown.length} ` : ''}${why}${shown.length > 0 ? ` (${shown.join(', ')})` : ''}`,
     );
     this.sessionId = sessionId;
-    this.paths = paths;
+    this.paths = shown;
     this.reason = reason;
+  }
+}
+
+/**
+ * A raw record that is known, in a source file that is there, but the file is not (or not
+ * known to be) what it was when the record was read: it changed since the last import. The
+ * record can be shown again once ingest has looked at the file (design.md §6); the API maps
+ * this to 409 `source_changed`.
+ */
+export class SourceChangedError extends StorageError {
+  override readonly name: string = 'SourceChangedError';
+  constructor() {
+    super('the source file changed since it was last imported');
   }
 }
 

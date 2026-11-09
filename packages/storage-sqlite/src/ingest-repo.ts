@@ -2,7 +2,6 @@
  * Write side (design.md §5.1, §5.4). Every write runs in `BEGIN IMMEDIATE` on the single write
  * connection; a batch's rows, session stats, revision, change_log and checkpoint commit together.
  */
-import { existsSync } from 'node:fs';
 import {
   agentOf,
   type Change,
@@ -12,6 +11,7 @@ import {
   type SessionId,
   type SessionStatus,
 } from '@agent-observer/model';
+import { isSourceFileSync } from '@agent-observer/source';
 import {
   type ChangeSet,
   type FileCheckpoint,
@@ -23,6 +23,7 @@ import {
   NotFoundError,
   type PruneReport,
   type RawChunk,
+  REPLACED_PATH_PREFIX,
   type RetentionPolicy,
   type SessionChange,
   type SessionUpsert,
@@ -67,7 +68,7 @@ function fileQuery(db: Db) {
     .selectFrom('files')
     .innerJoin('sources', 'sources.id', 'files.source_id')
     .selectAll('files')
-    .select(['sources.kind', 'sources.root_path']);
+    .select(['sources.kind', 'sources.root_path', 'sources.origin']);
 }
 
 /**
@@ -1137,6 +1138,8 @@ export class SqliteIngestRepository implements IngestRepository {
     if (filter.adapterVersionBelow !== undefined) {
       q = q.where('files.adapter_version', '<', filter.adapterVersionBelow);
     }
+    if (filter.imported !== undefined)
+      q = q.where('sources.origin', '=', filter.imported ? 'import' : 'root');
     const rows = await q.orderBy('files.id').execute();
     return rows.map((r) => fileFromRow(r as FileRow));
   }
@@ -1151,6 +1154,7 @@ export class SqliteIngestRepository implements IngestRepository {
           kind: file.agent,
           root_path: file.rootPath,
           archive_policy: file.agent === 'claude-code' ? 'raw' : 'blobs',
+          origin: file.imported ? 'import' : 'root',
         })
         .onConflict((oc) => oc.column('root_path').doNothing())
         .execute();
@@ -1342,12 +1346,20 @@ export class SqliteIngestRepository implements IngestRepository {
     const files = await this.#db
       .selectFrom('files')
       .innerJoin('sources', 'sources.id', 'files.source_id')
-      .select(['files.id', 'files.path', 'files.status', 'files.committed_offset', 'sources.kind'])
+      .select([
+        'files.id',
+        'files.path',
+        'files.status',
+        'files.committed_offset',
+        'sources.kind',
+        'sources.origin',
+      ])
       .where('files.status', '!=', 'superseded')
       .execute();
     const lost: number[] = [];
     for (const f of files) {
-      const gone = f.status === 'missing' || !existsSync(f.path);
+      // "Gone" as ingest sees it: no regular file at the path any more (source/open.ts).
+      const gone = f.status === 'missing' || !isSourceFileSync(f.path, f.origin === 'import');
       if (!gone) continue;
       // Only Claude sources keep a raw archive; it must cover the file (offsets only, the
       // same rule as readRawArchive, without decoding the chunks).
@@ -1437,11 +1449,24 @@ export class SqliteIngestRepository implements IngestRepository {
   }
 
   markFileMissing(fileId: number): Promise<void> {
+    return this.#markMissing(fileId, false);
+  }
+
+  markFileReplaced(fileId: number): Promise<void> {
+    return this.#markMissing(fileId, true);
+  }
+
+  #markMissing(fileId: number, replaced: boolean): Promise<void> {
     const now = this.#now();
     return writeTx(this.#db, async (db) => {
       const r = await db
         .updateTable('files')
-        .set({ status: 'missing', missing_since: sql`coalesce(missing_since, ${now})` })
+        .set({
+          status: 'missing',
+          missing_since: sql`coalesce(missing_since, ${now})`,
+          // The path is free for the file that replaced this one; `replaced:` is not a path.
+          ...(replaced ? { path: sql<string>`${REPLACED_PATH_PREFIX} || id || ':' || path` } : {}),
+        })
         .where('id', '=', fileId)
         .executeTakeFirst();
       if (Number(r.numUpdatedRows) === 0) throw new NotFoundError('file', String(fileId));
@@ -1573,6 +1598,14 @@ export class SqliteIngestRepository implements IngestRepository {
           WHERE raw_file_id = ${oldFileId}`.execute(db);
       }
       await db.deleteFrom('session_files').where('file_id', '=', oldFileId).execute();
+      // The raw archive (Claude sources only) follows the checkpoint: it holds the bytes the
+      // new file's committed prefix stands for, so a later rebuild from the archive finds them.
+      await db.deleteFrom('raw_chunks').where('file_id', '=', newFileId).execute();
+      await db
+        .updateTable('raw_chunks')
+        .set({ file_id: newFileId })
+        .where('file_id', '=', oldFileId)
+        .execute();
     });
   }
 

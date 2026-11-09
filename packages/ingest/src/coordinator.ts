@@ -4,15 +4,32 @@
  * the ingest worker, which owns the only write connection; it also runs in-thread for tests and
  * `agent-observer ingest --once`.
  */
-import type { Adapter, DiscoveredFile, SessionId, SessionStatus } from '@agent-observer/model';
+import { basename } from 'node:path';
+import type {
+  Adapter,
+  AgentKind,
+  DiscoveredFile,
+  ImportFileResult,
+  ImportReport,
+  ScanSummary,
+  SessionId,
+  SessionStatus,
+} from '@agent-observer/model';
 import {
   classifyClaudePath,
+  classifyCodexPath,
   codexLive,
+  collectImportFiles,
   discoverClaude,
   discoverCodex,
+  type FileStat,
   liveClaudeSessions,
+  openOf,
   pickCodexPrimaries,
+  readSubagentMeta,
   SourceWatcher,
+  SUB_RE,
+  sniffSessionFile,
   statFile,
   statUnchanged,
   zstdContentSize,
@@ -24,6 +41,7 @@ import {
   type FileCheckpoint,
   type IngestRepository,
   type PruneReport,
+  REPLACED_PATH_PREFIX,
   type RetentionPolicy,
   SourceMissingError,
 } from '@agent-observer/storage';
@@ -32,12 +50,15 @@ import {
   DEFAULT_ADAPTERS,
   type FileState,
   type FileTaskResult,
+  fileOfCheckpoint,
+  IMPORT_CHANGED_ERROR,
   ingestFile,
   rebuildFromArchive,
+  registrationOf,
   sessionIdForFile,
   WORKER_CRASH_ERROR,
 } from './file-task';
-import { Maintenance, type RetentionSchedule } from './retention';
+import { BACKFILL_SLICE, Maintenance, type RetentionSchedule } from './retention';
 
 export { WORKER_CRASH_ERROR };
 
@@ -92,7 +113,29 @@ export interface ScanReport {
   results: FileTaskResult[];
   /** Sessions re-imported from the raw archive by this scan (the startup check, §5.4.6). */
   archiveRebuilt: number;
+  /** `<path>: <message>` of every file whose ingest failed in this scan. */
+  errors: string[];
 }
+
+export function summarizeScan(r: ScanReport): ScanSummary {
+  const outcomes: ScanSummary['outcomes'] = {};
+  for (const x of r.results) outcomes[x.outcome] = (outcomes[x.outcome] ?? 0) + 1;
+  // Sessions whose missing sources were re-imported from the raw archive (design.md §5.4.6).
+  if (r.archiveRebuilt > 0) outcomes.rebuilt = (outcomes.rebuilt ?? 0) + r.archiveRebuilt;
+  const sessions = new Set(r.results.map((x) => x.sessionId).filter(Boolean)).size;
+  return { files: r.files, outcomes, sessions, errors: r.errors };
+}
+
+/** A Claude file that an import brought in (or names), with its registration when it has one. */
+interface ClaudeCopy {
+  f: DiscoveredFile;
+  cp: FileCheckpoint | null;
+  /** Registered and ingested, but the path no longer holds it (it only marks the session). */
+  gone?: boolean;
+}
+
+/** An imported path is its own real path, or it is not opened (source/open.ts). */
+const EXACT = { exact: true } as const;
 
 export class Coordinator {
   readonly #opts: CoordinatorOptions;
@@ -109,8 +152,13 @@ export class Coordinator {
   readonly #mtimes = new Map<string, number>();
   /** Codex duplicates seen by the last scan (doctor / status). */
   #codexDuplicates = 0;
-  /** Registered Codex files by thread id, loaded lazily once per scan. */
-  #codexFiles: Map<string, FileCheckpoint[]> | null = null;
+  /** Registered files by agent and `native_session_id`, loaded lazily once per scan. */
+  #copies = new Map<AgentKind, Map<string, FileCheckpoint[]>>();
+  /**
+   * Claude files that stand for a session an imported file also claims (last discovery): like a
+   * Codex primary, such a file may take the checkpoint over from another copy.
+   */
+  #shared = new Set<string>();
   /** Files whose last ingest reported an error to `onError`. */
   readonly #failed = new Set<string>();
   #queue: Promise<unknown> = Promise.resolve();
@@ -119,12 +167,20 @@ export class Coordinator {
   #queuedScan: Promise<ScanReport> | null = null;
   /** The startup check for outdated sessions with missing sources ran (`#rebuildStaleMissing`). */
   #archiveChecked = false;
-  /** Codex copies not used this scan because they are shorter than what was imported. */
+  /**
+   * Files that do not speak for their session's liveness this scan: a copy shorter than what
+   * was imported (held), a path that no longer holds the file (gone, or refused).
+   */
   #held = new Set<string>();
   /** Decoded lengths of `.zst` copies without a content size (see `#lengthOf`). */
   readonly #decodedLength = new Map<string, { key: string; len: number }>();
   /** `<session>@<adapter version>` archive rebuilds that failed in this process. */
   readonly #archiveFailed = new Set<string>();
+  /**
+   * Files the last discovery left out because another file stands for their session (a Codex
+   * copy, or a Claude transcript also brought in by an import): path → that other file's path.
+   */
+  #represented = new Map<string, string>();
 
   readonly #maintenance: Maintenance;
 
@@ -169,6 +225,8 @@ export class Coordinator {
   }
 
   #statusFor = (file: DiscoveredFile): SessionStatus => {
+    // An imported file is a one-off copy: nothing says its session is still running.
+    if (file.imported) return 'ended';
     if (file.agent === 'codex') {
       const m = this.#mtimes.get(file.path);
       return m !== undefined && codexLive(file.codec, m, Date.now()) ? 'live' : 'ended';
@@ -192,18 +250,185 @@ export class Coordinator {
    * exist as `.jsonl`, `.jsonl.zst` and a copy in archived_sessions; only the longest copy is
    * ingested; the others are counted (`codexDuplicates`) and never registered.
    */
-  async #discover(): Promise<DiscoveredFile[]> {
-    const out: DiscoveredFile[] = [];
+  async #discover(
+    extra: readonly DiscoveredFile[] = [],
+    resolved: ReadonlyMap<string, DiscoveredFile> = new Map(),
+  ): Promise<DiscoveredFile[]> {
+    let out: DiscoveredFile[] = [];
     for (const r of this.#opts.roots.claudeCode) out.push(...(await discoverClaude(r)));
     const codex: DiscoveredFile[] = [];
     for (const r of this.#opts.roots.codex) codex.push(...(await discoverCodex(r)));
+    this.#represented = new Map();
+    // Imported files (design.md §5.4 step 8) are not under a root: the store remembers the
+    // ones that were ingested, and each scan takes those whose path still holds that file
+    // (the others: `#markVanished`). An import adds `extra` (files it names that are not
+    // registered) and `resolved` (registered ones it has already looked at).
+    const seen = new Set([...out, ...codex].map((f) => f.path));
+    const claude: ClaudeCopy[] = [];
+    const add = (f: DiscoveredFile, cp: FileCheckpoint | null) => {
+      seen.add(f.path);
+      if (f.agent === 'codex') codex.push(f);
+      else claude.push({ f, cp });
+    };
+    for (const cp of await this.#opts.repo.listFiles({ imported: true })) {
+      if (seen.has(cp.path) || cp.path.startsWith(REPLACED_PATH_PREFIX)) continue;
+      const known = fileOfCheckpoint(cp);
+      const st = known ? await statFile(cp.path, EXACT) : null;
+      if (known && !st && known.agent !== 'codex' && cp.committedOffset > 0) {
+        // Gone, but its rows are there: a copy of the session under a root must take the
+        // checkpoint over (or be held), not be read into the session as a second file.
+        if (cp.status !== 'superseded') claude.push({ f: known, cp, gone: true });
+        continue;
+      }
+      if (!known || !st) continue;
+      const named = resolved.get(cp.path);
+      if (named) {
+        add(named, cp);
+        continue;
+      }
+      const now = await this.#reidentify(cp, known, st);
+      if ('file' in now) add(now.file, now.cp);
+    }
+    for (const f of extra) if (!seen.has(f.path)) add(f, null);
+    this.#shared = new Set();
+    if (claude.length > 0) out = await this.#claudeOwners(out, claude);
     let dupes = 0;
     for (const g of await pickCodexPrimaries(codex)) {
-      out.push(await this.#chooseCodex(g.candidates));
+      const chosen = await this.#chooseCodex(g.candidates);
+      out.push(chosen);
+      for (const c of g.candidates) if (c !== chosen) this.#represented.set(c.path, chosen.path);
       dupes += g.others.length;
     }
     this.#codexDuplicates = dupes;
     return out.filter((f) => this.#adapters.some((a) => a.matches(f)));
+  }
+
+  /**
+   * What an imported path holds now (design.md §5.4 step 8). Nothing follows an imported file,
+   * so when its stat changed the path may hold something else: the first records are read
+   * again. Same session: the file as registered (the file task then appends, or refuses a
+   * rewrite). Another session: the old registration gives up the path (`markFileReplaced`: its
+   * session reads `source_missing`, rows and archive kept) and the content is a new file of its
+   * own. Not a session file: the registration reads as missing and nothing is read.
+   * `explicit` (an import names the path): looked at even when the stat is unchanged.
+   */
+  async #reidentify(
+    cp: FileCheckpoint,
+    known: DiscoveredFile,
+    st: FileStat,
+    explicit?: { agent?: AgentKind | undefined },
+  ): Promise<{ file: DiscoveredFile; cp: FileCheckpoint | null } | { reason: string }> {
+    const repo = this.#opts.repo;
+    const refused = cp.status === 'missing' && cp.lastError === IMPORT_CHANGED_ERROR;
+    if (!explicit && statUnchanged(cp, st)) {
+      // The bytes ingested — or the bytes already refused, which are still not the file.
+      return refused
+        ? { reason: IMPORT_CHANGED_ERROR }
+        : { file: await withSubagentMeta(known), cp };
+    }
+    let s = await sniffSessionFile(cp.path, explicit?.agent);
+    // A file that needed `--agent` when it was imported is recognised the same way again.
+    if ('reason' in s && !explicit?.agent) s = await sniffSessionFile(cp.path, cp.agent);
+    if ('reason' in s) {
+      if (!refused || !statUnchanged(cp, st)) {
+        if (cp.status !== 'missing') await repo.markFileMissing(cp.fileId);
+        this.#forgetStatus(cp);
+        await repo.commitBatch(
+          emptyBatch({
+            fileId: cp.fileId,
+            dev: st.dev,
+            ino: st.ino,
+            size: st.size,
+            mtimeMs: st.mtimeMs,
+            ctimeMs: st.ctimeMs,
+            lastError: IMPORT_CHANGED_ERROR,
+          }),
+        );
+        this.#cache.delete(cp.path);
+        this.#known.delete(cp.path);
+      }
+      return { reason: s.reason };
+    }
+    const f = s.file;
+    if (
+      f.agent === known.agent &&
+      f.role === known.role &&
+      f.nativeSessionId === known.nativeSessionId &&
+      f.subagentId === known.subagentId
+    )
+      return { file: f, cp };
+    await repo.markFileReplaced(cp.fileId);
+    this.#forgetStatus(cp);
+    this.#cache.delete(cp.path);
+    this.#known.delete(cp.path);
+    this.#copies.delete(cp.agent);
+    return { file: f, cp: null };
+  }
+
+  /**
+   * One file per Claude session that an imported file claims (design.md §5.4 step 8), by the
+   * rule Codex copies follow: the longest copy stands for the session; of equally long copies
+   * the one under a root, then the one already ingested, then the earliest import. The other
+   * copies are left out (`#represented`) — also a shorter copy under a root. `#shared` names
+   * every file chosen here, so `#ingest` lets it take the checkpoint over from the copy that
+   * was ingested before (`#supersedeCopies`, which holds a remaining copy that is shorter than
+   * what was imported). Sessions no import is involved in are not touched.
+   */
+  async #claudeOwners(
+    rootFiles: DiscoveredFile[],
+    imported: readonly ClaudeCopy[],
+  ): Promise<DiscoveredFile[]> {
+    const key = (f: DiscoveredFile): string | null => {
+      try {
+        return sessionIdForFile(f);
+      } catch {
+        return null;
+      }
+    };
+    const groups = new Map<string, ClaudeCopy[]>();
+    for (const x of imported) {
+      const k = key(x.f);
+      if (!k) continue;
+      const g = groups.get(k) ?? [];
+      g.push(x);
+      groups.set(k, g);
+    }
+    const taken = new Set<string>();
+    for (const f of rootFiles) {
+      const k = key(f);
+      const g = k ? groups.get(k) : undefined;
+      if (!g || !k || taken.has(k)) continue;
+      taken.add(k);
+      g.push({ f, cp: await this.#opts.repo.getFileCheckpoint(f.path) });
+    }
+    const add: DiscoveredFile[] = [];
+    const drop = new Set<string>();
+    for (const all of groups.values()) {
+      const g = all.filter((x) => !x.gone);
+      if (g.length === 0) continue; // every copy is gone: `#markVanished`
+      const ranked = await Promise.all(
+        g.map(async (x) => ({
+          ...x,
+          len: await this.#lengthOf(x.f).catch(() => -1),
+          ingested: x.cp !== null && x.cp.committedOffset > 0 && x.cp.status !== 'superseded',
+        })),
+      );
+      ranked.sort(
+        (a, b) =>
+          b.len - a.len ||
+          Number(a.f.imported === true) - Number(b.f.imported === true) ||
+          Number(b.ingested) - Number(a.ingested) ||
+          (a.cp?.fileId ?? Number.MAX_SAFE_INTEGER) - (b.cp?.fileId ?? Number.MAX_SAFE_INTEGER),
+      );
+      const winner = (ranked[0] as (typeof ranked)[number]).f;
+      this.#shared.add(winner.path);
+      if (winner.imported) add.push(winner);
+      for (const x of ranked.slice(1)) {
+        this.#represented.set(x.f.path, winner.path);
+        if (!x.f.imported) drop.add(x.f.path);
+      }
+    }
+    return [...rootFiles.filter((f) => !drop.has(f.path)), ...add];
   }
 
   /**
@@ -225,7 +450,7 @@ export class Coordinator {
   /** Decodes a `.zst` unless its checkpoint already vouches for this stat; marks failures. */
   async #zstdUsable(f: DiscoveredFile): Promise<boolean> {
     const repo = this.#opts.repo;
-    const st = await statFile(f.path);
+    const st = await statFile(f.path, openOf(f));
     if (!st) return false;
     const cp = await repo.getFileCheckpoint(f.path);
     if (cp && statUnchanged(cp, st)) {
@@ -236,7 +461,7 @@ export class Coordinator {
     const key = `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}`;
     if (this.#validated.get(f.path) === key) return true;
     try {
-      await zstdValidate(f.path);
+      await zstdValidate(f.path, openOf(f));
       this.#validated.set(f.path, key);
       return true;
     } catch (e) {
@@ -288,7 +513,7 @@ export class Coordinator {
   async #quarantined(file: DiscoveredFile): Promise<FileTaskResult | null> {
     const q = this.#opts.quarantine?.find((x) => x.path === file.path);
     if (!q || this.#retried.has(file.path)) return null;
-    const st = await statFile(file.path);
+    const st = await statFile(file.path, openOf(file));
     if (!st || st.size !== q.size || st.mtimeMs !== Math.trunc(q.mtimeMs)) return null;
     this.#retried.add(file.path);
     const cp = await this.#opts.repo.getFileCheckpoint(file.path);
@@ -306,6 +531,8 @@ export class Coordinator {
    * into archived_sessions, or a resumed `.jsonl` outgrew its `.zst`): the ingested copy is
    * superseded by the primary, which inherits its checkpoint. The file task then appends when
    * the primary extends the committed prefix, or rebuilds the session when it does not.
+   * The same holds for a Claude session an imported file claims (`#shared`): the copy under a
+   * root, or the next import, takes over from the imported copy that was ingested.
    */
   async #supersedeCopies(primary: DiscoveredFile): Promise<'held' | undefined> {
     const repo = this.#opts.repo;
@@ -313,16 +540,20 @@ export class Coordinator {
     if (cur && cur.status !== 'superseded' && cur.committedOffset > 0) return;
     // Every other registered copy of the thread: still on disk next to the primary, or moved
     // away (renamed into archived_sessions, or the `.jsonl` deleted after compression).
-    if (!this.#codexFiles) {
-      this.#codexFiles = new Map();
-      for (const cp of await repo.listFiles({ agent: 'codex' })) {
+    let copies = this.#copies.get(primary.agent);
+    if (!copies) {
+      copies = new Map();
+      for (const cp of await repo.listFiles({ agent: primary.agent })) {
         if (!cp.nativeSessionId) continue;
-        const list = this.#codexFiles.get(cp.nativeSessionId) ?? [];
+        const list = copies.get(cp.nativeSessionId) ?? [];
         list.push(cp);
-        this.#codexFiles.set(cp.nativeSessionId, list);
+        copies.set(cp.nativeSessionId, list);
       }
+      this.#copies.set(primary.agent, copies);
     }
-    const ingested = (this.#codexFiles.get(primary.nativeSessionId ?? '') ?? []).filter(
+    // `native_session_id` as registered: the thread id, or `<session>/agent-<id>` (Claude).
+    const native = registrationOf(primary).nativeSessionId ?? '';
+    const ingested = (copies.get(native) ?? []).filter(
       (cp) => cp.path !== primary.path && cp.status !== 'superseded' && cp.committedOffset > 0,
     );
     if (ingested.length === 0) return;
@@ -331,7 +562,7 @@ export class Coordinator {
     // from less. The gone file is then marked missing (the session reads `source_missing`);
     // when a copy at least as long reappears it takes over as usual (design.md §5.4 step 5).
     const best = ingested.reduce((a, b) => (b.committedOffset > a.committedOffset ? b : a));
-    if (!(await statFile(best.path))) {
+    if (!(await statFile(best.path, { exact: best.imported }))) {
       // Checked before decoding for validity: a held copy is not read again while its stat
       // stays the same (a corrupt one is left to the usual check below).
       const len = await this.#lengthOf(primary).catch(() => null);
@@ -339,19 +570,8 @@ export class Coordinator {
     }
     // Never move the checkpoint onto a copy that does not decode.
     if (primary.codec === 'zstd' && !(await this.#zstdUsable(primary))) return;
-    this.#codexFiles = null;
-    const target =
-      cur ??
-      (await repo.ensureFile({
-        agent: primary.agent,
-        rootPath: primary.rootPath,
-        path: primary.path,
-        role: primary.role,
-        codec: primary.codec,
-        ...(primary.nativeSessionId !== undefined
-          ? { nativeSessionId: primary.nativeSessionId }
-          : {}),
-      }));
+    this.#copies.delete(primary.agent);
+    const target = cur ?? (await repo.ensureFile(registrationOf(primary)));
     // The copy with the most progress last, so its checkpoint is the one that stays.
     ingested.sort((a, b) => a.committedOffset - b.committedOffset);
     for (const cp of ingested) {
@@ -367,28 +587,33 @@ export class Coordinator {
    * of the coordinator so a held copy is not decoded again on every scan.
    */
   async #lengthOf(f: DiscoveredFile): Promise<number> {
-    const st = await statFile(f.path);
+    const st = await statFile(f.path, openOf(f));
     if (!st) return 0;
     if (f.codec !== 'zstd') return st.size;
-    const declared = await zstdContentSize(f.path);
+    const declared = await zstdContentSize(f.path, openOf(f));
     if (declared !== null) return declared;
     const key = `${st.size}:${st.mtimeMs}`;
     const hit = this.#decodedLength.get(f.path);
     if (hit?.key === key) return hit.len;
-    const len = await zstdValidate(f.path);
+    const len = await zstdValidate(f.path, openOf(f));
     this.#decodedLength.set(f.path, { key, len });
     return len;
   }
 
-  async #ingest(file: DiscoveredFile): Promise<FileTaskResult> {
+  async #ingest(
+    file: DiscoveredFile,
+    opts: { allowImportedRewrite?: boolean } = {},
+  ): Promise<FileTaskResult> {
     const q = await this.#quarantined(file);
     if (q) return q;
-    if (file.agent === 'codex') {
+    if (file.agent === 'codex' || this.#shared.has(file.path)) {
       if ((await this.#supersedeCopies(file)) === 'held') {
         this.#held.add(file.path);
         return { outcome: 'unchanged', batches: 0, lines: 0 };
       }
-      const st = await statFile(file.path);
+    }
+    if (file.agent === 'codex') {
+      const st = await statFile(file.path, openOf(file));
       if (st) this.#mtimes.set(file.path, st.mtimeMs);
     }
     const r = await ingestFile(
@@ -400,9 +625,16 @@ export class Coordinator {
         statusFor: this.#statusFor,
         ...(this.#opts.limits ? { limits: this.#opts.limits } : {}),
         ...(this.#opts.onChanges ? { onChanges: this.#opts.onChanges } : {}),
+        ...(opts.allowImportedRewrite ? { allowImportedRewrite: true } : {}),
       },
       file,
     );
+    if (r.outcome === 'missing') {
+      // The file is not there (or not the file it was): it does not speak for its session's
+      // liveness, and the status the store now holds (`source_missing`) is not the cached one.
+      this.#held.add(file.path);
+      if (r.sessionId) this.#status.delete(r.sessionId);
+    }
     if (r.error && r.outcome === 'error') {
       this.#failed.add(file.path);
       this.#opts.onError?.(`${file.path}: ${r.error}`, file.path);
@@ -422,6 +654,16 @@ export class Coordinator {
       this.#status.set(r.sessionId, this.#statusFor(file));
     }
     return r;
+  }
+
+  /** The store changed the status of `cp`'s session behind the cache (it was marked missing). */
+  #forgetStatus(cp: FileCheckpoint): void {
+    const f = fileOfCheckpoint(cp);
+    try {
+      if (f) this.#status.delete(sessionIdForFile(f));
+    } catch {
+      // not a session file
+    }
   }
 
   /** Liveness of sessions whose files did not change (e.g. the CLI exited). */
@@ -454,12 +696,16 @@ export class Coordinator {
     const p = this.#enqueue(async () => {
       this.#queuedScan = null;
       await this.#refreshLive();
-      this.#codexFiles = null;
+      this.#copies = new Map();
       this.#validated = new Map();
       this.#held = new Set();
       const files = await this.#discover();
       const withTime = await Promise.all(
-        files.map(async (f) => ({ f, mtime: (await statFile(f.path))?.mtimeMs ?? 0 })),
+        files.map(async (f) => {
+          const st = await statFile(f.path, openOf(f));
+          if (!st) this.#held.add(f.path);
+          return { f, mtime: st?.mtimeMs ?? 0 };
+        }),
       );
       withTime.sort((a, b) => b.mtime - a.mtime);
       const results: FileTaskResult[] = [];
@@ -478,6 +724,11 @@ export class Coordinator {
         results.push(await this.#ingest(f));
         done++;
       }
+      const errors: string[] = [];
+      withTime.forEach(({ f }, i) => {
+        const r = results[i];
+        if (r?.outcome === 'error' && r.error) errors.push(`${f.path}: ${r.error}`);
+      });
       // No file is current any more: a crash in the phases below must not quarantine the last
       // file read (the ingest host quarantines `current`).
       this.#opts.onProgress?.({ phase: 'scan', filesDone: done, filesTotal: total });
@@ -487,7 +738,7 @@ export class Coordinator {
       // A held shorter copy does not speak for the session's liveness (it stays source_missing).
       await this.#syncStatuses(files.filter((f) => !this.#held.has(f.path)));
       this.#opts.onProgress?.({ phase: 'idle', filesDone: done, filesTotal: total });
-      return { files: total, results, archiveRebuilt };
+      return { files: total, results, archiveRebuilt, errors };
     });
     this.#queuedScan = p;
     return p;
@@ -497,9 +748,14 @@ export class Coordinator {
     const roots = [...this.#opts.roots.claudeCode, ...this.#opts.roots.codex];
     const files = await this.#opts.repo.listFiles({ status: ['active', 'idle', 'error'] });
     for (const f of files) {
-      if (present.has(f.path) || !roots.some((r) => f.path.startsWith(r))) continue;
-      if (await statFile(f.path)) continue;
+      if (present.has(f.path)) continue;
+      // A file outside the configured roots is left alone (its source may just be disabled),
+      // unless it was imported: then only its own path says whether it still exists.
+      if (!f.imported && !roots.some((r) => f.path.startsWith(r))) continue;
+      // Not there as the file it was (gone, or no longer a regular file at its own path).
+      if (await statFile(f.path, { exact: f.imported })) continue;
       await this.#opts.repo.markFileMissing(f.fileId);
+      this.#forgetStatus(f);
       this.#known.delete(f.path);
       this.#cache.delete(f.path);
     }
@@ -545,7 +801,9 @@ export class Coordinator {
         status: ['missing'],
         adapterVersionBelow: a.version,
       })) {
-        const f = classifyClaudePath(cp.rootPath, cp.path);
+        // A registration nothing was ever read from has nothing to rebuild.
+        if (cp.lastIngestAt === null) continue;
+        const f = cp.agent === 'claude-code' ? fileOfCheckpoint(cp) : null;
         try {
           if (f) stale.set(sessionIdForFile(f), a.version);
         } catch {
@@ -596,6 +854,149 @@ export class Coordinator {
     });
   }
 
+  /**
+   * Explicit import (design.md §5.4 step 8): the session files under `paths` (files, or
+   * directories walked for `.jsonl` / `.jsonl.zst`) are recognised by their content, registered
+   * under the agent's import source and ingested once through the normal pipeline. Later scans
+   * keep them for as long as their path exists; nothing watches them. Copy identity is the
+   * scan's: a file whose session another file already stands for is reported as `duplicate`.
+   */
+  importPaths(paths: readonly string[], agent?: AgentKind): Promise<ImportReport> {
+    return this.#enqueue(async () => {
+      const repo = this.#opts.repo;
+      const { files: candidates, skipped } = await collectImportFiles(paths);
+      const report: ImportFileResult[] = skipped.map((s) => ({
+        path: s.path,
+        status: 'skipped' as const,
+        detail: s.reason,
+      }));
+      const wanted: DiscoveredFile[] = [];
+      // Not registered until they are ingested: a copy of a session another file stands for
+      // is reported as a duplicate and leaves nothing behind.
+      const extra: DiscoveredFile[] = [];
+      const resolved = new Map<string, DiscoveredFile>();
+      for (const path of candidates) {
+        const cp = await repo.getFileCheckpoint(path);
+        // A root's file (registered, or found a little before the scan would): the scan's.
+        let file = cp ? (cp.imported ? null : fileOfCheckpoint(cp)) : this.#underRoot(path);
+        if (!file) {
+          const known = cp ? fileOfCheckpoint(cp) : null;
+          const st = cp && known ? await statFile(path, EXACT) : null;
+          if (cp && known && st) {
+            // Imported before: what the path holds now decides (it may be another session).
+            const now = await this.#reidentify(cp, known, st, { agent });
+            if ('reason' in now) {
+              report.push({ path, status: 'skipped', detail: now.reason });
+              continue;
+            }
+            file = now.file;
+            if (now.cp) resolved.set(path, file);
+            else extra.push(file);
+          } else {
+            const s = await sniffSessionFile(path, agent);
+            if ('reason' in s) {
+              report.push({ path, status: 'skipped', detail: s.reason });
+              continue;
+            }
+            file = s.file;
+            extra.push(file);
+          }
+        }
+        if (!this.#adapters.some((a) => a.matches(file))) {
+          report.push({ path, status: 'skipped', detail: 'no adapter reads this kind of file' });
+          continue;
+        }
+        wanted.push(file);
+      }
+      // The same discovery as a scan decides which file stands for each session.
+      await this.#refreshLive();
+      this.#copies = new Map();
+      this.#validated = new Map();
+      this.#held = new Set();
+      const byPath = new Map((await this.#discover(extra, resolved)).map((f) => [f.path, f]));
+      const done = new Map<string, FileTaskResult>();
+      let n = 0;
+      for (const w of wanted) {
+        const rep = this.#represented.get(w.path);
+        const target = byPath.get(rep ?? w.path);
+        const base = { path: w.path, agent: w.agent };
+        if (!target) {
+          report.push({ ...base, status: 'error', detail: 'disappeared during the import' });
+          continue;
+        }
+        let r = done.get(target.path);
+        if (!r && !this.#stopped) {
+          this.#known.set(target.path, target);
+          this.#opts.onProgress?.({
+            phase: 'scan',
+            filesDone: n,
+            filesTotal: wanted.length,
+            current: target.path,
+          });
+          // Named by the user: a rewritten imported file replaces its session.
+          r = await this.#ingest(target, { allowImportedRewrite: target.path === w.path });
+          done.set(target.path, r);
+        }
+        n++;
+        const id = r?.sessionId;
+        const withId = id ? { ...base, sessionId: id } : base;
+        if (!r) report.push({ ...base, status: 'error', detail: 'stopped before it was read' });
+        else if (r.outcome === 'error')
+          report.push({ ...withId, status: 'error', detail: r.error ?? 'failed' });
+        else if (rep !== undefined) report.push({ ...withId, status: 'duplicate', detail: rep });
+        else if (r.outcome === 'ingested' || r.outcome === 'rebuilt')
+          report.push({ ...withId, status: 'imported' });
+        else if (r.outcome === 'unchanged') report.push({ ...withId, status: 'unchanged' });
+        else report.push({ ...withId, status: 'skipped', detail: r.error ?? r.outcome });
+      }
+      // A file that was missing and is back unchanged wrote no batch: its session's status.
+      const read = [...done.keys()].map((p) => byPath.get(p)).filter((f) => f !== undefined);
+      await this.#syncStatuses(read.filter((f) => !this.#held.has(f.path)));
+      this.#opts.onProgress?.({ phase: 'idle', filesDone: n, filesTotal: wanted.length });
+      const count = (s: ImportFileResult['status']) => report.filter((x) => x.status === s).length;
+      return {
+        found: candidates.length,
+        imported: count('imported'),
+        unchanged: count('unchanged'),
+        duplicates: count('duplicate'),
+        skipped: count('skipped'),
+        errors: count('error'),
+        sessions: new Set(
+          report
+            .filter((x) => x.status === 'imported' || x.status === 'unchanged')
+            .map((x) => x.sessionId)
+            .filter(Boolean),
+        ).size,
+        files: report,
+      };
+    });
+  }
+
+  /** `path` as a session file of one of the configured roots, when it is one. */
+  #underRoot(path: string): DiscoveredFile | null {
+    for (const r of this.#opts.roots.claudeCode) {
+      const f = classifyClaudePath(r, path);
+      if (f && f.role !== 'subagent_meta') return f;
+    }
+    for (const r of this.#opts.roots.codex) {
+      const f = classifyCodexPath(r, path);
+      if (f) return f;
+    }
+    return null;
+  }
+
+  /**
+   * Runs the search backfill and the remask to the end (design.md §5.3). `start()` does this in
+   * the background; a one-shot scan or import (manual mode, `ingest --once`) waits for it.
+   */
+  settle(): Promise<void> {
+    return this.#enqueue(async () => {
+      while (!this.#stopped) {
+        if ((await this.#opts.repo.backfillSearchIndex(BACKFILL_SLICE)).done) break;
+      }
+    });
+  }
+
   /** Initial scan, then follow changes until `stop()`. */
   async start(): Promise<void> {
     this.#stopped = false;
@@ -627,4 +1028,11 @@ export class Coordinator {
     await this.#maintenance.stop();
     await this.#queue;
   }
+}
+
+/** An imported Claude subagent transcript that kept Claude's name has its `.meta.json` next to it. */
+async function withSubagentMeta(f: DiscoveredFile): Promise<DiscoveredFile> {
+  if (f.role !== 'subagent' || !SUB_RE.test(basename(f.path))) return f;
+  const meta = await readSubagentMeta(f.path, openOf(f));
+  return meta === undefined ? f : { ...f, meta };
 }

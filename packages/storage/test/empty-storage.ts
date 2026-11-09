@@ -25,6 +25,7 @@ export function createEmptyStorage(): Storage {
       derivedResetLoss: () => guard([]),
       readRawArchive: () => guard(null),
       markFileMissing: unsupported,
+      markFileReplaced: unsupported,
       setSessionStatus: unsupported,
       markFileSuperseded: unsupported,
       putRawChunk: unsupported,

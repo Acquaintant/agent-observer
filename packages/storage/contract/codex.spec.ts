@@ -12,7 +12,15 @@ import { compactionId, type SessionId, turnId } from '@agent-observer/model';
 import { expect, it } from 'vitest';
 import { remapFileIds } from '../src/golden';
 import type { ContractContext } from './context';
-import { dump, loadGolden, registerFiles, replay, repoRoot, sessionsOf } from './golden-data';
+import {
+  dump,
+  loadGolden,
+  recordStat,
+  registerFiles,
+  replay,
+  repoRoot,
+  sessionsOf,
+} from './golden-data';
 
 const CODEX = 'codex-subagent-compaction' as const;
 const PARENT = 'codex:01a15767-13f8-7172-b2bb-faba581deb17' as SessionId;
@@ -129,6 +137,8 @@ export function codexSpecs(ctx: ContractContext): void {
         nativeSessionId: '01a15767-13f8-7172-b2bb-faba581deb17',
       });
       await ctx.storage().ingest.markFileSuperseded(ref.fileId, moved.fileId);
+      // The scan that supersedes reads the new copy next and records its stat.
+      await recordStat(ctx.storage(), moved.fileId, zst);
       const after = await q.getTurnDetail(turnId(PARENT, turns.at(-1)?.seq ?? 0));
       const ref2 = after.steps[0]?.raw;
       expect(ref2).toMatchObject({ fileId: moved.fileId, offset: ref.offset, len: ref.len });

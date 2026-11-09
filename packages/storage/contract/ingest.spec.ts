@@ -1,6 +1,11 @@
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { claudeContextWindow, emptySessionStats, type SessionId } from '@agent-observer/model';
+import {
+  claudeContextWindow,
+  emptySessionStats,
+  importRootPath,
+  type SessionId,
+} from '@agent-observer/model';
 import { expect, it } from 'vitest';
 import { emptyBatch, type IngestBatch } from '../src/batch';
 import { NotFoundError, SourceMissingError } from '../src/errors';
@@ -88,6 +93,40 @@ export function ingestSpecs(ctx: ContractContext, fixtures = true): void {
     const b = await ctx.storage().ingest.ensureFile(reg);
     expect(b.fileId).toBe(a.fileId);
     expect(await ctx.storage().ingest.listFiles()).toHaveLength(1);
+  });
+
+  it("an imported file is registered under the agent's import source and can be listed apart", async () => {
+    const repo = ctx.storage().ingest;
+    const rooted = await repo.ensureFile({
+      agent: 'codex',
+      rootPath: '/contract/sessions',
+      path: '/contract/sessions/rollout-a-00000000-0000-4000-8000-00000000000a.jsonl',
+      role: 'main',
+      codec: 'none',
+    });
+    const imported = await repo.ensureFile({
+      agent: 'codex',
+      rootPath: importRootPath('codex'),
+      path: '/anywhere/else/thread.jsonl.zst',
+      role: 'main',
+      codec: 'zstd',
+      nativeSessionId: '00000000-0000-4000-8000-00000000000b',
+      imported: true,
+    });
+    expect(rooted.imported).toBe(false);
+    expect(imported).toMatchObject({
+      imported: true,
+      rootPath: 'import:codex',
+      agent: 'codex',
+      codec: 'zstd',
+      nativeSessionId: '00000000-0000-4000-8000-00000000000b',
+    });
+    const paths = async (f?: Parameters<typeof repo.listFiles>[0]) =>
+      (await repo.listFiles(f)).map((x) => x.path.split('/').pop());
+    expect(await paths({ imported: true })).toEqual(['thread.jsonl.zst']);
+    expect(await paths({ imported: false })).toHaveLength(1);
+    expect(await paths()).toHaveLength(2);
+    expect((await repo.getFileCheckpoint(imported.path))?.imported).toBe(true);
   });
 
   it('commitBatch stores the checkpoint in the same transaction as the derived rows', async () => {
@@ -312,6 +351,44 @@ export function ingestSpecs(ctx: ContractContext, fixtures = true): void {
       tailFp: old.tailFp,
       headHash: old.headHash,
     });
+  });
+
+  it('markFileSuperseded moves the raw archive to the new file with the checkpoint', async () => {
+    const repo = ctx.storage().ingest;
+    const reg = (name: string) => ({
+      agent: 'claude-code' as const,
+      rootPath: '/contract/root',
+      path: `/contract/root/p/${name}`,
+      role: 'main' as const,
+      codec: 'none' as const,
+      nativeSessionId: '00000000-0000-4000-8000-0000000000aa',
+    });
+    const a = await repo.ensureFile(reg('a.jsonl'));
+    const b = await repo.ensureFile(reg('b.jsonl'));
+    const data = new TextEncoder().encode('{"n":1}\n{"n":2}\n');
+    await repo.putRawChunk({
+      fileId: a.fileId,
+      startOffset: 0,
+      endOffset: data.length,
+      startLine: 0,
+      lineCount: 2,
+      data,
+    });
+    await repo.commitBatch(
+      emptyBatch({ fileId: a.fileId, committedOffset: data.length, committedLine: 2 }),
+    );
+    // Something left on the target from an earlier life must not survive the move.
+    await repo.putRawChunk({
+      fileId: b.fileId,
+      startOffset: 0,
+      endOffset: 4,
+      startLine: 0,
+      lineCount: 1,
+      data: new TextEncoder().encode('old\n'),
+    });
+    await repo.markFileSuperseded(a.fileId, b.fileId);
+    expect(await repo.readRawArchive(a.fileId)).toBeNull();
+    expect(await repo.readRawArchive(b.fileId)).toEqual(data);
   });
 
   // raw archive

@@ -1,11 +1,12 @@
 /**
  * Live updates (design.md §5.5, §7): one EventSource on `/api/stream`. `change` events
  * invalidate exactly the queries of the sessions they name (the list at most once a second),
- * `resync` invalidates everything, `progress` replaces the cached ingest progress. While the
+ * `resync` invalidates everything, `progress` replaces the cached ingest progress (and the
+ * ingest mode and requested job it carries). While the
  * stream is down the queries fall back to polling (`pollInterval()`); the browser reconnects on
  * its own and resumes from the last event id.
  */
-import type { StreamChange, TurnDetail } from '@agent-observer/model';
+import type { IngestJobState, IngestMode, StreamChange, TurnDetail } from '@agent-observer/model';
 import type { QueryClient } from '@tanstack/react-query';
 import { useEffect, useSyncExternalStore } from 'react';
 
@@ -35,8 +36,18 @@ export function useLiveConnected(): boolean {
   );
 }
 
+/** Refetches the raw-record queries that are showing an error. */
+export function retryFailedRaw(client: QueryClient): void {
+  client.invalidateQueries({
+    predicate: (q) => q.queryKey[0] === 'raw' && q.state.status === 'error',
+  });
+}
+
 /** Applies one `change` event to the query cache. */
 export function applyChange(client: QueryClient, change: StreamChange): void {
+  // A raw record that could not be shown (its source file had changed since the last import)
+  // may be readable now that ingest wrote something: ask again.
+  retryFailedRaw(client);
   for (const s of change.sessions) {
     const id = s.id;
     client.invalidateQueries({ queryKey: ['turns', id] });
@@ -110,14 +121,21 @@ export function useEventStream(client: QueryClient): void {
     });
     es.addEventListener('progress', (e) => {
       try {
-        const progress = JSON.parse((e as MessageEvent<string>).data) as unknown;
+        // The event also carries the ingest mode and the requested job (design.md §5.5).
+        const progress = JSON.parse((e as MessageEvent<string>).data) as {
+          phase?: string;
+          mode?: IngestMode;
+          job?: IngestJobState | null;
+        } | null;
         client.setQueryData(['status', 'progress'], (old: object | undefined) => ({
           ok: true,
           ...old,
+          ...(progress?.mode ? { ingestMode: progress.mode } : {}),
+          ...(progress && 'job' in progress ? { job: progress.job } : {}),
           ingest: { ...(old as { ingest?: object } | undefined)?.ingest, progress },
         }));
         // An import pass finished: its sessions are in the list now.
-        if ((progress as { phase?: string } | null)?.phase === 'idle') refreshList();
+        if (progress?.phase === 'idle') refreshList();
       } catch {
         // ignore
       }

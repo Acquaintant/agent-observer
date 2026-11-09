@@ -23,6 +23,7 @@
   },
   "dependencies": {
     "@agent-observer/model": "workspace:*",
+    "@agent-observer/source": "workspace:*",
     "@agent-observer/storage": "workspace:*",
     "kysely": "0.29.8"
   }

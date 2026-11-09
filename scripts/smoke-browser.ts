@@ -5,7 +5,7 @@
  * Starts `agent-observer serve` on a temp home whose projects / sessions roots hold copies of
  * `fixtures/`, on a free port (never 3090), then drives headless Chrome over the DevTools
  * protocol (no Playwright download; Node's built-in WebSocket): open the session list, a
- * session, its compaction detail, and run a search.
+ * session, its compaction detail, run a search, and click 立即扫描 once.
  *
  * Browser: `$CHROME` when set; else a separate bundle when one is installed (chrome-headless-shell
  * on PATH, Chrome for Testing in /Applications, or either in the puppeteer / playwright caches;
@@ -414,6 +414,24 @@ async function main(): Promise<void> {
       await page.eval(`document.querySelector('section li a').click()`);
       await page.waitFor(`location.hash.startsWith('#/session/')`, 'jump from a hit');
       check(true, 'a search hit opens its session');
+
+      // 5. scan now (design.md §5.4 step 8): the header button, then its result
+      const scanButton = `[...document.querySelectorAll('header button')].find((b) => /立即扫描|扫描中/.test(b.textContent))`;
+      await page.waitFor(`${scanButton}?.textContent === '立即扫描'`, 'the scan button');
+      await page.eval(`${scanButton}.click()`);
+      const result = await page.waitFor<string>(
+        `(() => { const s = [...document.querySelectorAll('header [role="status"]')].find((x) => x.textContent.startsWith('已导入')); return s && !${scanButton}.disabled ? s.textContent : null; })()`,
+        'the scan result',
+      );
+      check(/^已导入 0 · 未变 \d+ · 错误 0$/.test(result), `scan now: ${result}`);
+      const st = (await (await fetch(`${base}/api/status`)).json()) as {
+        ingestMode: string;
+        job: { kind: string; state: string } | null;
+      };
+      check(
+        st.ingestMode === 'live' && st.job?.kind === 'scan' && st.job.state === 'done',
+        `status reports the mode (${st.ingestMode}) and the finished scan`,
+      );
     } finally {
       page.close();
     }

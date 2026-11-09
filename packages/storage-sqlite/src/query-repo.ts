@@ -1,7 +1,4 @@
 /** Read side (design.md §5.1, §6). Returns previews only; blob bodies go through BlobStore. */
-import { createReadStream } from 'node:fs';
-import { open } from 'node:fs/promises';
-import { createZstdDecompress } from 'node:zlib';
 import {
   type BlobRef,
   type Change,
@@ -33,12 +30,14 @@ import {
   type TurnDetail,
   type TurnId,
 } from '@agent-observer/model';
+import { readSourceSlice, SOURCE_CHANGED } from '@agent-observer/source';
 import {
   InvalidArgumentError,
   NotFoundError,
   type QueryRepository,
   RESYNC,
   type Resync,
+  SourceChangedError,
 } from '@agent-observer/storage';
 import { type Kysely, sql } from 'kysely';
 import { bytesToHex, decode, hexToBytes } from './codec';
@@ -64,10 +63,30 @@ type Db = Kysely<Database>;
 
 const MAX_PAGE = 500;
 
-function lineText(bytes: Uint8Array): string {
-  let end = bytes.length;
-  while (end > 0 && (bytes[end - 1] === 0x0a || bytes[end - 1] === 0x0d)) end--;
-  return new TextDecoder().decode(bytes.subarray(0, end));
+const NL = 0x0a;
+const CR = 0x0d;
+
+/**
+ * The record at `[start, start + len)` of `bytes`, when that range is exactly one line: it
+ * starts where a line starts (`atLineStart`: `bytes` itself starts at one), holds no line
+ * break, and is followed by the line's terminator. Anything else — a range inside a line,
+ * across lines, or past what `bytes` holds — is null (design.md §6: `/api/raw` serves records,
+ * not byte ranges).
+ */
+function recordAt(
+  bytes: Uint8Array,
+  start: number,
+  len: number,
+  atLineStart: boolean,
+): string | null {
+  const end = start + len;
+  if (start < 0 || len <= 0 || end >= bytes.length) return null;
+  if (start === 0 ? !atLineStart : bytes[start - 1] !== NL) return null;
+  const after = bytes[end];
+  if (after !== NL && !(after === CR && bytes[end + 1] === NL)) return null;
+  const line = bytes.subarray(start, end);
+  if (line.includes(NL)) return null;
+  return new TextDecoder().decode(line);
 }
 
 function isJsonLine(text: string): boolean {
@@ -77,57 +96,6 @@ function isJsonLine(text: string): boolean {
   } catch {
     return false;
   }
-}
-
-async function readSlice(path: string, offset: number, len: number): Promise<Uint8Array | null> {
-  try {
-    const fh = await open(path, 'r');
-    try {
-      const buf = new Uint8Array(len);
-      const { bytesRead } = await fh.read(buf, 0, len, offset);
-      return bytesRead === len ? buf : null;
-    } finally {
-      await fh.close();
-    }
-  } catch {
-    return null;
-  }
-}
-
-/**
- * `len` bytes at decompressed `offset` of a `.zst` source file (Codex). Streams and stops once
- * the range is decoded, so only the prefix up to the line is decompressed.
- */
-async function readZstdSlice(
-  path: string,
-  offset: number,
-  len: number,
-): Promise<Uint8Array | null> {
-  const end = offset + len;
-  const out = new Uint8Array(len);
-  let pos = 0;
-  let got = 0;
-  const input = createReadStream(path);
-  const z = createZstdDecompress();
-  try {
-    input.pipe(z);
-    for await (const chunk of z as AsyncIterable<Buffer>) {
-      const from = Math.max(offset, pos);
-      const to = Math.min(end, pos + chunk.length);
-      if (to > from) {
-        out.set(chunk.subarray(from - pos, to - pos), from - offset);
-        got += to - from;
-      }
-      pos += chunk.length;
-      if (pos >= end) break;
-    }
-  } catch {
-    return null;
-  } finally {
-    input.destroy();
-    z.destroy();
-  }
-  return got === len ? out : null;
 }
 
 interface ItemFilter {
@@ -734,24 +702,52 @@ export class SqliteQueryRepository implements QueryRepository {
     return out;
   }
 
+  /**
+   * One ingested record, never an arbitrary byte range (design.md §6).
+   *
+   * The raw archive is asked first (Claude sources): it holds the ingested bytes themselves,
+   * so the source file is not opened at all, and the range must be exactly one of its lines.
+   *
+   * Without an archive (Codex, or a pruned session) the record is read back from the source
+   * file, and only when the range is a raw ref some row of the file's sessions carries (same
+   * offset and length), inside what was committed, and the file is registered as present.
+   * Then (`readSourceSlice`: a regular file, no link followed, the checkpoint's inode):
+   *  - a file under a configured root must still be at least as long as what was committed.
+   *    The agent appends to it between scans, and that must not hide records already read. A
+   *    root file rewritten in place can then serve its own new bytes at a known ref (as before
+   *    this rule existed), until the next scan rebuilds the session;
+   *  - an imported file must be exactly as the checkpoint saw it (size, mtime, ctime): nothing
+   *    follows it, so after any change it serves nothing until the next scan or import.
+   * A file that is there but fails this is a `SourceChangedError` (the API's 409), so the
+   * reader can be told why and when it will work again; anything else is null.
+   */
   async getRaw(ref: RawRef): Promise<string | null> {
-    if (ref.len <= 0 || ref.offset < 0) return null;
+    if (
+      !Number.isSafeInteger(ref.fileId) ||
+      !Number.isSafeInteger(ref.offset) ||
+      !Number.isSafeInteger(ref.len) ||
+      ref.len <= 0 ||
+      ref.offset < 0
+    )
+      return null;
     const file = await this.#db
       .selectFrom('files')
-      .select(['path', 'codec'])
-      .where('id', '=', ref.fileId)
+      .innerJoin('sources', 'sources.id', 'files.source_id')
+      .select([
+        'files.path',
+        'files.codec',
+        'files.status',
+        'files.dev',
+        'files.ino',
+        'files.size',
+        'files.mtime_ms',
+        'files.ctime_ms',
+        'files.committed_offset',
+        'sources.origin',
+      ])
+      .where('files.id', '=', ref.fileId)
       .executeTakeFirst();
     if (!file) return null;
-    if (file.codec === 'none' || file.codec === 'zstd') {
-      const bytes =
-        file.codec === 'zstd'
-          ? await readZstdSlice(file.path, ref.offset, ref.len)
-          : await readSlice(file.path, ref.offset, ref.len);
-      if (bytes) {
-        const text = lineText(bytes);
-        if (isJsonLine(text)) return text;
-      }
-    }
     const chunk = await this.#db
       .selectFrom('raw_chunks')
       .select(['start_offset', 'end_offset', 'codec', 'data'])
@@ -760,10 +756,65 @@ export class SqliteQueryRepository implements QueryRepository {
       .where('end_offset', '>=', ref.offset + ref.len)
       .orderBy('start_offset', 'desc')
       .executeTakeFirst();
-    if (!chunk) return null;
-    const data = decode(chunk.codec, chunk.data);
-    const start = ref.offset - chunk.start_offset;
-    return lineText(data.subarray(start, start + ref.len));
+    if (chunk) {
+      // A chunk holds whole lines and starts at one.
+      const data = decode(chunk.codec, chunk.data);
+      return recordAt(data, ref.offset - chunk.start_offset, ref.len, true);
+    }
+    // `missing`: the path does not hold the file any more (it may hold something else, whose
+    // stat a refusing scan recorded); `superseded`: its refs moved to the surviving copy.
+    if (file.status !== 'active' && file.status !== 'idle') return null;
+    if (ref.offset + ref.len >= file.committed_offset) return null;
+    if (!(await this.#knownRawRef(ref))) return null;
+    const imported = file.origin === 'import';
+    // Registered, but ingest has not recorded what it looks like yet (a copy that just took
+    // the checkpoint over): not known to be the file the ref was read from.
+    if (file.dev === null || file.ino === null || (imported && file.mtime_ms === null))
+      throw new SourceChangedError();
+    // One byte before (the previous line's end) and two after (this line's terminator).
+    const from = Math.max(0, ref.offset - 1);
+    const bytes = await readSourceSlice(file.path, {
+      codec: file.codec === 'zstd' ? 'zstd' : 'none',
+      offset: from,
+      len: ref.offset - from + ref.len + 2,
+      dev: file.dev,
+      ino: file.ino,
+      exact: imported,
+      ...(imported
+        ? { same: { size: file.size, mtimeMs: file.mtime_ms ?? -1, ctimeMs: file.ctime_ms } }
+        : { minSize: file.committed_offset }),
+    });
+    if (bytes === null) return null;
+    if (bytes === SOURCE_CHANGED) throw new SourceChangedError();
+    // A stored ref is one line. When the bytes there are not one any more, the file was
+    // rewritten since: nothing leaves.
+    const text = recordAt(bytes, ref.offset - from, ref.len, from === 0);
+    if (text === null || !isJsonLine(text)) throw new SourceChangedError();
+    return text;
+  }
+
+  /**
+   * Whether some derived row carries exactly this raw ref. Looked up among the rows of the
+   * sessions the file belongs to (indexed by session), not by scanning every table.
+   */
+  async #knownRawRef(ref: RawRef): Promise<boolean> {
+    const at = sql`raw_file_id = ${ref.fileId} AND raw_offset = ${ref.offset} AND raw_len = ${ref.len}`;
+    const mine = sql`session_id IN (SELECT session_id FROM session_files WHERE file_id = ${ref.fileId})`;
+    const r = await sql<{ hit: number }>`
+      SELECT 1 AS hit WHERE
+        EXISTS (SELECT 1 FROM context_items WHERE ${at})
+        OR EXISTS (SELECT 1 FROM steps WHERE ${mine} AND ${at})
+        OR EXISTS (SELECT 1 FROM turns WHERE ${mine} AND ${at})
+        OR EXISTS (SELECT 1 FROM tool_calls WHERE ${mine} AND ${at})
+        OR EXISTS (SELECT 1 FROM tool_calls WHERE ${mine} AND raw_file_id = ${ref.fileId}
+                   AND result_raw_offset = ${ref.offset} AND result_raw_len = ${ref.len})
+        OR EXISTS (SELECT 1 FROM content_blocks WHERE ${mine} AND ${at})
+        OR EXISTS (SELECT 1 FROM hook_runs WHERE ${mine} AND ${at})
+        OR EXISTS (SELECT 1 FROM compactions WHERE ${mine} AND ${at})
+        OR EXISTS (SELECT 1 FROM sessions
+                   WHERE id IN (SELECT session_id FROM session_files WHERE file_id = ${ref.fileId})
+                   AND ${at})`.execute(this.#db);
+    return r.rows.length > 0;
   }
 
   async privateValues(): Promise<string[]> {

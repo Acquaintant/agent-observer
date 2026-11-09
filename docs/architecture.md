@@ -52,7 +52,7 @@
 - `adapter-*` 只依赖 `model`，不碰文件系统和数据库：输入是一行行的 `RawRecord`，输出是 `ObsEvent`，所以可以纯用 fixture 测试。
 - `source` 只依赖 `model`，不知道记录内容的含义。
 - `ingest` 依赖 `model`、`source`、`adapter-*` 和 `storage`（接口），**不依赖任何具体的存储实现**。
-- `storage-sqlite` 只依赖 `model` 和 `storage`。
+- `storage-sqlite` 依赖 `model`、`storage`，以及 `source`——只为一件事：查看原始记录（`getRaw`）要回源文件读，而打开源文件只有 `source/open.ts` 这一个入口（下面 §3.2），存储实现不自己 `open`。图里没有画这条线。
 - `server` 依赖 `model`、`source`（默认根目录、清理提醒）、`storage`、`storage-sqlite` 和 `ingest`；只有 `server` 知道用的是哪个存储实现。
 - `web` 只从 `model` 引入类型和纯函数（例如 `decodeContentFlags`），通过 HTTP 和后端通信。
 
@@ -63,14 +63,14 @@
 ```
 src/
   ids.ts            会话 ID 的构造和解析：claude:<uuid>、codex:<uuid>、claude:<uuid>/agent-<id>
-  raw.ts            RawRecord、RawRef、DiscoveredFile
+  raw.ts            RawRecord、RawRef、DiscoveredFile（imported：手动导入的文件）、importRootPath（导入来源的 root_path）
   adapter.ts        Adapter、Parser、ParseContext 接口（适配器实现，ingest 消费）
   events.ts         ObsEvent 可辨识联合类型（按 type 区分）
   entities.ts       Session、Turn、Step、ContentBlock、ToolCall、HookRun、Compaction、ContextItem、RequestHeader
   usage.ts          Usage 和 token 的合并、求和工具函数
   context-window.ts Claude 模型 ID → 上下文窗口大小的表（[1m] 后缀、观测值超过 200K 按 1M；design §7）
   privacy.ts        账号字段、redactValues / maskEdges（截断切开的值）、CUT_LENGTHS（design §6）
-  api.ts            server 与 web 共用的接口响应类型
+  api.ts            server 与 web 共用的接口响应类型（含 IngestMode、IngestJobState、ScanSummary、ImportReport）
   index.ts
 ```
 
@@ -88,6 +88,12 @@ src/
   fingerprint.ts    head_hash、tail_fp 的计算（文件和内存字节两种）
   identity.ts       判断文件是被追加还是被改写；Codex 同一线程的多份副本（.jsonl / .zst / archived）排序选主副本
                     （pickCodexPrimaries：最长优先，live 且更新的 .jsonl 最先；candidates 是解码失败时的后备顺序）
+  import.ts         手动导入（design §5.4 第 8 步）：collectImportFiles 把给的路径变成 .jsonl / .jsonl.zst 普通文件的列表
+                    （按真实目标判断、目录里的符号链接不跟、别的文件不打开）；sniffSessionFile 读文件开头，按内容识别 agent 和会话
+  open.ts           打开源文件的唯一入口（design §6）：lstat 必须是普通文件，用 O_NOFOLLOW | O_NONBLOCK 打开，fstat 再确认
+                    是同一个普通文件；导入的文件（exact）还要求路径仍是它自己的 realpath。reader / zstd / fingerprint / identity /
+                    import / discover（.meta.json）和 storage-sqlite 的 getRaw（readSourceSlice：必须是检查点里的 dev / ino；根目录下的文件另要求不短于已提交偏移，导入的文件要求大小 / mtime / ctime 完全一致）都走它；
+                    通不过的文件按“已不存在”处理，从不读取
   liveness.ts       live 判断：Claude 看 ~/.claude/sessions/<pid>.json 和进程是否存在，Codex 看修改时间（.jsonl 5 分钟内；.zst 已结束）
 ```
 
@@ -188,6 +194,7 @@ src/
     0010_search_bodies.ts    search_bodies（每个文档的 hash，正文不能从行得到时存正文；替换 search_doc_sigs），重新补索引
     0011_fk_indexes.ts       剩下几个外键列的部分索引（tool_calls.output_block_id、compactions.summary_block_id、context_items.block_id 等；删内容块时的外键检查不再全表扫描）
     0012_stub_status.ts      只改数据：旧版本写成 ended 的占位会话行（adapter_version 0、没有文件关联）改为 source_missing
+    0013_source_origin.ts    sources.origin（root / import）：手动导入的文件挂在每个 agent 的导入来源下（design §5.4 第 8 步）
   schema.ts             Kysely 的数据库类型定义（表 → 列类型）
   ingest-repo.ts        IngestRepository 实现：commitBatch 在 BEGIN IMMEDIATE 事务里执行；raw_chunks 写入；
                         readRawArchive（从 0 连续覆盖时按存档本身的范围拼出原文）
@@ -212,8 +219,11 @@ test/
 
 ```
 src/
-  coordinator.ts    跑在 worker 里的总控：收到 FileChanged → 读取 → 解析 → 组装 → 写入
+  coordinator.ts    跑在 worker 里的总控：收到 FileChanged → 读取 → 解析 → 组装 → 写入；
+                    每次扫描把登记过的导入文件和根目录下发现的文件放在一起选出每个会话的代表文件（Codex 按线程归组；
+                    Claude 只在有导入文件参与时），importPaths（手动导入）、settle（把补索引和重新脱敏做完，一次性任务用）
   file-task.ts      处理单个文件：取检查点、判断身份变化、从 resume_offset 读到末尾；
+                    fileOfCheckpoint：从登记的文件行还原 DiscoveredFile（根目录下的按路径分类，导入的按登记的字段）；
                     rebuildFromArchive：源文件已删除时从 raw_chunks 重建会话（design §5.4.6；重放写 adapter_version 0 直到最后一批，崩溃后下次启动重来）
   assembler.ts      ObsEvent → 实体：维护当前的 turn / step，分配 seq，配对 tool_call 和 tool_result
   context-model.ts  维护 context_items：每一步新增了哪些内容；遇到压缩时标记被移出的内容，epoch 加 1，
@@ -223,22 +233,29 @@ src/
   blobs.ts          大块内容进 blob 的规则（> 2 KiB 存 blob、行里留 512 字符预览）和 PendingBlob 的组装
   retention.ts      Maintenance：启动后分片补全文索引并重新脱敏（账号值变化时 kick 重新开始）、按 intervalHours 定时清理（都排进 coordinator 的写队列）
                     （adapter_version 落后时的逐个会话重建、启动时对 missing 文件的存档重建、首次导入进度都在 coordinator.ts / file-task.ts 里）
-  worker.ts         worker_thread 入口：和主线程之间用带类型的消息通信；coalesceChanges 把 50 ms 内的 changes 合并成一条
+  worker.ts         worker_thread 入口：和主线程之间用带类型的消息通信；coalesceChanges 把 50 ms 内的 changes 合并成一条；
+                    runIngestJob：一次扫描或一次导入（IngestJob），worker、线程内回退和 once.ts 共用
 ```
 
 ### 3.7 `packages/server`
 
 ```
 src/
-  app.ts            Hono 应用：所有路由、错误映射、Host 头检查（防 DNS rebinding）
-  serve.ts          startServer：迁移、只读连接、写锁、起 ingest-host、只监听 127.0.0.1
+  app.ts            Hono 应用：所有路由、错误映射、Host 头检查（防 DNS rebinding）；POST /api/ingest/* 这几个会让 server 做事的
+                    路由和它们的防护（只收带自定义头的同源 JSON POST，不发任何 CORS 头；design §6）
+  serve.ts          startServer：迁移、只读连接、按导入模式拿写锁、起 ingest-host 和 ingest-control、只监听 127.0.0.1
   config.ts         读取 ~/.agent-observer/config.json（用 zod 校验），合并命令行参数
   storage.ts        根据配置创建存储实现（v1 只有 sqlite）
   ingest-host.ts    启动 ingest worker（或在主线程内运行；堆上限 384/32 MB），崩溃后带退避重启，转发 ChangeSet；
-                    内存不足或连续两次崩在同一文件时隔离该文件（design.md §5.4）
+                    内存不足或连续两次崩在同一文件时隔离该文件（design.md §5.4）；一个 host 活到 server 退出，
+                    start({ follow }) / stop() 可反复调用：follow 是实时模式，不 follow 时只做 job() 交给它的扫描 / 导入
+  server-token.ts   导入令牌：serve 启动时在数据库目录下原子地写 server.token（随机 32 字节、0600，每次启动换新，正常退出时删除）；
+                    POST /api/ingest/import 要求它（常数时间比较），CLI 转交导入时读它（design §6）
+  ingest-control.ts IngestControl：导入模式（live / manual）、运行中切换、被要求的扫描 / 导入（一次一个）；
+                    manual 下每个任务拿写锁 → 开写入方 → 做完并 settle → 关 → 放锁（design §5.4 第 8 步）
   ingest-worker.ts  worker_thread 入口（构建为 dist/ingest-worker.mjs）
   writer-lock.ts    单写者锁文件（见 §4）
-  once.ts           ingest --once、rebuild、prune [--dry-run]
+  once.ts           ingest --once、import（写锁被运行中的 serve 占着时转给它）、rebuild、prune [--dry-run]
   doctor.ts         doctor 检查（含无法从存档重建的会话、清理提醒、保留策略的 dry run）
   sse.ts            EventHub：收到通知后读 change_log、按会话折叠成 change 事件、Last-Event-ID 补发、resync、心跳、进度
   cleanup.ts        Claude 清理提醒：只读 settings.json 的 cleanupPeriodDays，算出即将 / 已经失去源文件的会话
@@ -261,12 +278,14 @@ src/
     SessionList.tsx 会话列表、过滤
     SearchPage.tsx  全文检索结果（按会话分组、跳到步）
     SessionView.tsx 会话视图（三块布局）、被清理会话的说明
-  App.tsx           顶栏：搜索框、实时状态、导入进度、清理提醒横幅
+  App.tsx           顶栏：搜索框、导入控制、导入进度、清理提醒横幅
   components/       （平铺的文件，不分子目录）
     ContextCurve.tsx  上下文曲线：SVG 折线、压缩处的陡降标记、悬停十字线和提示、点击 / 刷选跳到该步、表格视图
     curve-geometry.ts 曲线的纯几何计算（有单元测试）
     Ledger.tsx  ledger-rows.ts  记录列表：Turn、Step、ToolCall、Compaction、HeaderChange 行（虚拟滚动）；
                       被选中压缩遮蔽的步淡化显示；跳转时滚动到目标行；live 会话顶上的“跟随最新”开关
+    IngestControls.tsx 顶栏的导入控制：实时状态（● live / ○ polling / 手动）、实时 / 手动开关、立即扫描按钮（进度、结果）；
+                      IngestNotice：顶栏下面可关闭的横幅，完整显示请求被拒绝或任务失败的原因
     follow.ts         “跟随最新”：localStorage 偏好（try/catch，存储不可用时默认打开）、手动向上滚动时关掉的判断
     Inspector.tsx     详情面板：内容、usage、请求快照、"第 N 步的上下文"、原始 JSON
     ContextView.tsx   上下文条目列表、压缩详情的四个标签页（触发 / 被压掉的内容 / 摘要 / 前后对比）、HeaderDiff
@@ -281,8 +300,11 @@ src/
 ```
 src/
   cli.ts            run(argv, io)：参数解析和各命令（测试在进程里调用）；main.ts 是可执行文件的包装
-  main.ts           agent-observer [serve] [--port 3090] [--db <path>] [--no-open]
-                    agent-observer ingest --once     只导入不起服务（调试用）
+  main.ts           agent-observer [serve] [--port 3090] [--db <path>] [--no-open] [--manual]
+                                                     --manual：手动模式，不监视、空闲时不持有写锁（--no-ingest 是它的旧名字）
+                    agent-observer ingest --once     只导入不起服务（也是手动模式下从另一个终端触发扫描的办法）
+                    agent-observer import <路径>... [--agent claude-code|codex]
+                                                     导入任意位置的 .jsonl / .jsonl.zst（目录会向下找）；serve 占着写锁时转给它
                     agent-observer rebuild [<session>] [--reset-derived]（强制重置派生层，先报告会丢掉的会话数）
                     agent-observer prune [--dry-run]  按保留策略清理（真正执行时拿写锁）
                     agent-observer doctor            检查根目录、数据库、Node 版本、清理期限
@@ -309,12 +331,13 @@ src/
    ~/.claude、~/.codex                 ~/.agent-observer/observer.db
 ```
 
-- **单写者**：只有 worker 写数据库，不会出现锁竞争；WAL 让主线程的读不被写阻塞。进程之间也只允许一个写者：`serve`（开着导入时）、`ingest --once`、`rebuild` 启动时在数据库旁边创建 `<db>.writer.lock`（内容是 pid，权限 0600），退出时删除。创建方式是先把 pid 写进一个唯一的临时文件，再 `link` 到锁文件名（已存在则失败），所以锁文件从不为空。锁已存在且对应进程还活着时，第二个写者拒绝启动并提示"another agent-observer process (pid N) is writing to <db>"。进程已不存在的旧锁只能由持有第二把短暂的互斥锁 `<db>.writer.lock.takeover`（同样用 link 创建）的进程删除，它在持有期间重新读取一次锁的内容，所以期间别人新建的活锁不会被误删；删掉后所有竞争者重新 link，只有一个成功。为空或读不懂的锁在 5 秒内视为被持有；内容是本进程 pid、但不是本进程拿到的锁（崩溃后 pid 被复用，例如容器里的 PID 1）视为旧锁；拒绝时的提示里带锁文件路径；崩溃留下的 takeover 文件超过 5 秒后被清掉。`serve --no-ingest` 只读：只在启动时为建表 / 迁移短暂拿一下锁，迁移完立即释放；锁被别的写者持有时跳过迁移（那个写者已经迁移过），schema 过旧时由只读检查拒绝启动。
+- **导入模式**（design.md §5.4 第 8 步）：上图是 `live` 模式。`manual` 模式下没有常驻的 worker，也不持有写锁；被要求扫描或导入时（`POST /api/ingest/scan`、`/api/ingest/import`）由 `ingest-control` 拿写锁、起同一个 worker（只是不发 `start`，所以不监视、不轮询、不做后台任务）、发一条 `job`、等它做完并把补索引做完、停掉 worker、放锁。`POST /api/ingest/mode` 在两种模式间切换（不持久化）。
+- **单写者**：只有 worker 写数据库，不会出现锁竞争；WAL 让主线程的读不被写阻塞。进程之间也只允许一个写者：`serve`（`live` 模式下一直持有；`manual` 模式下只在任务进行时）、`ingest --once`、`import`、`rebuild` 启动时在数据库旁边创建 `<db>.writer.lock`（内容是 pid，权限 0600），退出时删除。创建方式是先把 pid 写进一个唯一的临时文件，再 `link` 到锁文件名（已存在则失败），所以锁文件从不为空。锁已存在且对应进程还活着时，第二个写者拒绝启动并提示"another agent-observer process (pid N) is writing to <db>"。进程已不存在的旧锁只能由持有第二把短暂的互斥锁 `<db>.writer.lock.takeover`（同样用 link 创建）的进程删除，它在持有期间重新读取一次锁的内容，所以期间别人新建的活锁不会被误删；删掉后所有竞争者重新 link，只有一个成功。为空或读不懂的锁在 5 秒内视为被持有；内容是本进程 pid、但不是本进程拿到的锁（崩溃后 pid 被复用，例如容器里的 PID 1）视为旧锁；拒绝时的提示里带锁文件路径；崩溃留下的 takeover 文件超过 5 秒后被清掉。`serve --manual`（旧名 `--no-ingest`）即手动模式：启动时只为建表 / 迁移短暂拿一下锁，迁移完立即释放；锁被别的写者持有时跳过迁移（那个写者已经迁移过），schema 过旧时由只读检查拒绝启动；之后每次被要求扫描或导入时再拿锁，做完就放。ingest-host 的崩溃重启定时器属于它所在的那次 `start()`：`stop()` 和下一次 `start()` 都会取消它（另有代数检查），手动模式的一次性写入方崩溃后不重启——否则崩溃后切换模式会出现两个写入方，或一个没有锁的写入方。
 - **worker 崩溃**：ingest-host 自动重启它，退避从 1 秒起每次翻倍、最多 30 秒；worker 正常运行满 60 秒后退避清零。因为检查点和数据在同一个事务里，重启后从上一个检查点继续。
 - **线程内回退**：找不到构建好的 worker 入口（`dist/ingest-worker.mjs`，例如直接从 TypeScript 源码运行测试）时，coordinator 在主线程里运行，行为相同。
 - **主线程和 worker 之间的消息**（带类型，定义在 `packages/ingest/src/worker.ts`）：
-  - 主线程 → worker：`start`、`scan`、`rebuild(sessionId)`、`prune(id, policy)`、`stop`、`private-values(values)`（server 的账号值，用来在建索引时脱敏；收到 `ready` 后先于 `start` 发送，worker 重启后重发，值变化时再发；只在 worker 内存里，从不落盘，见 design.md §5.3）
-  - worker → 主线程：`ready`、`changes(ChangeSet，50 ms 合并、changes 为空)`、`progress`、`backfill(indexed, done)`、`pruned(id?, report | error)`、`error`、`stopped`
+  - 主线程 → worker：`start`（实时模式：首次扫描后监视和轮询；手动模式下不发）、`scan`、`job(id, IngestJob)`（一次扫描或一次导入，`settle` 时做完补索引再回答）、`rebuild(sessionId)`、`prune(id, policy)`、`stop`、`private-values(values)`（server 的账号值，用来在建索引时脱敏；收到 `ready` 后先于 `start` 发送，worker 重启后重发，值变化时再发；只在 worker 内存里，从不落盘，见 design.md §5.3）
+  - worker → 主线程：`ready`、`changes(ChangeSet，50 ms 合并、changes 为空)`、`progress`、`backfill(indexed, done)`、`pruned(id?, report | error)`、`job-done(id, result | error)`（先把这次任务的 changes 发完）、`error`、`stopped`
 
 ## 5. 关键流程
 
@@ -351,7 +374,7 @@ src/
     "auto": false,
     "intervalHours": 6
   },
-  "ingest": { "pollIntervalMs": 3000 },
+  "ingest": { "pollIntervalMs": 3000, "mode": "live" },
   "privacy": { "extraValues": [], "claudeJsonPath": "~/.claude.json" }
 }
 ```
@@ -359,6 +382,8 @@ src/
 `privacy.extraValues`：额外要在所有 API 输出里替换的账号值（例如在提示词里写过的邮箱），只在 server 内存里用，不入库、不经 API 返回，`doctor` 只显示条数（design.md §6）。Codex 的登录邮箱不会被自动识别，需要时写在这里。
 
 `privacy.claudeJsonPath`：Claude 账号来源读取的文件，默认 `~/.claude.json`；只取 `oauthAccount` 的邮箱、账号 uuid 和组织 uuid，只在内存里用。`~/.codex/auth.json` 存的是 token，任何代码都不读它。
+
+`ingest.mode`：`live`（默认，`serve` 监视根目录并持有写锁）或 `manual`（不监视、空闲时不持有写锁，点页面上的“立即扫描”或在另一个终端运行 `ingest --once` 时才导入；design.md §5.4 第 8 步）。`serve --manual` 覆盖配置；页面上的开关和 `POST /api/ingest/mode` 只改这次运行，不写回配置。`manual` 下不做定时清理（`retention.auto`）。
 
 `retention`：保留策略（design.md §5.6）。`agents` 按 agent 覆盖天数；`maxDbBytes` 至少 16 MiB；`auto` 默认 false，`true` 时 `serve` 每 `intervalHours` 在写队列里清理一次（否则只能手动 `prune`，界面和 doctor 会提示可释放的空间）；`intervalHours` 为 0.25–720。未知字段报错。
 
@@ -400,12 +425,12 @@ src/
 | 层 | 测试方式 |
 |---|---|
 | adapter | 用 fixture 做快照测试：输入一个脱敏后的会话，断言输出的 ObsEvent 序列。另有针对每种记录类型的小用例 |
-| source | 在临时目录里模拟追加、半行写入、改写、迁移成 `.zst`、文件删除 |
+| source | 在临时目录里模拟追加、半行写入、改写、迁移成 `.zst`、文件删除；手动导入（`import.test.ts`）：只收 `.jsonl` / `.jsonl.zst` 普通文件、目录里的符号链接不跟、名字像会话文件却指向别处的链接被拒绝、文件数和深度上限；按内容识别 Codex / Claude 主会话 / 子 agent，认不出来时的固定原因；`open.test.ts`：每个读取函数对符号链接、FIFO、目录、不存在的路径都拒绝且不挂起，`exact` 下父目录被换成链接也拒绝，`readSourceSlice` 只读检查点记录的那个 inode |
 | ingest | 用内存 SQLite 跑端到端：导入 fixture → 断言实体树；分多次追加后的结果必须和一次性导入完全一致（幂等性） |
 | storage | 契约测试，任何实现都跑同一套 |
-| server | 用 Hono 的 `app.request()` 直接测路由，不起真实端口；SSE、ingest worker 宿主、账号来源用临时目录和 fixture 起真实的 server |
-| cli | `apps/cli/test/cli.test.ts`：在进程里调用 `run(argv, io)`（`src/cli.ts`；`main.ts` 只是可执行文件的包装），临时 home 里放 fixture 的副本，跑 `ingest --once`（再跑一次不变）、`rebuild`（全部 / 单个会话，行数不变）、`prune --dry-run`（有可清理的会话、数据库字节不变）、`doctor`、用法错误的退出码；`cli-rebuild.test.ts`：活动状态的 Codex 源文件被删、Codex 来源被停用时全量重建都不丢数据，`rebuild --reset-derived` 先报告再重置，`ingest --once` 之后旧文档已重新脱敏 |
-| web | 纯函数单元测试（曲线几何、跳转、行 diff、跟随最新的偏好和滚动判断）；组件测试用 happy-dom（`apps/web` 的 devDependency，精确版本）：`*.dom.test.tsx` 用文件头的 `// @vitest-environment happy-dom` 切换环境，`src/testing/` 提供渲染（新的 QueryClient）和按路径应答的 `fetch` 桩、带类型的 API 数据。覆盖上下文曲线（折线、压缩标记、窗口线、窗口未知时不画）、压缩详情（四个标签页的内容、占上下文窗口的比例，窗口未知时为“–”）、检索页（按会话分组、跳转链接、按游标翻页、空查询不发请求） |
-| 浏览器冒烟（可选） | `pnpm build && pnpm smoke:browser`（`scripts/smoke-browser.ts`），不在默认的 `pnpm test` 里：临时 home 里放 fixture 副本，在空闲端口（从不用 3090）起 `agent-observer serve`，headless 运行本机的浏览器：设了 `$CHROME` 就只用它；否则优先用单独安装的包（PATH 里的 chrome-headless-shell、/Applications 里的 Chrome for Testing、puppeteer / playwright 缓存里的这两种；不自动下载），每个先确认能启动、DevTools 端点能应答（旧缓存的包在新系统上可能崩溃），不行就跳过并打印一行原因；都没有时才用平时用的 Chrome / Chromium，并打印一行提示：它会更新真实 HOME 下的 Crashpad 文件（`~/Library/Application Support/Google/Chrome/Crashpad/` 的 `settings.dat` 等，只是崩溃上报的元数据；`--disable-crash-reporter` 挡不住）。浏览器用真实的环境变量启动（在临时 HOME 下 Chrome 157 的 `Page.navigate` 永不应答），`--user-data-dir` 仍是临时目录，所以不碰用户的 profile；每条 DevTools 命令 15 s 不应答就报错退出。通过 DevTools 协议（Node 自带的 WebSocket）打开会话列表、一个会话（曲线和记录列表）、它的压缩详情（四个标签页、前后对比）、检索并点开一条命中。选 CDP 脚本而不是 Playwright：不用下载浏览器、不加依赖，检查项一样；结束时停掉 server 和 Chrome、删掉临时目录 |
+| server | 用 Hono 的 `app.request()` 直接测路由，不起真实端口；SSE、ingest worker 宿主、账号来源用临时目录和 fixture 起真实的 server；`manual-ingest.test.ts`（design §5.4 第 8 步）：手动模式空闲时不持有写锁、扫描结果和 `ingest --once` 的派生数据逐项相同、写锁被占时 409、一次一个任务；运行中切换模式（放锁 / 拿锁 / 409）；三个 POST 路由的每一条防护（跨源 `Origin`、`Sec-Fetch-Site`、缺自定义头、错误的 content-type、错误的 `Host`、GET 等其他方法、预检没有 CORS 头、body 校验）；导入根目录之外的文件后扫描不标 missing、路径删除后 `source_missing` 且数据保留、重复导入幂等、Codex / Claude 的副本身份（含在导入副本和根目录副本之间来回转移不重复计数、存档跟着检查点）、压缩的 Claude transcript、CLI 路径转给运行中的 server、响应不含文件内容且路径脱敏；同一文件还覆盖修复轮的内容：导入令牌（0600、每次启动换新、退出删除、没有令牌时在看任何路径之前 401）；`/api/raw` 只给已导入的整行记录；导入的路径被换成符号链接 / FIFO / 目录 / 父目录链接 / 另一个普通文件（复制或硬链接）时从不读取、会话变 `source_missing`、数据保留；同一路径换成另一个会话；重复导入不登记；Claude 副本按长度选；任务状态里的导入报告有上限；请求体边收边限（原始 socket 发分块体）；`host.test.ts` 用假 worker 测崩溃重启定时器被 `stop()` / `start()` 取消 |
+| cli | `apps/cli/test/cli.test.ts`：在进程里调用 `run(argv, io)`（`src/cli.ts`；`main.ts` 只是可执行文件的包装），临时 home 里放 fixture 的副本，跑 `ingest --once`（再跑一次不变）、`rebuild`（全部 / 单个会话，行数不变）、`prune --dry-run`（有可清理的会话、数据库字节不变）、`doctor`、用法错误的退出码；`cli-rebuild.test.ts`：活动状态的 Codex 源文件被删、Codex 来源被停用时全量重建都不丢数据，`rebuild --reset-derived` 先报告再重置，`ingest --once` 之后旧文档已重新脱敏；`cli-import.test.ts`：`import`（相对路径、摘要和跳过原因、`--agent`、用法错误、转给占着写锁的 serve、没有 server 应答时说明谁占着锁）、`ingest.mode` 配置，以及转交时读不到令牌 / 令牌不对的报错 |
+| web | 纯函数单元测试（曲线几何、跳转、行 diff、跟随最新的偏好和滚动判断）；组件测试用 happy-dom（`apps/web` 的 devDependency，精确版本）：`*.dom.test.tsx` 用文件头的 `// @vitest-environment happy-dom` 切换环境，`src/testing/` 提供渲染（新的 QueryClient）和按路径应答的 `fetch` 桩、带类型的 API 数据。覆盖上下文曲线（折线、压缩标记、窗口线、窗口未知时不画）、压缩详情（四个标签页的内容、占上下文窗口的比例，窗口未知时为“–”）、检索页（按会话分组、跳转链接、按游标翻页、空查询不发请求）；`IngestControls.dom.test.tsx`：立即扫描按钮（请求带自定义头、进行中禁用并显示进度、结束后显示结果、409 时显示原因）、实时 / 手动开关（当前模式、切换请求、悬停提示写明不保存、被拒绝时模式不变）、任务结束时刷新数据 |
+| 浏览器冒烟（可选） | `pnpm build && pnpm smoke:browser`（`scripts/smoke-browser.ts`），不在默认的 `pnpm test` 里：临时 home 里放 fixture 副本，在空闲端口（从不用 3090）起 `agent-observer serve`，headless 运行本机的浏览器：设了 `$CHROME` 就只用它；否则优先用单独安装的包（PATH 里的 chrome-headless-shell、/Applications 里的 Chrome for Testing、puppeteer / playwright 缓存里的这两种；不自动下载），每个先确认能启动、DevTools 端点能应答（旧缓存的包在新系统上可能崩溃），不行就跳过并打印一行原因；都没有时才用平时用的 Chrome / Chromium，并打印一行提示：它会更新真实 HOME 下的 Crashpad 文件（`~/Library/Application Support/Google/Chrome/Crashpad/` 的 `settings.dat` 等，只是崩溃上报的元数据；`--disable-crash-reporter` 挡不住）。浏览器用真实的环境变量启动（在临时 HOME 下 Chrome 157 的 `Page.navigate` 永不应答），`--user-data-dir` 仍是临时目录，所以不碰用户的 profile；每条 DevTools 命令 15 s 不应答就报错退出。通过 DevTools 协议（Node 自带的 WebSocket）打开会话列表、一个会话（曲线和记录列表）、它的压缩详情（四个标签页、前后对比）、检索并点开一条命中。选 CDP 脚本而不是 Playwright：不用下载浏览器、不加依赖，检查项一样；结束时停掉 server 和 Chrome、删掉临时目录；最后点一次“立即扫描”，等按钮恢复并显示结果 |
 
 **fixture**：`scripts/collect-fixtures.ts` 从本机会话中挑样本，用脱敏规则处理：文本内容替换为等长占位符；邮箱、主机名、git 远端、用户目录和 Claude 项目目录用编号的规范占位符；agent 定义的结构保留字段名和数字，用户内容（文件内容、自定义工具参数、工具打印的 JSON）连字段名和数字一起打乱；结构和 ID 的关联关系保持不变，然后放进 `fixtures/claude-code/`、`fixtures/codex/`。每个 fixture 配一份 `README` 说明它覆盖了什么场景（压缩、子 agent、hook、加密推理……）。

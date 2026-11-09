@@ -26,7 +26,13 @@ export interface ConfigFile {
     | undefined;
   /** Retention (design.md §5.6). */
   retention?: RetentionConfig | undefined;
-  ingest?: { pollIntervalMs?: number | undefined } | undefined;
+  /**
+   * `mode`: `live` (default; watch the roots) or `manual` (watch nothing, scan when asked;
+   * design.md §5.4 step 8). `serve --manual` overrides it.
+   */
+  ingest?:
+    | { pollIntervalMs?: number | undefined; mode?: 'live' | 'manual' | undefined }
+    | undefined;
   /**
    * Account values to mask in every API response in addition to those learned from account
    * fields (design.md §6), e.g. an e-mail address the user typed into a prompt. Never returned
@@ -106,7 +112,10 @@ const configSchema: z.ZodType<ConfigFile> = z
       .strict()
       .optional(),
     ingest: z
-      .object({ pollIntervalMs: z.number().int().min(250).optional() })
+      .object({
+        pollIntervalMs: z.number().int().min(250).optional(),
+        mode: z.enum(['live', 'manual']).optional(),
+      })
       .strict()
       .optional(),
     privacy: z
@@ -134,6 +143,8 @@ export interface ResolvedConfig {
   /** `~/.claude/sessions` next to each Claude projects root (liveness). */
   claudeSessionsDirs: string[];
   pollIntervalMs: number;
+  /** `ingest.mode` (design.md §5.4 step 8); `serve --manual` overrides it. */
+  ingestMode: 'live' | 'manual';
   retention: RetentionPolicy;
   /** Automatic prune in `serve`; null unless `retention.auto` is true. */
   retentionSchedule: { intervalMs: number } | null;
@@ -315,6 +326,7 @@ export function resolveConfig(
     codexRoots,
     claudeSessionsDirs: [...new Set(claudeRoots.map((r) => join(dirname(r), 'sessions')))],
     pollIntervalMs: file.ingest?.pollIntervalMs ?? 3000,
+    ingestMode: file.ingest?.mode ?? 'live',
     retention: retentionPolicy(file.retention),
     retentionSchedule:
       file.retention?.auto !== true

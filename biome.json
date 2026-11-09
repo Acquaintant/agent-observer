@@ -607,8 +607,6 @@
                 "patterns": [
                   {
                     "group": [
-                      "@agent-observer/source",
-                      "@agent-observer/source/**",
                       "@agent-observer/adapter-claude-code",
                       "@agent-observer/adapter-claude-code/**",
                       "@agent-observer/adapter-codex",
@@ -622,7 +620,7 @@
                       "agent-observer",
                       "agent-observer/**"
                     ],
-                    "message": "@agent-observer/storage-sqlite may only import workspace packages: @agent-observer/model, @agent-observer/storage (architecture.md §2)."
+                    "message": "@agent-observer/storage-sqlite may only import workspace packages: @agent-observer/model, @agent-observer/storage, @agent-observer/source (architecture.md §2)."
                   },
                   {
                     "group": ["../../**"],
@@ -630,7 +628,7 @@
                   },
                   {
                     "group": ["pg", "pg/**", "postgres", "postgres/**"],
-                    "message": "storage-sqlite implements the storage interfaces with node:sqlite + Kysely (architecture.md §2)."
+                    "message": "storage-sqlite implements the storage interfaces with node:sqlite + Kysely; it opens source files (raw records) only through source (architecture.md §2)."
                   }
                 ]
               }
@@ -650,8 +648,6 @@
                 "patterns": [
                   {
                     "group": [
-                      "@agent-observer/source",
-                      "@agent-observer/source/**",
                       "@agent-observer/adapter-claude-code",
                       "@agent-observer/adapter-claude-code/**",
                       "@agent-observer/adapter-codex",
@@ -665,7 +661,7 @@
                       "agent-observer",
                       "agent-observer/**"
                     ],
-                    "message": "@agent-observer/storage-sqlite may only import workspace packages: @agent-observer/model, @agent-observer/storage (architecture.md §2)."
+                    "message": "@agent-observer/storage-sqlite may only import workspace packages: @agent-observer/model, @agent-observer/storage, @agent-observer/source (architecture.md §2)."
                   },
                   {
                     "group": ["../../**"],

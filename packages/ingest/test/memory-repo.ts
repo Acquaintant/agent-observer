@@ -32,6 +32,7 @@ export class MemoryIngestRepo implements IngestRepository {
   async listFiles(filter: FileFilter = {}): Promise<FileCheckpoint[]> {
     return [...this.files.values()]
       .filter((f) => !filter.status || filter.status.includes(f.status))
+      .filter((f) => filter.imported === undefined || f.imported === filter.imported)
       .map((f) => structuredClone(f));
   }
 
@@ -42,6 +43,7 @@ export class MemoryIngestRepo implements IngestRepository {
       fileId: this.#nextId++,
       agent: file.agent,
       rootPath: file.rootPath,
+      imported: file.imported === true,
       path: file.path,
       role: file.role,
       nativeSessionId: file.nativeSessionId ?? null,
@@ -115,6 +117,14 @@ export class MemoryIngestRepo implements IngestRepository {
   async setSessionStatus(sessionIds: SessionId[], status: SessionStatus): Promise<ChangeSet> {
     for (const id of sessionIds) this.statuses.set(id, status);
     return EMPTY;
+  }
+
+  async markFileReplaced(fileId: number): Promise<void> {
+    const f = this.#byId(fileId);
+    this.files.delete(f.path);
+    f.status = 'missing';
+    f.path = `replaced:${fileId}:${f.path}`;
+    this.files.set(f.path, f);
   }
 
   async markFileSuperseded(): Promise<void> {}
