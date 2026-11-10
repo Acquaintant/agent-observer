@@ -9,9 +9,14 @@ import { duration, shortModel, tokens, totalTokens, when } from '../components/f
 import { Inspector } from '../components/Inspector';
 import { Ledger } from '../components/Ledger';
 import { type JumpTarget, sessionHref } from '../router';
-import { jumpToCompaction, jumpToStep, jumpToTool, jumpToTurn, useUi } from '../state/selection';
-
-type Tab = 'ledger' | 'compactions';
+import {
+  jumpToCompaction,
+  jumpToStep,
+  jumpToTool,
+  jumpToTurn,
+  type SessionTab,
+  useUi,
+} from '../state/selection';
 
 function Header({ node, tree }: { node: SessionNode; tree: SessionNode[] }) {
   const s = node.session;
@@ -100,15 +105,26 @@ function ContextModelBanner({ node }: { node: SessionNode }) {
   );
 }
 
-function CompactionsTab({ sessionId }: { sessionId: string }) {
+/**
+ * Stays mounted (hidden) once opened: a jump to the ledger and back finds the same compaction,
+ * detail tab, expanded items and scroll position.
+ */
+function CompactionsTab({ sessionId, active }: { sessionId: string; active: boolean }) {
   const curve = useCurve(sessionId);
   const list = curve.data?.compactions ?? [];
   const [seq, setSeq] = useState<number | null>(null);
+  const [opened, setOpened] = useState(active);
+  if (active && !opened) setOpened(true);
   const current = seq ?? list[0]?.seq ?? null;
+  if (!opened) return null;
   if (list.length === 0)
-    return <p className="p-6 text-sm text-zinc-500">No compactions in this session.</p>;
+    return active ? (
+      <p className="p-6 text-sm text-zinc-500">No compactions in this session.</p>
+    ) : null;
   return (
-    <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_minmax(0,4fr)]">
+    <div
+      className={`${active ? 'grid' : 'hidden'} min-h-0 flex-1 grid-cols-[minmax(0,1fr)_minmax(0,4fr)]`}
+    >
       <ul className="min-h-0 overflow-auto border-r border-zinc-200 text-sm dark:border-zinc-800">
         {list.map((c) => (
           <li key={c.seq}>
@@ -127,7 +143,7 @@ function CompactionsTab({ sessionId }: { sessionId: string }) {
       </ul>
       <div className="min-h-0 overflow-auto p-4">
         {current !== null ? (
-          <CompactionDetail key={current} sessionId={sessionId} seq={current} />
+          <CompactionDetail key={current} sessionId={sessionId} seq={current} visible={active} />
         ) : null}
       </div>
     </div>
@@ -150,7 +166,8 @@ function PrunedBanner({ node }: { node: SessionNode }) {
 export function SessionView({ sessionId, jump }: { sessionId: string; jump?: JumpTarget }) {
   const tree = useSessionTree(sessionId);
   const reset = useUi((s) => s.reset);
-  const [tab, setTab] = useState<Tab>('ledger');
+  const tab = useUi((s) => s.sessionTab);
+  const setTab = useUi((s) => s.setSessionTab);
   const curve = useCurve(sessionId);
   const curveTurn = (stepSeq: number) => curve.data?.points[stepSeq]?.turnSeq ?? 0;
   useEffect(() => reset(), [sessionId, reset]);
@@ -176,7 +193,7 @@ export function SessionView({ sessionId, jump }: { sessionId: string; jump?: Jum
     <div className="flex h-full flex-col">
       <Header node={node} tree={tree.data} />
       <div className="flex gap-1 border-b border-zinc-200 px-4 text-sm dark:border-zinc-800">
-        {(['ledger', 'compactions'] as Tab[]).map((t) => (
+        {(['ledger', 'compactions'] as SessionTab[]).map((t) => (
           <button
             key={t}
             type="button"
@@ -193,7 +210,6 @@ export function SessionView({ sessionId, jump }: { sessionId: string; jump?: Jum
         onCompaction={(c) => {
           // The ledger lists a compaction in the turn of the step after it (else the one before).
           const turnSeq = curveTurn(c.beforeStepSeq ?? c.afterStepSeq ?? 0);
-          setTab('ledger');
           jumpToCompaction(node.session.id, turnSeq, c.seq);
         }}
       />
@@ -212,9 +228,12 @@ export function SessionView({ sessionId, jump }: { sessionId: string; jump?: Jum
             <Inspector />
           </div>
         </div>
-      ) : (
-        <CompactionsTab key={node.session.id} sessionId={node.session.id} />
-      )}
+      ) : null}
+      <CompactionsTab
+        key={node.session.id}
+        sessionId={node.session.id}
+        active={tab === 'compactions'}
+      />
     </div>
   );
 }
