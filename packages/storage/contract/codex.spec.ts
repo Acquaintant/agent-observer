@@ -10,6 +10,7 @@ import { join, resolve } from 'node:path';
 import { zstdCompressSync } from 'node:zlib';
 import { compactionId, type SessionId, turnId } from '@agent-observer/model';
 import { expect, it } from 'vitest';
+import { emptyBatch } from '../src/batch';
 import { remapFileIds } from '../src/golden';
 import type { ContractContext } from './context';
 import {
@@ -152,5 +153,114 @@ export function codexSpecs(ctx: ContractContext): void {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('reopenUnfinalized: once per store, the files that stopped inside a turn lose their recorded mtime', async () => {
+    const repo = ctx.storage().ingest;
+    await replay(ctx.storage(), ctx.dataDir, CODEX);
+    await replay(ctx.storage(), ctx.dataDir, 'claude-code-subagent');
+    const before = await repo.listFiles();
+    const codex = (await repo.listFiles({ agent: 'codex' })).map((f) => f.fileId);
+    expect(codex).toHaveLength(2);
+    const [inTurn, atBoundary] = codex as [number, number];
+    // Both Codex files and one Claude file have their stat recorded; one of each stopped
+    // inside a turn (its resume point is before its committed end).
+    const stat = { size: 100, mtimeMs: 5000, ctimeMs: 5000, committedOffset: 100 };
+    const claude = before.find((f) => !codex.includes(f.fileId));
+    if (!claude) throw new Error('no claude file');
+    await repo.commitBatch({ ...emptyBatch({ fileId: inTurn, ...stat, resumeOffset: 40 }) });
+    await repo.commitBatch({ ...emptyBatch({ fileId: atBoundary, ...stat, resumeOffset: 100 }) });
+    await repo.commitBatch({ ...emptyBatch({ fileId: claude.fileId, ...stat, resumeOffset: 40 }) });
+    const mtimes = async () =>
+      Object.fromEntries((await repo.listFiles()).map((f) => [f.fileId, f.mtimeMs]));
+    expect(await repo.reopenUnfinalized(['codex'])).toBe(1);
+    expect(await mtimes()).toMatchObject({
+      [inTurn]: null,
+      [atBoundary]: 5000,
+      [claude.fileId]: 5000,
+    });
+    // Nothing else of the checkpoint moved, and no session did.
+    const after = (await repo.listFiles()).find((f) => f.fileId === inTurn);
+    expect(after?.ctimeMs).toBe(5000);
+    expect(after).toMatchObject({
+      size: 100,
+      committedOffset: 100,
+      resumeOffset: 40,
+      status: 'active',
+    });
+    // Once per store: a file that stops inside a turn later is not reopened again.
+    await repo.commitBatch({ ...emptyBatch({ fileId: atBoundary, ...stat, resumeOffset: 10 }) });
+    expect(await repo.reopenUnfinalized(['codex'])).toBe(0);
+    expect(await repo.reopenUnfinalized(['codex', 'claude-code'])).toBe(0);
+    expect((await mtimes())[atBoundary]).toBe(5000);
+  });
+
+  it('reopenUnfinalized leaves the files of pruned sessions alone', async () => {
+    const repo = ctx.storage().ingest;
+    await replay(ctx.storage(), ctx.dataDir, CODEX);
+    await replay(ctx.storage(), ctx.dataDir, 'claude-code-subagent');
+    const codex = (await repo.listFiles({ agent: 'codex' })).map((f) => f.fileId);
+    const claude = (await repo.listFiles({ agent: 'claude-code' })).map((f) => f.fileId);
+    const stat = {
+      size: 100,
+      mtimeMs: 5000,
+      ctimeMs: 5000,
+      committedOffset: 100,
+      resumeOffset: 40,
+    };
+    for (const fileId of [...codex, ...claude]) {
+      await repo.commitBatch({ ...emptyBatch({ fileId, ...stat }) });
+    }
+    // The Codex tree is pruned; the Claude one is not.
+    const pruned = await repo.prune({
+      pruneAfterDays: 1,
+      maxDbBytes: 2 ** 40,
+      now: Date.UTC(2100, 0, 1),
+      agents: { 'claude-code': { pruneAfterDays: 1_000_000 } },
+    });
+    expect([...pruned.prunedSessions].sort()).toEqual([PARENT, CHILD].sort());
+    expect(await repo.reopenUnfinalized(['codex', 'claude-code'])).toBe(claude.length);
+    const files = await repo.listFiles();
+    for (const f of files) {
+      expect(f.mtimeMs, f.path).toBe(codex.includes(f.fileId) ? 5000 : null);
+    }
+    expect((await repo.sessionRowCounts(PARENT))?.status).toBe('pruned');
+  });
+
+  it('sessionRowCounts: the status and the rows of a session', async () => {
+    const repo = ctx.storage().ingest;
+    const q = ctx.storage().query;
+    expect(await repo.sessionRowCounts(PARENT)).toBeNull();
+    await replay(ctx.storage(), ctx.dataDir, CODEX);
+    const turns = await q.getTurns(PARENT);
+    let steps = 0;
+    let tools = 0;
+    for (const t of turns) {
+      const d = await q.getTurnDetail(turnId(PARENT, t.seq));
+      steps += d.steps.length;
+      tools += d.toolCalls.length;
+    }
+    const got = await repo.sessionRowCounts(PARENT);
+    expect(got).toMatchObject({
+      turns: turns.length,
+      steps,
+      toolCalls: tools,
+      compactions: (await q.getContextCurve(PARENT)).compactions.length,
+    });
+    expect(got?.contentBlocks).toBeGreaterThan(steps);
+    expect(['live', 'ended', 'idle']).toContain(got?.status);
+  });
+
+  it('reopenUnfinalized on a new store marks nothing and is done', async () => {
+    const repo = ctx.storage().ingest;
+    expect(await repo.reopenUnfinalized(['codex'])).toBe(0);
+    await replay(ctx.storage(), ctx.dataDir, CODEX);
+    const f = (await repo.listFiles({ agent: 'codex' }))[0];
+    if (!f) throw new Error('no file');
+    await repo.commitBatch({
+      ...emptyBatch({ fileId: f.fileId, size: 9, mtimeMs: 7, committedOffset: 9, resumeOffset: 1 }),
+    });
+    expect(await repo.reopenUnfinalized(['codex'])).toBe(0);
+    expect((await repo.getFileCheckpoint(f.path))?.mtimeMs).toBe(7);
   });
 }

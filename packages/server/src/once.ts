@@ -43,6 +43,11 @@ export interface OnceReport {
   rawBodiesExpired?: number;
   /** What the raw-bodies directory gave in this run (absent when it is not in use). */
   rawBodies?: RawBodyScan;
+  /**
+   * Session files this run looked at again without a new byte, for the final flush their
+   * session's end called for (design.md §5.4 step 3); absent when there were none.
+   */
+  reopened?: number;
 }
 
 type OpenStorage = Awaited<ReturnType<typeof openStorage>>;
@@ -111,6 +116,7 @@ export function runIngestOnce(config: ResolvedConfig): Promise<OnceReport> {
       ms: Date.now() - t0,
       ...(scan.rawBodiesExpired ? { rawBodiesExpired: scan.rawBodiesExpired.expired } : {}),
       ...(scan.rawBodies ? { rawBodies: scan.rawBodies } : {}),
+      ...(scan.reopened ? { reopened: scan.reopened } : {}),
     };
   });
 }
@@ -416,6 +422,9 @@ export function formatOnceReport(r: OnceReport): string {
       : '';
   return (
     `${r.files} files, ${r.sessions} sessions in ${r.ms} ms: ${JSON.stringify(r.outcomes)}` +
+    (r.reopened
+      ? `; ${r.reopened} session file(s) whose session had ended without a final flush were read once more`
+      : '') +
     bodies +
     (r.rawBodiesExpired
       ? `; dropped the stored content of ${r.rawBodiesExpired} raw API bodies past their retention (their files are not touched)`

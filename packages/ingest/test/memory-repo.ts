@@ -18,6 +18,7 @@ import type {
   RawBodyPending,
   RawBodyStatus,
   RawChunk,
+  SessionRowCounts,
 } from '@agent-observer/storage';
 
 const EMPTY: ChangeSet = { sessions: [], changes: [], lastChangeSeq: 0 };
@@ -133,6 +134,14 @@ export class MemoryIngestRepo implements IngestRepository {
   }
 
   async markFileSuperseded(): Promise<void> {}
+
+  async reopenUnfinalized(): Promise<number> {
+    return 0;
+  }
+
+  async sessionRowCounts(): Promise<SessionRowCounts | null> {
+    return null;
+  }
 
   readonly rawBodies: RawBodyBatch[] = [];
   #rawDir: RawBodyDir | null = null;

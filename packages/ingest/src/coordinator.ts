@@ -52,6 +52,7 @@ import {
   type FileState,
   type FileTaskResult,
   fileOfCheckpoint,
+  flushVanished,
   IMPORT_CHANGED_ERROR,
   ingestFile,
   rebuildFromArchive,
@@ -124,6 +125,13 @@ export interface ScanReport {
   archiveRebuilt: number;
   /** `<path>: <message>` of every file whose ingest failed in this scan. */
   errors: string[];
+  /**
+   * Files this scan looked at again without a new byte, for the final flush their session's
+   * end called for (design.md §5.4 step 3): a session that timed out, or files the one-off
+   * repair of an older store reopened. Counted in every scan (also the one that goes on after
+   * an interrupted repair); absent when there were none.
+   */
+  reopened?: number;
   /** What the raw-bodies directories gave (absent when none is configured or active). */
   rawBodies?: RawBodyScan;
   /** Raw bodies whose content this scan dropped for their age (absent when none). */
@@ -180,6 +188,9 @@ export class Coordinator {
   #queuedScan: Promise<ScanReport> | null = null;
   /** The startup check for outdated sessions with missing sources ran (`#rebuildStaleMissing`). */
   #archiveChecked = false;
+  #repairAsked = false;
+  /** The first scan of this process says in the log what it caught up on. */
+  #firstScan = true;
   /**
    * Files that do not speak for their session's liveness this scan: a copy shorter than what
    * was imported (held), a path that no longer holds the file (gone, or refused).
@@ -232,7 +243,14 @@ export class Coordinator {
 
   /** Serialises work: the coordinator is the single writer. */
   #enqueue<T>(fn: () => Promise<T>): Promise<T> {
-    const p = this.#queue.then(fn, fn);
+    // Before the first piece of work of this process (a scan, an import, a rebuild): the
+    // one-off repair of an older store. On a new store it only leaves its mark, so nothing
+    // this version writes is ever taken for something an earlier version left.
+    const work = async () => {
+      await this.#repairOnce();
+      return fn();
+    };
+    const p = this.#queue.then(work, work);
     this.#queue = p.catch(() => undefined);
     return p;
   }
@@ -768,6 +786,22 @@ export class Coordinator {
     }
   }
 
+  /**
+   * Stores written before a non-final flush was recorded (design.md §5.4 step 3): once per
+   * store, the files that stopped inside a turn are flushed as final by the scan that follows
+   * (`reopenUnfinalized`). Asked once per process, before its first work; never throws.
+   */
+  async #repairOnce(): Promise<void> {
+    if (this.#repairAsked) return;
+    this.#repairAsked = true;
+    try {
+      const agents = this.#adapters.filter((a) => a.holdsBack).map((a) => a.agent);
+      await this.#opts.repo.reopenUnfinalized([...new Set(agents)]);
+    } catch (e) {
+      this.#opts.onError?.(`final-flush repair: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
   /** One full pass: discover, ingest changed files (most recent first), mark vanished ones. */
   scanOnce(): Promise<ScanReport> {
     // A scan that has not started yet already covers this request (poll ticks pile up otherwise).
@@ -820,11 +854,22 @@ export class Coordinator {
       const rawBodies = await this.#scanRawBodies();
       const rawBodiesExpired = await this.#expireRawBodies();
       this.#opts.onProgress?.({ phase: 'idle', filesDone: done, filesTotal: total });
+      const reopened = results.filter((r) => r.finalFlush).length;
+      // Said once per process, for what its first scan caught up on: sessions that ended
+      // while no server ran, and the files a repair (also one that was interrupted) reopened.
+      if (this.#firstScan && reopened > 0) {
+        const wrote = results.filter((r) => r.finalFlush && r.outcome === 'ingested').length;
+        this.#opts.onNotice?.(
+          `${reopened} session file(s) whose session had ended without a final flush were read once more; ${wrote} had something left to write`,
+        );
+      }
+      this.#firstScan = false;
       return {
         files: total,
         results,
         archiveRebuilt,
         errors,
+        ...(reopened > 0 ? { reopened } : {}),
         ...(rawBodies ? { rawBodies } : {}),
         ...(rawBodiesExpired ? { rawBodiesExpired } : {}),
       };
@@ -843,6 +888,16 @@ export class Coordinator {
       if (!f.imported && !roots.some((r) => f.path.startsWith(r))) continue;
       // Not there as the file it was (gone, or no longer a regular file at its own path).
       if (await statFile(f.path, { exact: f.imported })) continue;
+      // What its parser was still holding back (the session was live) is written first.
+      const state = this.#cache.get(f.path);
+      const file = state ? fileOfCheckpoint(f) : null;
+      if (state && file) {
+        try {
+          await flushVanished(this.#deps(), f, state, sessionIdForFile(file));
+        } catch (e) {
+          this.#opts.onError?.(`${f.path}: ${e instanceof Error ? e.message : String(e)}`);
+        }
+      }
       await this.#opts.repo.markFileMissing(f.fileId);
       this.#forgetStatus(f);
       this.#known.delete(f.path);

@@ -102,7 +102,7 @@ interface CallExtra {
 export class CodexParser implements Parser {
   readonly #sessionId: SessionId;
   readonly #uuid: string;
-  /** `.jsonl.zst` (Codex compresses rollouts once they are finished), or a dead `.jsonl`. */
+  /** `.jsonl.zst`: Codex compresses rollouts once they are finished. */
   readonly #finished: boolean;
   #safe: RawRef;
   #pendingSinceSafe = false;
@@ -140,7 +140,7 @@ export class CodexParser implements Parser {
     const native = ctx.file.nativeSessionId?.toLowerCase();
     if (!native) throw new Error(`cannot derive a session id for ${ctx.file.path}`);
     this.#uuid = native;
-    this.#finished = ctx.file.codec === 'zstd' || ctx.final === true;
+    this.#finished = ctx.file.codec === 'zstd';
     this.#sessionId = ctx.sessionId ?? codexSessionId(native);
     this.#safe = { fileId: ctx.fileId, line: ctx.startLine, offset: ctx.startOffset, len: 0 };
     this.#steps = new StepBoundary((out, at, raw) => this.#stepHead(out, at, raw));
@@ -157,13 +157,13 @@ export class CodexParser implements Parser {
   /**
    * A live `.jsonl` may still be written: output items waiting for their usage stay buffered
    * (nothing is emitted), so the file task keeps this parser and continues at the committed end
-   * on the next append instead of re-parsing the file. A `.zst`, or a `.jsonl` that was not live
-   * when the parser was created (`ParseContext.final`), is finished: what is buffered is emitted
-   * (the last step without usage).
+   * on the next append instead of re-parsing the file. A `.zst`, or a `.jsonl` whose session is
+   * not live at this flush (`final`), is finished: what is buffered is emitted (the last step
+   * without usage, a fork's inherited history).
    */
-  flush(): ObsEvent[] {
+  flush(final = false): ObsEvent[] {
     const out: ObsEvent[] = [];
-    if (this.#finished) {
+    if (this.#finished || final) {
       this.#emitInherited(out);
       this.#steps.close(out);
     }

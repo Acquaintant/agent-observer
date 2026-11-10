@@ -33,6 +33,8 @@ export function createEmptyStorage(): Storage {
       listPendingRawBodies: unsupported,
       setSessionStatus: unsupported,
       markFileSuperseded: unsupported,
+      reopenUnfinalized: unsupported,
+      sessionRowCounts: unsupported,
       putRawChunk: unsupported,
       prune: unsupported,
       backfillSearchIndex: () => guard({ indexed: 0, done: true }),
