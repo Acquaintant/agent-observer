@@ -299,7 +299,7 @@ src/
     line-diff.ts      系统提示词的行 diff（纯函数，有单元测试）
     blocks.tsx        内容块、全文、原始 JSON 视图
     common.tsx  format.ts  徽章、"未记录"标记、token 和耗时格式化
-  state/            选中项、展开状态、跳转目标、遮蔽淡化（Zustand）；跟随最新的开关是 Ledger 的本地状态 + localStorage
+  state/            选中项、会话页当前标签（所有跳转都切回 Ledger）、展开状态、跳转目标、遮蔽淡化（Zustand）；跟随最新的开关是 Ledger 的本地状态 + localStorage
 ```
 
 ### 3.9 `apps/cli`
