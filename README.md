@@ -158,6 +158,7 @@ pnpm smoke:browser  # 可选：用无头 Chrome 跑一遍主要页面（需先 p
 
 ## 文档
 
+- [项目总览](docs/overview.md)：项目介绍、目录和包结构、数据流、运行时，先读这一份
 - [设计文档](docs/design.md)：需求决策、数据模型、两个 agent 的记录映射、存储、导入、接口和界面
 - [技术架构](docs/architecture.md)：包划分、依赖规则、各模块职责、测试策略
 - [建表语句](docs/schema.sql)
