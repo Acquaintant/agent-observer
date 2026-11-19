@@ -1,7 +1,7 @@
 import type { Turn, TurnDetail } from '@agent-observer/model';
 import { describe, expect, it } from 'vitest';
 import { parseRoute, sessionHref } from '../router';
-import { jumpToCompaction, jumpToTool, useUi } from '../state/selection';
+import { jumpToCompaction, jumpToStep, jumpToTool, jumpToTurn, useUi } from '../state/selection';
 import { buildRows } from './ledger-rows';
 
 describe('jump to a tool call (search ?call=)', () => {
@@ -72,5 +72,26 @@ describe('jump to a compaction (a search hit in its prompt, ?compaction=)', () =
       expandedSubagents: {},
     });
     expect(rows.find((r) => r.key === ui.focus)?.kind).toBe('compaction');
+  });
+});
+
+describe('session page tab', () => {
+  const sid = 'claude:00000000-0000-4000-8000-000000000003';
+  it.each([
+    ['step', () => jumpToStep(sid, 0, 1)],
+    ['turn', () => jumpToTurn(sid, 0)],
+    ['tool', () => jumpToTool(sid, 0, 'call_x')],
+    ['compaction', () => jumpToCompaction(sid, 0, 0)],
+  ])('a jump to a %s switches to the ledger', (_kind, jump) => {
+    useUi.getState().reset();
+    useUi.getState().setSessionTab('compactions');
+    jump();
+    expect(useUi.getState().sessionTab).toBe('ledger');
+  });
+
+  it('a new session starts on the ledger', () => {
+    useUi.getState().setSessionTab('compactions');
+    useUi.getState().reset();
+    expect(useUi.getState().sessionTab).toBe('ledger');
   });
 });

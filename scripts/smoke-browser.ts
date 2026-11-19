@@ -410,6 +410,31 @@ async function main(): Promise<void> {
       );
       check(true, 'compaction compare tab renders');
 
+      // A step link in the compaction detail opens the ledger on that step, in view.
+      await page.eval(
+        `[...document.querySelectorAll('[role="tabpanel"] button')].find((b) => /· step \\d+ ↗$/.test(b.textContent)).click()`,
+      );
+      const inView = await page.waitFor<string>(
+        `(() => {
+          const tree = document.querySelector('[role="tree"][aria-label="session ledger"]');
+          const row = tree?.querySelector('[role="treeitem"].bg-sky-50');
+          if (!row) return '';
+          const t = tree.getBoundingClientRect();
+          const b = row.getBoundingClientRect();
+          return b.top >= t.top && b.bottom <= t.bottom ? row.textContent : '';
+        })()`,
+        'the selected step in view in the ledger',
+      );
+      check(true, `step link from a compaction opens the ledger: ${inView.slice(0, 40)}`);
+      await page.eval(
+        `[...document.querySelectorAll('button')].find((b) => b.textContent.startsWith('Compactions ('))?.click()`,
+      );
+      await page.waitFor(
+        `[...document.querySelectorAll('[role="tab"]')].find((t) => t.textContent === '前后对比' && t.offsetParent)?.getAttribute('aria-selected') === 'true'`,
+        'the same detail tab after coming back',
+      );
+      check(true, 'back on Compactions the detail is where it was');
+
       // 4. search (a tool name every fixture has)
       const api = (await (await fetch(`${base}/api/search?q=Bash&limit=50`)).json()) as {
         hits: unknown[];

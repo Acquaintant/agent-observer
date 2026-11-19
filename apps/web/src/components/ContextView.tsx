@@ -436,11 +436,14 @@ export function CompactionDetail({
   sessionId,
   seq,
   initialTab,
+  visible = true,
 }: {
   sessionId: string;
   seq: number;
   /** The tab to open on (default 触发). */
   initialTab?: Tab;
+  /** False while mounted on a hidden page tab: the ledger must not stay dimmed for it. */
+  visible?: boolean;
 }) {
   const q = useCompaction(compactionId(sessionId as never, seq));
   const [tab, setTab] = useState<Tab>(initialTab ?? 'trigger');
@@ -468,9 +471,9 @@ export function CompactionDetail({
   // Shadowed steps are dimmed while the detail is open.
   useEffect(() => {
     const k = q.data?.compaction;
-    if (k) setShade({ sessionId: k.sessionId, epoch: k.epochBefore });
+    if (k && visible) setShade({ sessionId: k.sessionId, epoch: k.epochBefore });
     return () => setShade(null);
-  }, [q.data?.compaction, setShade]);
+  }, [q.data?.compaction, setShade, visible]);
   if (!q.data)
     return (
       <p className="text-sm text-zinc-400">{q.error ? (q.error as Error).message : 'loading…'}</p>
