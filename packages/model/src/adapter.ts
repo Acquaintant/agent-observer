@@ -17,18 +17,19 @@ export interface ParseContext {
   /** Byte offset / line the parser starts at (a previous `safePoint()`, or 0). */
   startOffset: number;
   startLine: number;
-  /**
-   * The file is not expected to grow (its session is not live when the parser is created), so
-   * `flush()` may emit what it holds back for a possible append (Codex: the last step of a
-   * `.jsonl` that never got its usage record).
-   */
-  final?: boolean;
 }
 
 export interface Adapter {
   readonly agent: AgentKind;
   /** ADAPTER_VERSION: incremented whenever parsing rules change; triggers a rebuild. */
   readonly version: number;
+  /**
+   * Its parsers hold output back while the file may still grow (Codex: the last step of a
+   * `.jsonl` until its usage record arrives), so `flush(true)` can emit more than
+   * `flush(false)`. Ingest then remembers whether a file's last flush was final, and makes it
+   * up when the session ends without another byte (design.md §5.4 step 3).
+   */
+  readonly holdsBack?: boolean;
   matches(file: DiscoveredFile): boolean;
   /** One stateful parser per file. */
   createParser(ctx: ParseContext): Parser;
@@ -37,8 +38,14 @@ export interface Adapter {
 export interface Parser {
   /** Feed one line; returns zero or more events. */
   push(record: RawRecord): ObsEvent[];
-  /** Called at end of input to close unfinished steps. */
-  flush(): ObsEvent[];
+  /**
+   * Called at the end of the input read so far. `final`: the file is not expected to grow (its
+   * session is not live), so what is held back for a possible append is emitted now, exactly
+   * as it would be had the file been read once, finished. Whether a file is final is decided
+   * at each flush, not when the parser is created: a session that was live when its parser
+   * started ends later without another byte.
+   */
+  flush(final?: boolean): ObsEvent[];
   /** Start of the earliest turn that has not ended yet, i.e. the next `resume_offset`. */
   safePoint(): RawRef;
 }

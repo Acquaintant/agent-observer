@@ -58,13 +58,17 @@ import {
   emptyBatch,
   type FileCheckpoint,
   type FileRegistration,
+  IMPORT_CHANGED_ERROR,
   type IngestBatch,
   type IngestRepository,
   type RawChunk,
+  type SessionRowCounts,
   SourceMissingError,
 } from '@agent-observer/storage';
-import { Assembler } from './assembler';
+import { type AssembledRows, Assembler } from './assembler';
 import { Batcher, type BatchLimits } from './batcher';
+
+export { IMPORT_CHANGED_ERROR };
 
 export const RAW_CHUNK_BYTES: number = 512 * 1024;
 
@@ -132,6 +136,8 @@ export interface FileState {
   /** Account values learned from this file's private fields, and those already committed. */
   privateValues: Set<string>;
   sentPrivate: Set<string>;
+  /** A vanished file has no bytes to replay if its final commit fails. */
+  vanishedBatch?: IngestBatch;
 }
 
 export interface FileTaskDeps {
@@ -167,13 +173,6 @@ export type FileTaskOutcome = IngestOutcome;
  */
 export const WORKER_CRASH_ERROR = 'too large / crashed the ingest worker';
 
-/**
- * `lastError` of an imported file whose path came to hold other content than what was imported
- * (design.md §5.4 step 8): the file reads as missing and is left alone while its stat stays the
- * same.
- */
-export const IMPORT_CHANGED_ERROR = 'the path no longer holds the file that was imported';
-
 export interface FileTaskResult {
   outcome: FileTaskOutcome;
   fileId?: number;
@@ -181,6 +180,12 @@ export interface FileTaskResult {
   batches: number;
   lines: number;
   error?: string;
+  /**
+   * The file was looked at again without a new byte, to flush as final what its parser may
+   * have held back (its session ended since the last read; design.md §5.4 step 3). Whether
+   * that wrote anything is the outcome: `ingested`, or `unchanged` when nothing was due.
+   */
+  finalFlush?: boolean;
 }
 
 function nativeIdForFile(file: DiscoveredFile): string | undefined {
@@ -195,7 +200,6 @@ function newState(
   adapter: Adapter,
   fileId: number,
   sessionId: SessionId,
-  final: boolean,
 ): FileState {
   const parser = adapter.createParser({
     file,
@@ -203,7 +207,6 @@ function newState(
     sessionId,
     startOffset: 0,
     startLine: 0,
-    ...(final ? { final } : {}),
   });
   const assembler = new Assembler({
     sessionId,
@@ -289,6 +292,62 @@ async function recordMissingCtime(
   await repo.commitBatch(emptyBatch({ fileId: cp.fileId, ctimeMs: stat.ctimeMs }));
 }
 
+/**
+ * True when the file's last flush was not final: an adapter that holds output back, and a
+ * checkpoint whose mtime was not recorded (the session was live at that read, or the run was
+ * interrupted before its last batch). Such a file is not skipped by its stat.
+ */
+export function notFinal(adapter: Pick<Adapter, 'holdsBack'>, cp: FileCheckpoint): boolean {
+  return adapter.holdsBack === true && cp.committedOffset > 0 && cp.mtimeMs === null;
+}
+
+/**
+ * The mtime a checkpoint gets when its file was flushed as final after it vanished: the flush
+ * happened, the file's last stat is not known. It is not null (the checkpoint no longer reads
+ * as "not flushed as final") and matches no real file, so a file that comes back at the path
+ * is compared by content.
+ */
+export const FLUSHED_GONE_MTIME = 0;
+
+function isPruned(session: SessionRowCounts | null): boolean {
+  return session?.status === 'pruned';
+}
+
+/**
+ * A file that vanished while its parser still held output back (its session was live): what
+ * the cached parser has is written before the file is marked missing, as a final flush would
+ * have written it, and the checkpoint says so (it no longer reads as "not flushed as final":
+ * should the file come back, nothing is flushed a second time). Only the process that read
+ * the file can do this; after a restart the bytes are gone. Returns whether rows were written.
+ */
+export async function flushVanished(
+  deps: Pick<FileTaskDeps, 'repo' | 'onChanges' | 'now'>,
+  cp: FileCheckpoint,
+  state: FileState,
+  sessionId: SessionId,
+): Promise<boolean> {
+  if (state.fileId !== cp.fileId || state.offset !== cp.committedOffset) return false;
+  if (isPruned(await deps.repo.sessionRowCounts(sessionId))) return false;
+  if (!state.vanishedBatch) {
+    const flushed = state.parser.flush(true);
+    const done = { fileId: cp.fileId, mtimeMs: FLUSHED_GONE_MTIME };
+    if (flushed.length === 0) {
+      if (cp.mtimeMs === null) await deps.repo.commitBatch(emptyBatch(done));
+      return false;
+    }
+    state.assembler.apply(flushed);
+    state.vanishedBatch = {
+      ...emptyBatch({ ...done, lastIngestAt: (deps.now ?? Date.now)() }),
+      ...state.assembler.drain(),
+      sessionFiles: [{ sessionId, fileId: cp.fileId, ord: 0 }],
+    };
+  }
+  const changes = await deps.repo.commitBatch(state.vanishedBatch);
+  delete state.vanishedBatch;
+  deps.onChanges?.(changes);
+  return true;
+}
+
 /** Ingests whatever is new in `file`; never throws for per-file problems (architecture.md §7). */
 export async function ingestFile(
   deps: FileTaskDeps,
@@ -311,7 +370,17 @@ export async function ingestFile(
   let cp = await repo.getFileCheckpoint(file.path);
   if (!stat) {
     if (cp && cp.status !== 'missing') {
-      await repo.markFileMissing(cp.fileId);
+      // What its parser was still holding back (the session was live) is written first: this
+      // is the path a file-watch event takes, and it usually comes before the next scan.
+      const held = deps.cache?.get(file.path);
+      try {
+        if (held) await flushVanished(deps, cp, held, sessionId);
+        deps.cache?.delete(file.path);
+        await repo.markFileMissing(cp.fileId);
+      } catch (e) {
+        const error = e instanceof Error ? e.message : String(e);
+        return { outcome: 'error', fileId: cp.fileId, sessionId, batches: 0, lines: 0, error };
+      }
       return { outcome: 'missing', fileId: cp.fileId, sessionId, batches: 0, lines: 0 };
     }
     return { outcome: 'skipped', batches: 0, lines: 0 };
@@ -395,6 +464,34 @@ export async function ingestFile(
         ? probe.lineAfter
         : await hasCompleteLine(file.path, cp.committedOffset, stat.size, src))
     ) {
+      // Nothing new to read. A file whose last flush was not final (its session was live; an
+      // adapter that holds output back) stays as it is while the session is still live, and
+      // is flushed as final now that it has ended: no byte was added, but what the parser
+      // kept for a possible append is due (design.md §5.4 step 3).
+      if (notFinal(adapter, cp)) {
+        if ((deps.statusFor?.(file, sessionId) ?? 'ended') === 'live') {
+          // Still the same content (the fingerprints matched), possibly as another file (an
+          // editor's rename-replace) or with a half line more: the checkpoint follows the
+          // file's identity, so its raw records stay readable. The mtime stays unrecorded
+          // (the "not final" mark).
+          if (cp.dev !== stat.dev || cp.ino !== stat.ino || cp.size !== stat.size) {
+            await repo.commitBatch(
+              emptyBatch({
+                fileId,
+                dev: stat.dev,
+                ino: stat.ino,
+                size: stat.size,
+                ctimeMs: stat.ctimeMs,
+              }),
+            );
+          }
+          return { outcome: 'unchanged', fileId, sessionId, batches: 0, lines: 0 };
+        }
+        const r = await finalize(deps, adapter, file, cp, sessionId, stat, now, () =>
+          zst ? new ZstdLines(file.path, src) : undefined,
+        );
+        return { ...r, fileId, sessionId, finalFlush: true };
+      }
       // Only a partial line was added (or the file was merely touched): record the stat, so
       // the next poll is cheap, without re-parsing or touching any rows.
       await repo.commitBatch(
@@ -490,6 +587,177 @@ export async function ingestFile(
   }
 }
 
+const COUNTED_KINDS = ['turns', 'steps', 'contentBlocks', 'toolCalls', 'compactions'] as const;
+type RowCounts = Omit<SessionRowCounts, 'status'>;
+
+/**
+ * Counts the rows of successive drains without keeping them. A row is dirty from the moment it
+ * is made and the seqs of a kind only grow, so a seq above the highest one seen is a new row
+ * and any other is a row drained again.
+ */
+class RowTally {
+  readonly counts: RowCounts = {
+    turns: 0,
+    steps: 0,
+    contentBlocks: 0,
+    toolCalls: 0,
+    compactions: 0,
+  };
+  readonly #top: RowCounts = {
+    turns: -1,
+    steps: -1,
+    contentBlocks: -1,
+    toolCalls: -1,
+    compactions: -1,
+  };
+
+  /** Whether this drain added a row that earlier drains did not contain. */
+  add(rows: AssembledRows): boolean {
+    let added = false;
+    for (const kind of COUNTED_KINDS) {
+      for (const { seq } of rows[kind]) {
+        if (seq <= this.#top[kind]) continue;
+        this.#top[kind] = seq;
+        this.counts[kind]++;
+        added = true;
+      }
+    }
+    return added;
+  }
+}
+
+/**
+ * Feeds a committed prefix to a state that writes nothing. The rows are drained per chunk and
+ * dropped (after `onRows` saw them), so what this holds does not grow with the rows of the file.
+ */
+async function replayDry(
+  state: FileState,
+  chunks: AsyncIterable<LineChunk> | Iterable<LineChunk>,
+  onRows?: (rows: AssembledRows) => void,
+): Promise<void> {
+  for await (const chunk of chunks) {
+    learnPrivate(state, chunk);
+    for (const r of chunk.records) state.assembler.apply(state.parser.push(r));
+    const rows = state.assembler.drain();
+    onRows?.(rows);
+  }
+}
+
+/**
+ * The final flush of a file that got no new byte (design.md §5.4 step 3): its session ended
+ * after a read that was not final, so what the parser held back is due. Nothing is written
+ * that is not new:
+ *
+ * - a pruned session is left as it is (only new bytes or a rebuild take a session out of
+ *   `pruned`): the stat is recorded and that is all;
+ * - when the flush has nothing to emit, only the stat is recorded (the coordinator then sets
+ *   the status, as for any unchanged file);
+ * - with the parser of this process (cached, standing at the committed end, never flushed as
+ *   final) the store holds exactly what that parser has emitted: the flush's rows are
+ *   written, nothing else is touched;
+ * - without it (a restart, a scan in another process, a file that vanished and came back),
+ *   the checkpoint alone does not prove what the store holds, whatever it was meant to say.
+ *   So the store is asked: the committed bytes are replayed dry and flushed, which gives the
+ *   rows of a single pass (counted as they go by, never kept: the rows do not accumulate
+ *   in the worker's heap). Matching counts prove the final batch was written only if it
+ *   added a row. Otherwise replay from the resume point to replace the uncertain tail.
+ */
+async function finalize(
+  deps: FileTaskDeps,
+  adapter: Adapter,
+  file: DiscoveredFile,
+  cp: FileCheckpoint,
+  sessionId: SessionId,
+  stat: { dev: number; ino: number; size: number; mtimeMs: number; ctimeMs: number },
+  now: () => number,
+  zstOf: () => ZstdLines | undefined,
+): Promise<{ outcome: FileTaskOutcome; batches: number; lines: number }> {
+  const repo = deps.repo;
+  const fileId = cp.fileId;
+  const seen = {
+    fileId,
+    dev: stat.dev,
+    ino: stat.ino,
+    size: stat.size,
+    mtimeMs: stat.mtimeMs,
+    ctimeMs: stat.ctimeMs,
+  };
+  const nothing = async () => {
+    await repo.commitBatch(emptyBatch(seen));
+    return { outcome: 'unchanged' as const, batches: 0, lines: 0 };
+  };
+  const have = await repo.sessionRowCounts(sessionId);
+  if (isPruned(have)) {
+    deps.cache?.delete(file.path);
+    return nothing();
+  }
+  let state = deps.cache?.get(file.path);
+  const cached =
+    state !== undefined &&
+    state.fileId === fileId &&
+    !state.vanishedBatch &&
+    state.adapterVersion === adapter.version &&
+    state.offset === cp.committedOffset;
+  // Rows a parser that never flushed gives for the committed bytes (when replayed here).
+  const tally = new RowTally();
+  if (!state || !cached) {
+    state = newState(file, adapter, fileId, sessionId);
+    const zst = zstOf();
+    const o = {
+      fileId,
+      offset: 0,
+      line: 0,
+      end: cp.committedOffset,
+      ...(deps.chunkSize !== undefined ? { chunkSize: deps.chunkSize } : {}),
+    };
+    await replayDry(
+      state,
+      zst ? zst.lines(o) : readLines(file.path, { ...o, exact: file.imported === true }),
+      (r) => tally.add(r), // dry: these rows are (or should be) committed
+    );
+    state.offset = cp.committedOffset;
+    state.line = cp.committedLine;
+  }
+  deps.cache?.delete(file.path);
+  state.assembler.status = deps.statusFor?.(file, sessionId) ?? 'ended';
+  const flushed = state.parser.flush(true);
+  if (flushed.length === 0) return nothing();
+  state.assembler.apply(flushed);
+  const rows = state.assembler.drain();
+  // Only this process's own parser is proof that the store has no row of this flush yet.
+  if (!cached) {
+    // Only a new seq can witness that the whole final batch was committed. A repeated
+    // response id can update usage and timestamps without adding any row.
+    const addsRow = tally.add(rows);
+    const complete = have !== null && COUNTED_KINDS.every((k) => have[k] === tally.counts[k]);
+    if (addsRow && complete) return nothing();
+    // The tail is missing or may hold stale fields: from the resume point, as without a cache. The
+    // re-import builds its own state; the replay's is not kept alive next to it.
+    state = undefined;
+    const r = await run(deps, adapter, file, cp, sessionId, stat, now, undefined, zstOf());
+    return { ...r, outcome: 'ingested' };
+  }
+  const safe = state.parser.safePoint();
+  const batch: IngestBatch = {
+    ...emptyBatch({
+      ...seen,
+      resumeOffset: Math.min(safe.offset, cp.committedOffset),
+      resumeLine: Math.min(safe.line, cp.committedLine),
+      lastIngestAt: now(),
+    }),
+    ...rows,
+    sessionFiles: [{ sessionId, fileId, ord: 0 }],
+  };
+  const fresh = [...state.privateValues].filter((v) => !state.sentPrivate.has(v));
+  if (fresh.length > 0) batch.privateValues = fresh;
+  const changes = await repo.commitBatch(batch);
+  deps.onChanges?.(changes);
+  for (const v of fresh) state.sentPrivate.add(v);
+  // Still usable when it stands at a safe point (nothing provisional was emitted past it).
+  if (safe.offset === state.offset) deps.cache?.set(file.path, state);
+  return { outcome: 'ingested', batches: 1, lines: 0 };
+}
+
 async function run(
   deps: FileTaskDeps,
   adapter: Adapter,
@@ -533,22 +801,23 @@ async function run(
   const cached =
     state !== undefined &&
     state.fileId === fileId &&
+    !state.vanishedBatch &&
     state.adapterVersion === adapter.version &&
     (state.offset === cp.committedOffset || state.offset === cp.resumeOffset);
   if (!state || !cached) {
-    state = newState(file, adapter, fileId, sessionId, status !== 'live');
+    state = newState(file, adapter, fileId, sessionId);
     if (cp.resumeOffset > 0) {
-      for await (const chunk of lines$({
-        fileId,
-        offset: 0,
-        line: 0,
-        end: cp.resumeOffset,
-        ...(deps.chunkSize !== undefined ? { chunkSize: deps.chunkSize } : {}),
-      })) {
-        learnPrivate(state, chunk);
-        for (const r of chunk.records) state.assembler.apply(state.parser.push(r));
-      }
-      state.assembler.drain(); // dry replay: rows already committed; re-baseline the stats
+      // Rows already committed: draining discards them and re-baselines the stats.
+      await replayDry(
+        state,
+        lines$({
+          fileId,
+          offset: 0,
+          line: 0,
+          end: cp.resumeOffset,
+          ...(deps.chunkSize !== undefined ? { chunkSize: deps.chunkSize } : {}),
+        }),
+      );
       state.offset = cp.resumeOffset;
       state.line = cp.resumeLine;
     }
@@ -565,12 +834,23 @@ async function run(
   let pending: { chunks: RawChunk[]; end: number; endLine: number } | null = null;
   const truncateFrom = state.offset < cp.committedOffset ? state.offset : undefined;
 
-  const commit = async (final: boolean): Promise<void> => {
+  // Whether this read ends the file for good is decided now, not when the parser was made:
+  // only a session that is live may still write to it.
+  const final = status !== 'live';
+  const commit = async (lastBatch: boolean): Promise<void> => {
     if (!pending) return;
     const safe = state.parser.safePoint();
     const rows = state.assembler.drain();
-    const last = final
-      ? { size: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs }
+    // The file's stat is recorded with the last batch, so an unchanged file is skipped next
+    // time. Not its mtime when the parser may still hold something back (the session is
+    // live): the checkpoint then reads as "not flushed as final" (`notFinal`), and the scan
+    // that finds the session ended flushes it, with or without another byte.
+    const last = lastBatch
+      ? {
+          size: stat.size,
+          mtimeMs: adapter.holdsBack && !final && pending.end > 0 ? null : stat.mtimeMs,
+          ctimeMs: stat.ctimeMs,
+        }
       : { size: pending.end, mtimeMs: null, ctimeMs: null };
     const batch: IngestBatch = {
       ...emptyBatch({
@@ -588,7 +868,7 @@ async function run(
         tailFp: await tail(pending.end),
         // An archive replay stays stale (version 0) until its last batch: if it is interrupted,
         // the next start sees an outdated missing file and replays the archive again.
-        adapterVersion: archive && !final ? 0 : adapter.version,
+        adapterVersion: archive && !lastBatch ? 0 : adapter.version,
         status: archive ? 'missing' : 'active',
         lastError:
           parseErrors > 0
@@ -635,7 +915,7 @@ async function run(
     state.line = chunk.endLine;
     if (batcher.add(chunk.records.length, chunk.bytes.length)) await commit(false);
   }
-  const flushed = state.parser.flush();
+  const flushed = state.parser.flush(final);
   state.assembler.apply(flushed);
   // The last batch records the file's stat, so an unchanged file is skipped next time.
   pending ??= { chunks: [], end: state.offset, endLine: state.line };

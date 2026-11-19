@@ -389,3 +389,10 @@ export interface RawBodyExpiry {
   /** Blobs no longer referenced by anything, removed with it. */
   blobsRemoved: number;
 }
+
+/**
+ * `lastError` of an imported file whose path came to hold other content than what was imported
+ * (design.md §5.4 step 8): the file reads as missing and is left alone while its stat stays the
+ * same.
+ */
+export const IMPORT_CHANGED_ERROR = 'the path no longer holds the file that was imported';

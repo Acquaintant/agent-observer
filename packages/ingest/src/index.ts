@@ -31,8 +31,11 @@ export {
   type FileTaskOutcome,
   type FileTaskResult,
   fileOfCheckpoint,
+  flushVanished,
   ingestFile,
+  notFinal,
   rebuildFromArchive,
+  registrationOf,
   sessionIdForFile,
 } from './file-task';
 export {

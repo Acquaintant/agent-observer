@@ -55,7 +55,6 @@ function run(
     fileId: 1,
     startOffset: 0,
     startLine: 0,
-    ...(final ? { final } : {}),
   });
   const events: ObsEvent[] = [];
   const safe: number[] = [];
@@ -68,7 +67,8 @@ function run(
     events.push(...p.push(r));
     safe.push(p.safePoint().offset);
   });
-  events.push(...p.flush());
+  // Whether the file is finished is said at the flush (its session may end without a byte).
+  events.push(...p.flush(final));
   return { events, safe };
 }
 
@@ -724,5 +724,27 @@ describe('codex records', () => {
     expect(done.find((e) => e.type === 'tool/result')).toMatchObject({
       extra: { commands: [{ outputTruncated: true }] },
     });
+    // One parser, flushed while the session is live and again once it has ended: the second
+    // flush emits exactly what a parser that only ever saw the finished file emits.
+    const p = codexAdapter.createParser({
+      file: file('none'),
+      fileId: 1,
+      startOffset: 0,
+      startLine: 0,
+    });
+    const seen: ObsEvent[] = [];
+    let offset = 0;
+    lines.forEach((l, line) => {
+      const json = { timestamp: at(), ...(l as object) };
+      const len = JSON.stringify(json).length;
+      seen.push(...p.push({ fileId: 1, line, offset, len, json }));
+      offset += len + 1;
+    });
+    expect(p.flush()).toEqual([]);
+    expect(p.flush(false)).toEqual([]);
+    const late = [...seen, ...p.flush(true)];
+    expect(types(late)).toEqual(types(done));
+    // A `.zst` is finished whatever the flush is told.
+    expect(types(run(lines, 'zstd').events)).toEqual(types(done));
   });
 });

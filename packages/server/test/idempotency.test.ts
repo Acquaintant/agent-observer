@@ -33,6 +33,11 @@ interface Mode {
   crlf?: boolean;
   /** Codex: write every state of the file as `.jsonl.zst` (compressed prefix). */
   zst?: boolean;
+  /**
+   * Use only the first lines of the files whose name contains the key: a transcript that
+   * stops in the middle (e.g. at a tool call that was never answered).
+   */
+  head?: Record<string, number>;
 }
 
 function fixtureFiles(dir: string): string[] {
@@ -76,7 +81,10 @@ async function run(fixture: string, mode: Mode) {
   }
   const jsonl = files.filter((x) => x.endsWith('.jsonl'));
   const read = (f: string) => {
-    const b = readFileSync(join(src, f));
+    let b = readFileSync(join(src, f));
+    const head = Object.entries(mode.head ?? {}).find(([k]) => f.includes(k))?.[1];
+    if (head !== undefined)
+      b = Buffer.from(`${b.toString('utf8').split('\n').slice(0, head).join('\n')}\n`);
     return mode.crlf ? Buffer.from(b.toString('utf8').replace(/\n/g, '\r\n'), 'utf8') : b;
   };
   const bytes = new Map(jsonl.map((f) => [f, read(f)]));
@@ -141,6 +149,22 @@ async function run(fixture: string, mode: Mode) {
   }
   const all = await storage.query.listSessions({ rootsOnly: false }, { limit: 500 });
   const ids = all.map((s) => s.id).sort();
+  // The counters of every session row are what its rows add up to (a row written twice is
+  // one row; a counter added twice is not).
+  for (const x of all) {
+    const turns = await storage.query.getTurns(x.id);
+    let steps = 0;
+    let tools = 0;
+    for (const t of turns) {
+      const d = await storage.query.getTurnDetail(`${x.id}#t${t.seq}` as never);
+      steps += d.steps.length;
+      tools += d.toolCalls.length;
+    }
+    expect(
+      [x.stats.turnCount, x.stats.stepCount, x.stats.toolCallCount],
+      `${x.id} ${JSON.stringify(mode)}`,
+    ).toEqual([turns.length, steps, tools]);
+  }
   const d = await dump(storage, ids, ['revision']);
   const revisions = all.map((s) => s.revision);
   // A half line and an mtime-only touch are not changes: revisions must stay put.
@@ -211,6 +235,53 @@ describe('Codex: random mid-line appends equal a single pass (.jsonl and .jsonl.
       expect(got.revisionsStable, JSON.stringify(mode)).toBe(true);
     }
   }, 180_000);
+
+  it('a rollout that stops at an unanswered call: the step without usage is written once it has ended', async () => {
+    // The parent rollout up to a `function_call` whose usage record and output never came.
+    const name = 'faba581deb17';
+    const file = fixtureFiles(join(CODEX_FIX, 'subagent-compaction')).find((f) => f.includes(name));
+    const lines = readFileSync(
+      join(CODEX_FIX, 'subagent-compaction', file as string),
+      'utf8',
+    ).split('\n');
+    const kind = (l: string | undefined) => {
+      const j = JSON.parse(l || '{}') as { type?: string; payload?: { type?: string } };
+      return j.payload?.type ?? j.type;
+    };
+    const open = lines.findIndex(
+      (l, i) =>
+        i > 40 && kind(l) === 'function_call' && kind(lines[i + 1]) === 'token_usage_record',
+    );
+    expect(open).toBeGreaterThan(40);
+    const head = { [name]: open + 1 };
+    const single = await run(fx, { cuts: 1, cache: false, head });
+    // One step more than the same bytes with the usage-less step still held back would give:
+    // the whole rollout has it too, so the cut one is a strict prefix in steps.
+    for (const mode of MODES) {
+      const got = await run(fx, { ...mode, head });
+      expect(got.dump, JSON.stringify(mode)).toEqual(single.dump);
+      if (mode.cache) expect(got.stats.truncates, JSON.stringify(mode)).toBe(0);
+      expect(got.revisionsStable, JSON.stringify(mode)).toBe(true);
+    }
+    for (const mode of [
+      { cuts: 30, cache: false, crlf: true, lines: 3, head },
+      { cuts: 30, cache: true, crlf: true, chunk: 4096, seed: 11, head },
+      { cuts: 12, cache: false, zst: true, lines: 5, head },
+      { cuts: 12, cache: true, zst: true, chunk: 4096, seed: 13, head },
+    ]) {
+      const base = await run(fx, {
+        cuts: 1,
+        cache: false,
+        head,
+        ...(mode.crlf ? { crlf: true } : {}),
+        ...(mode.zst ? { zst: true } : {}),
+      });
+      const got = await run(fx, mode);
+      expect(got.dump, JSON.stringify(mode)).toEqual(base.dump);
+    }
+    // Plain and compressed give the same rows (a .zst is always finished).
+    expect((await run(fx, { cuts: 1, cache: false, zst: true, head })).dump).toEqual(single.dump);
+  }, 240_000);
 
   it('CRLF line endings', async () => {
     const single = await run(fx, { cuts: 1, cache: false, crlf: true });

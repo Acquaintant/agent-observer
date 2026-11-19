@@ -17,5 +17,6 @@ export const codexAdapter: Adapter = {
   agent: 'codex',
   version: ADAPTER_VERSION,
   matches: (file) => file.agent === 'codex' && file.role === 'main',
+  holdsBack: true,
   createParser: (ctx) => new CodexParser(ctx),
 };

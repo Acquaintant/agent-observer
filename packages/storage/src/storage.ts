@@ -1,4 +1,5 @@
 import type {
+  AgentKind,
   CompactionDetail,
   CompactionId,
   ContextCurve,
@@ -138,6 +139,25 @@ export interface IngestRepository {
    */
   markFileSuperseded(oldFileId: number, newFileId: number): Promise<void>;
   /**
+   * One-off repair of stores written before "the last flush was not final" was recorded
+   * (design.md §5.4 step 3): the checkpoints of the files of these agents that stopped inside
+   * a turn (`resume_offset < committed_offset`) lose their recorded mtime, so the next scan
+   * flushes each as final once (a session that had ended without another byte gets the step
+   * its parser was holding back). Compressed files too: a `.zst` may have taken over the
+   * checkpoint of a `.jsonl` that was read while live. Missing sources are checked when they return. Refused
+   * imports and files whose sessions are all `pruned` are left out. The scan compares row
+   * counts and replays the tail if counts differ or the flush only updates existing rows.
+   * Done once per store (it leaves a mark in `app_state`); returns how many checkpoints
+   * were reopened, 0 on every later call.
+   */
+  reopenUnfinalized(agents: readonly AgentKind[]): Promise<number>;
+  /**
+   * A session's status and how many rows of each kind it has (null when there is no such
+   * session). Ingest asks before a final flush that brings no new bytes: a pruned session is
+   * left alone, and a file whose rows are already complete is not written again.
+   */
+  sessionRowCounts(sessionId: SessionId): Promise<SessionRowCounts | null>;
+  /**
    * Archives raw lines; only Claude Code sources call this. Bytes below the file's archived end
    * are dropped (re-imports do not duplicate the archive); a chunk that directly follows a small
    * last chunk is merged into it, up to 512 KiB.
@@ -269,3 +289,13 @@ export type RawBodyTarget =
 
 /** Factory signature implementations export and the contract tests consume. */
 export type StorageFactory = () => Promise<Storage> | Storage;
+
+/** `IngestRepository.sessionRowCounts`. */
+export interface SessionRowCounts {
+  status: SessionStatus;
+  turns: number;
+  steps: number;
+  contentBlocks: number;
+  toolCalls: number;
+  compactions: number;
+}

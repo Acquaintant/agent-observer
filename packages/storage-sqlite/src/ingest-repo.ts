@@ -3,6 +3,7 @@
  * connection; a batch's rows, session stats, revision, change_log and checkpoint commit together.
  */
 import {
+  type AgentKind,
   agentOf,
   type Change,
   type ChangeKind,
@@ -18,6 +19,7 @@ import {
   type FileCheckpointUpdate,
   type FileFilter,
   type FileRegistration,
+  IMPORT_CHANGED_ERROR,
   type IngestBatch,
   type IngestRepository,
   NotFoundError,
@@ -31,6 +33,7 @@ import {
   REPLACED_PATH_PREFIX,
   type RetentionPolicy,
   type SessionChange,
+  type SessionRowCounts,
   type SessionUpsert,
   SourceMissingError,
   StorageError,
@@ -59,6 +62,9 @@ export const CHANGE_LOG_KEEP = 10_000;
 export const TRIMMED_KEY = 'change_log_trimmed_through';
 
 import { resetDerived } from './derived-reset';
+/** app_state key: `reopenUnfinalized` ran for this store (its value: how many it reopened). */
+export const FINAL_FLUSH_REPAIR_KEY: string = 'final_flush_repair';
+
 /** app_state key holding the learned account values (JSON array; never served). */
 import {
   commitRawBodies,
@@ -1564,6 +1570,63 @@ export class SqliteIngestRepository implements IngestRepository {
       const changes = await logChanges(db, entries, now);
       await trimChangeLog(db);
       return changeSet(db, changed, changes);
+    });
+  }
+
+  async sessionRowCounts(sessionId: SessionId): Promise<SessionRowCounts | null> {
+    const r = await sql<{
+      status: SessionStatus;
+      turns: number;
+      steps: number;
+      blocks: number;
+      tools: number;
+      compactions: number;
+    }>`SELECT s.status AS status,
+        (SELECT count(*) FROM turns WHERE session_id = s.id) AS turns,
+        (SELECT count(*) FROM steps WHERE session_id = s.id) AS steps,
+        (SELECT count(*) FROM content_blocks WHERE session_id = s.id) AS blocks,
+        (SELECT count(*) FROM tool_calls WHERE session_id = s.id) AS tools,
+        (SELECT count(*) FROM compactions WHERE session_id = s.id) AS compactions
+      FROM sessions s WHERE s.id = ${sessionId}`.execute(this.#db);
+    const x = r.rows[0];
+    return x
+      ? {
+          status: x.status,
+          turns: Number(x.turns),
+          steps: Number(x.steps),
+          contentBlocks: Number(x.blocks),
+          toolCalls: Number(x.tools),
+          compactions: Number(x.compactions),
+        }
+      : null;
+  }
+
+  reopenUnfinalized(agents: readonly AgentKind[]): Promise<number> {
+    return writeTx(this.#db, async (db) => {
+      const done = await db
+        .selectFrom('app_state')
+        .select('key')
+        .where('key', '=', FINAL_FLUSH_REPAIR_KEY)
+        .executeTakeFirst();
+      if (done) return 0;
+      let n = 0;
+      if (agents.length > 0) {
+        // Not the files of pruned sessions: reading them again would write their content back.
+        const r = await sql`UPDATE files SET mtime_ms = NULL
+          WHERE (status = 'active' OR (status = 'missing' AND last_error IS NOT ${IMPORT_CHANGED_ERROR}
+              AND path NOT LIKE ${REPLACED_PATH_PREFIX} || '%')) AND committed_offset > 0
+            AND resume_offset < committed_offset AND mtime_ms IS NOT NULL
+            AND source_id IN (SELECT id FROM sources WHERE kind IN (${sql.join([...agents])}))
+            AND (NOT EXISTS (SELECT 1 FROM session_files sf WHERE sf.file_id = files.id)
+                 OR EXISTS (SELECT 1 FROM session_files sf JOIN sessions s ON s.id = sf.session_id
+                            WHERE sf.file_id = files.id AND s.status != 'pruned'))`.execute(db);
+        n = Number(r.numAffectedRows ?? 0);
+      }
+      await db
+        .insertInto('app_state')
+        .values({ key: FINAL_FLUSH_REPAIR_KEY, value: String(n) })
+        .execute();
+      return n;
     });
   }
 
