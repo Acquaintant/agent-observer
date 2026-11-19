@@ -19,6 +19,7 @@ import {
   type FileCheckpointUpdate,
   type FileFilter,
   type FileRegistration,
+  IMPORT_CHANGED_ERROR,
   type IngestBatch,
   type IngestRepository,
   NotFoundError,
@@ -1612,7 +1613,8 @@ export class SqliteIngestRepository implements IngestRepository {
       if (agents.length > 0) {
         // Not the files of pruned sessions: reading them again would write their content back.
         const r = await sql`UPDATE files SET mtime_ms = NULL
-          WHERE status = 'active' AND committed_offset > 0
+          WHERE (status = 'active' OR (status = 'missing' AND last_error IS NOT ${IMPORT_CHANGED_ERROR}
+              AND path NOT LIKE ${REPLACED_PATH_PREFIX} || '%')) AND committed_offset > 0
             AND resume_offset < committed_offset AND mtime_ms IS NOT NULL
             AND source_id IN (SELECT id FROM sources WHERE kind IN (${sql.join([...agents])}))
             AND (NOT EXISTS (SELECT 1 FROM session_files sf WHERE sf.file_id = files.id)

@@ -144,12 +144,11 @@ export interface IngestRepository {
    * a turn (`resume_offset < committed_offset`) lose their recorded mtime, so the next scan
    * flushes each as final once (a session that had ended without another byte gets the step
    * its parser was holding back). Compressed files too: a `.zst` may have taken over the
-   * checkpoint of a `.jsonl` that was read while live. Files whose sessions are all `pruned`
-   * are left out: only new bytes or a rebuild take a session out of that state. Whether a
-   * reopened file's earlier parse had already flushed as final is not known: the scan
-   * compares what a single pass gives with what the store has, and writes only when rows are
-   * missing. Done once per store (it leaves a mark in `app_state`); returns how many
-   * checkpoints were reopened, 0 on every later call.
+   * checkpoint of a `.jsonl` that was read while live. Missing sources are checked when they return. Refused
+   * imports and files whose sessions are all `pruned` are left out. The scan compares row
+   * counts and replays the tail if counts differ or the flush only updates existing rows.
+   * Done once per store (it leaves a mark in `app_state`); returns how many checkpoints
+   * were reopened, 0 on every later call.
    */
   reopenUnfinalized(agents: readonly AgentKind[]): Promise<number>;
   /**

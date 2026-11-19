@@ -213,6 +213,142 @@ async function asLeftByAnEarlierVersion(h: Home, opts: { zst?: boolean } = {}): 
 }
 
 describe('Codex: the step held back for its usage record', () => {
+  it.each([false, true])('finalizes repeated response usage (restart %s)', async (restart) => {
+    const first = ALL[OPEN + 1] as string;
+    const second = JSON.parse(first);
+    second.timestamp = new Date(Date.parse(second.timestamp) + 1000).toISOString();
+    second.payload.usage.output_tokens += 100;
+    const bytes = CUT + text([first, JSON.stringify(second)]);
+    const want = await fresh(bytes);
+    const h = home();
+    writeFileSync(h.file, bytes);
+    let s = await open(h);
+    let c = coordinator(h, s);
+    await c.scanOnce();
+    const before = await s.ingest.sessionRowCounts(SID);
+    if (restart) {
+      await s.close();
+      s = await open(h);
+      c = coordinator(h, s);
+    }
+    later(6 * MIN);
+    await c.scanOnce();
+    expect(await s.ingest.sessionRowCounts(SID)).toEqual({ ...before, status: 'ended' });
+    expect(await state(s)).toEqual(want);
+    await s.close();
+  });
+
+  it('finalizes a legacy missing checkpoint when the same bytes return', async () => {
+    const want = await fresh(CUT);
+    const h = home();
+    writeFileSync(h.file, CUT);
+    await asLeftByAnEarlierVersion(h);
+    const s = await open(h);
+    const cp = await s.ingest.getFileCheckpoint(h.file);
+    if (!cp) throw new Error('no checkpoint');
+    renameSync(h.file, `${h.file}.away`);
+    await s.ingest.markFileMissing(cp.fileId);
+    later(6 * MIN);
+    const c = coordinator(h, s);
+    await c.scanOnce();
+    renameSync(`${h.file}.away`, h.file);
+    await c.scanOnce();
+    expect(await state(s)).toEqual(want);
+    await s.close();
+  });
+
+  it.each(['watch', 'scan'])('retries a vanished batch after a failed %s commit', async (entry) => {
+    const want = await fresh(CUT);
+    const h = home();
+    writeFileSync(h.file, CUT);
+    const s = await open(h);
+    const errors: string[] = [];
+    const c = new Coordinator({
+      repo: s.ingest,
+      roots: { claudeCode: [], codex: [h.root] },
+      onError: (message) => errors.push(message),
+    });
+    await c.scanOnce();
+    rmSync(h.file);
+    const commits = vi.spyOn(s.ingest, 'commitBatch');
+    commits.mockRejectedValueOnce(new Error('failed vanished commit'));
+    if (entry === 'watch') await c.ingestPaths([h.file]);
+    else {
+      const report = await c.scanOnce();
+      expect(report.errors.join()).toContain('failed vanished commit');
+      expect(report.results).toContainEqual(
+        expect.objectContaining({ outcome: 'error', error: 'failed vanished commit' }),
+      );
+    }
+    expect(errors.join()).toContain('failed vanished commit');
+    expect((await s.ingest.getFileCheckpoint(h.file))?.status).toBe('active');
+    if (entry === 'watch') await c.ingestPaths([h.file]);
+    else await c.scanOnce();
+    expect(commits).toHaveBeenCalledTimes(2);
+    expect(commits.mock.calls[1]?.[0]).toBe(commits.mock.calls[0]?.[0]);
+    expect((await state(s)).steps).toBe(want.steps);
+    const settled = content(h);
+    expect(settled.status).toEqual(['source_missing']);
+    await c.scanOnce();
+    expect(content(h)).toEqual(settled);
+    await s.close();
+  });
+
+  it('leaves a pruned session alone when its cached live file vanishes', async () => {
+    const h = home();
+    writeFileSync(h.file, CUT);
+    const s = await open(h);
+    const c = coordinator(h, s);
+    await c.scanOnce();
+    await s.ingest.setSessionStatus([SID], 'ended');
+    await s.ingest.prune({
+      pruneAfterDays: 1,
+      maxDbBytes: 2 ** 40,
+      now: Date.now() + 400 * 86_400_000,
+    });
+    const before = content(h);
+    expect(before.status).toEqual(['pruned']);
+    rmSync(h.file);
+    await c.scanOnce();
+    expect(content(h)).toEqual(before);
+    await s.close();
+  });
+
+  it('retries a rolled-back repair transaction in the same process', async () => {
+    const h = home();
+    writeFileSync(h.file, CUT);
+    await asLeftByAnEarlierVersion(h);
+    later(6 * MIN);
+    const s = await open(h);
+    const d = new DatabaseSync(h.db);
+    d.exec(`CREATE TRIGGER fail_repair BEFORE INSERT ON app_state WHEN NEW.key = 'final_flush_repair'
+      BEGIN SELECT RAISE(ABORT, 'failed repair'); END`);
+    const c = coordinator(h, s);
+    await c.scanOnce();
+    expect((await s.ingest.getFileCheckpoint(h.file))?.mtimeMs).not.toBeNull();
+    d.exec('DROP TRIGGER fail_repair');
+    d.close();
+    expect((await c.scanOnce()).reopened).toBe(1);
+    expect(await state(s)).toEqual(await fresh(CUT));
+    await s.close();
+  });
+
+  it.each(['', '{'])('skips unchanged live files without a complete line (%j)', async (prefix) => {
+    const h = home();
+    writeFileSync(h.file, prefix);
+    const s = await open(h);
+    const c = coordinator(h, s);
+    await c.scanOnce();
+    expect((await c.scanOnce()).results[0]?.outcome).toBe('unchanged');
+    appendFileSync(h.file, CUT.slice(prefix.length));
+    expect((await c.scanOnce()).results[0]?.outcome).toBe('ingested');
+    expect((await c.scanOnce()).results[0]?.outcome).toBe('unchanged');
+    later(6 * MIN);
+    await c.scanOnce();
+    expect(await state(s)).toEqual(await fresh(CUT));
+    await s.close();
+  });
+
   it('is in a fresh import of the file, and one step more than while it is live', async () => {
     const h = home();
     writeFileSync(h.file, CUT);

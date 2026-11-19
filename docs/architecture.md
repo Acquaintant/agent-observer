@@ -228,7 +228,7 @@ src/
                     每次扫描把登记过的导入文件和根目录下发现的文件放在一起选出每个会话的代表文件（Codex 按线程归组；
                     Claude 只在有导入文件参与时），importPaths（手动导入）、settle（把补索引和重新脱敏做完，一次性任务用）
   file-task.ts      处理单个文件：取检查点、判断身份变化、从 resume_offset 读到末尾；
-                    读到头时按会话当时是不是 live 决定 flush 是否 final；live 时读完的 holdsBack 文件不记 mtime（notFinal），会话结束后的扫描补一次 final flush（design §5.4 第 3 步）；
+                    读到头时按会话当时是不是 live 决定 flush 是否 final；live 时已读入完整记录的 holdsBack 文件不记 mtime（notFinal），会话结束后的扫描补一次 final flush（design §5.4 第 3 步）；
                     fileOfCheckpoint：从登记的文件行还原 DiscoveredFile（根目录下的按路径分类，导入的按登记的字段）；
                     rebuildFromArchive：源文件已删除时从 raw_chunks 重建会话（design §5.4.6；重放写 adapter_version 0 直到最后一批，崩溃后下次启动重来）
   assembler.ts      ObsEvent → 实体：维护当前的 turn / step，分配 seq，配对 tool_call 和 tool_result
@@ -421,9 +421,11 @@ src/
 
 只看 Codex（466 个文件）：M3 21.0 s、283.5 MB；M4 27.4 s、347.8 MB。`search_bodies` 约 23 MB（6.6 万个文档里 4.7 千个存了正文）。剩下的成本基本都是 FTS5 的 trigram 分词和写段（`search_docs_data` 约 48 MB，补全部索引约 5.6 s），和每个文档的长度上限（4 Ki 与 16 Ki 字符几乎一样）、合并参数关系不大。
 
-**live 的 Codex 文件的代价**：`holdsBack` 的适配器在会话还 live 时读完的文件，检查点里不记 mtime（design §5.4 第 3 步），所以空闲的扫描不能靠 stat 跳过它，而是比一次 head hash 和尾部指纹：每个 live 的 Codex 文件每次扫描约 0.3–1.7 ms，和文件大小无关（只读开头 4 KiB 和已提交末尾的一小段）。只有 live 的会话有这种文件（一般是个位数）；会话结束后的那次扫描做完收尾、记下 stat，就恢复成按 stat 跳过。
+**live 的 Codex 文件的代价**：`holdsBack` 的适配器在会话还 live 时读入了完整记录的文件，检查点里不记 mtime（design §5.4 第 3 步），所以空闲的扫描不能靠 stat 跳过它，而是比一次 head hash 和尾部指纹：每个 live 的 Codex 文件每次扫描约 0.3–1.7 ms，和文件大小无关（只读开头 4 KiB 和已提交末尾的一小段）。只有 live 的会话有这种文件（一般是个位数）；会话结束后的那次扫描做完收尾、记下 stat，就恢复成按 stat 跳过。
 
 **超时之后才启动的 server 的一次性代价**（design §5.4 第 3 步“没有缓存”的那条路；合成数据：把一个真实 rollout 重复拼接，单次扫描，同一台机器）：这样的文件各被空读一遍，只有这一次，之后的扫描按 stat 跳过（1–2 ms）。一个 600 MB 的文件什么都没扣住时约 4.6 s，扣住了东西、要从 `resume_offset` 重新导入时约 9.5 s（空读一遍加重读一遍）；50 个 1.8 MB 的文件什么都没扣住时约 0.5 s。
+
+收尾只更新已有步时，即使五类行数相等，也从 `resume_offset` 重放尾段，以恢复 usage、结束时间和统计。文件消失时，进程保留待提交批次直至写入成功；已清理的会话跳过收尾。
 
 空读时行不会累积：每读一块（1 MiB）就把行取出来计数然后丢弃，比对只留每种行的计数和最大 seq，从 `resume_offset` 重新导入之前的空读也一样。下表是这次扫描的峰值，老生代为 `old_space` 加 `large_object_space`，堆上限 384 MB（和 worker 相同）；“改动前”的 600 MB 在这个上限下内存耗尽，表里那一格是放宽上限后测的：
 

@@ -58,6 +58,7 @@ import {
   emptyBatch,
   type FileCheckpoint,
   type FileRegistration,
+  IMPORT_CHANGED_ERROR,
   type IngestBatch,
   type IngestRepository,
   type RawChunk,
@@ -66,6 +67,8 @@ import {
 } from '@agent-observer/storage';
 import { type AssembledRows, Assembler } from './assembler';
 import { Batcher, type BatchLimits } from './batcher';
+
+export { IMPORT_CHANGED_ERROR };
 
 export const RAW_CHUNK_BYTES: number = 512 * 1024;
 
@@ -133,6 +136,8 @@ export interface FileState {
   /** Account values learned from this file's private fields, and those already committed. */
   privateValues: Set<string>;
   sentPrivate: Set<string>;
+  /** A vanished file has no bytes to replay if its final commit fails. */
+  vanishedBatch?: IngestBatch;
 }
 
 export interface FileTaskDeps {
@@ -167,13 +172,6 @@ export type FileTaskOutcome = IngestOutcome;
  * retried at process start, only once its stat changes.
  */
 export const WORKER_CRASH_ERROR = 'too large / crashed the ingest worker';
-
-/**
- * `lastError` of an imported file whose path came to hold other content than what was imported
- * (design.md §5.4 step 8): the file reads as missing and is left alone while its stat stays the
- * same.
- */
-export const IMPORT_CHANGED_ERROR = 'the path no longer holds the file that was imported';
 
 export interface FileTaskResult {
   outcome: FileTaskOutcome;
@@ -311,6 +309,10 @@ export function notFinal(adapter: Pick<Adapter, 'holdsBack'>, cp: FileCheckpoint
  */
 export const FLUSHED_GONE_MTIME = 0;
 
+function isPruned(session: SessionRowCounts | null): boolean {
+  return session?.status === 'pruned';
+}
+
 /**
  * A file that vanished while its parser still held output back (its session was live): what
  * the cached parser has is written before the file is marked missing, as a final flush would
@@ -325,19 +327,23 @@ export async function flushVanished(
   sessionId: SessionId,
 ): Promise<boolean> {
   if (state.fileId !== cp.fileId || state.offset !== cp.committedOffset) return false;
-  const flushed = state.parser.flush(true);
-  const done = { fileId: cp.fileId, mtimeMs: FLUSHED_GONE_MTIME };
-  if (flushed.length === 0) {
-    // Nothing was held: the rows are final as they are.
-    if (cp.mtimeMs === null) await deps.repo.commitBatch(emptyBatch(done));
-    return false;
+  if (isPruned(await deps.repo.sessionRowCounts(sessionId))) return false;
+  if (!state.vanishedBatch) {
+    const flushed = state.parser.flush(true);
+    const done = { fileId: cp.fileId, mtimeMs: FLUSHED_GONE_MTIME };
+    if (flushed.length === 0) {
+      if (cp.mtimeMs === null) await deps.repo.commitBatch(emptyBatch(done));
+      return false;
+    }
+    state.assembler.apply(flushed);
+    state.vanishedBatch = {
+      ...emptyBatch({ ...done, lastIngestAt: (deps.now ?? Date.now)() }),
+      ...state.assembler.drain(),
+      sessionFiles: [{ sessionId, fileId: cp.fileId, ord: 0 }],
+    };
   }
-  state.assembler.apply(flushed);
-  const changes = await deps.repo.commitBatch({
-    ...emptyBatch({ ...done, lastIngestAt: (deps.now ?? Date.now)() }),
-    ...state.assembler.drain(),
-    sessionFiles: [{ sessionId, fileId: cp.fileId, ord: 0 }],
-  });
+  const changes = await deps.repo.commitBatch(state.vanishedBatch);
+  delete state.vanishedBatch;
   deps.onChanges?.(changes);
   return true;
 }
@@ -367,9 +373,14 @@ export async function ingestFile(
       // What its parser was still holding back (the session was live) is written first: this
       // is the path a file-watch event takes, and it usually comes before the next scan.
       const held = deps.cache?.get(file.path);
-      if (held) await flushVanished(deps, cp, held, sessionId).catch(() => false);
-      deps.cache?.delete(file.path);
-      await repo.markFileMissing(cp.fileId);
+      try {
+        if (held) await flushVanished(deps, cp, held, sessionId);
+        deps.cache?.delete(file.path);
+        await repo.markFileMissing(cp.fileId);
+      } catch (e) {
+        const error = e instanceof Error ? e.message : String(e);
+        return { outcome: 'error', fileId: cp.fileId, sessionId, batches: 0, lines: 0, error };
+      }
       return { outcome: 'missing', fileId: cp.fileId, sessionId, batches: 0, lines: 0 };
     }
     return { outcome: 'skipped', batches: 0, lines: 0 };
@@ -600,14 +611,18 @@ class RowTally {
     compactions: -1,
   };
 
-  add(rows: AssembledRows): void {
+  /** Whether this drain added a row that earlier drains did not contain. */
+  add(rows: AssembledRows): boolean {
+    let added = false;
     for (const kind of COUNTED_KINDS) {
       for (const { seq } of rows[kind]) {
         if (seq <= this.#top[kind]) continue;
         this.#top[kind] = seq;
         this.counts[kind]++;
+        added = true;
       }
     }
+    return added;
   }
 }
 
@@ -644,11 +659,8 @@ async function replayDry(
  *   the checkpoint alone does not prove what the store holds, whatever it was meant to say.
  *   So the store is asked: the committed bytes are replayed dry and flushed, which gives the
  *   rows of a single pass (counted as they go by, never kept: the rows do not accumulate
- *   in the worker's heap); when the session already has that many rows of every kind,
- *   nothing is written; otherwise the file is re-imported from its resume point, like any
- *   file without a cached parser. (Counting suffices because a final flush that emits
- *   anything always adds rows: a step, or the blocks of an inherited history. It never only
- *   updates rows that exist. A test of the adapter pins that.)
+ *   in the worker's heap). Matching counts prove the final batch was written only if it
+ *   added a row. Otherwise replay from the resume point to replace the uncertain tail.
  */
 async function finalize(
   deps: FileTaskDeps,
@@ -675,7 +687,7 @@ async function finalize(
     return { outcome: 'unchanged' as const, batches: 0, lines: 0 };
   };
   const have = await repo.sessionRowCounts(sessionId);
-  if (have?.status === 'pruned') {
+  if (isPruned(have)) {
     deps.cache?.delete(file.path);
     return nothing();
   }
@@ -683,6 +695,7 @@ async function finalize(
   const cached =
     state !== undefined &&
     state.fileId === fileId &&
+    !state.vanishedBatch &&
     state.adapterVersion === adapter.version &&
     state.offset === cp.committedOffset;
   // Rows a parser that never flushed gives for the committed bytes (when replayed here).
@@ -713,10 +726,12 @@ async function finalize(
   const rows = state.assembler.drain();
   // Only this process's own parser is proof that the store has no row of this flush yet.
   if (!cached) {
-    tally.add(rows);
+    // Only a new seq can witness that the whole final batch was committed. A repeated
+    // response id can update usage and timestamps without adding any row.
+    const addsRow = tally.add(rows);
     const complete = have !== null && COUNTED_KINDS.every((k) => have[k] === tally.counts[k]);
-    if (complete) return nothing();
-    // Rows are missing, and which is not known: from the resume point, as without a cache. The
+    if (addsRow && complete) return nothing();
+    // The tail is missing or may hold stale fields: from the resume point, as without a cache. The
     // re-import builds its own state; the replay's is not kept alive next to it.
     state = undefined;
     const r = await run(deps, adapter, file, cp, sessionId, stat, now, undefined, zstOf());
@@ -786,6 +801,7 @@ async function run(
   const cached =
     state !== undefined &&
     state.fileId === fileId &&
+    !state.vanishedBatch &&
     state.adapterVersion === adapter.version &&
     (state.offset === cp.committedOffset || state.offset === cp.resumeOffset);
   if (!state || !cached) {
@@ -832,7 +848,7 @@ async function run(
     const last = lastBatch
       ? {
           size: stat.size,
-          mtimeMs: adapter.holdsBack && !final ? null : stat.mtimeMs,
+          mtimeMs: adapter.holdsBack && !final && pending.end > 0 ? null : stat.mtimeMs,
           ctimeMs: stat.ctimeMs,
         }
       : { size: pending.end, mtimeMs: null, ctimeMs: null };

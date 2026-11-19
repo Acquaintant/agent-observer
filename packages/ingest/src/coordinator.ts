@@ -789,14 +789,14 @@ export class Coordinator {
   /**
    * Stores written before a non-final flush was recorded (design.md §5.4 step 3): once per
    * store, the files that stopped inside a turn are flushed as final by the scan that follows
-   * (`reopenUnfinalized`). Asked once per process, before its first work; never throws.
+   * (`reopenUnfinalized`). Retried before later work until the transaction succeeds.
    */
   async #repairOnce(): Promise<void> {
     if (this.#repairAsked) return;
-    this.#repairAsked = true;
     try {
       const agents = this.#adapters.filter((a) => a.holdsBack).map((a) => a.agent);
       await this.#opts.repo.reopenUnfinalized([...new Set(agents)]);
+      this.#repairAsked = true;
     } catch (e) {
       this.#opts.onError?.(`final-flush repair: ${e instanceof Error ? e.message : String(e)}`);
     }
@@ -845,7 +845,7 @@ export class Coordinator {
       // No file is current any more: a crash in the phases below must not quarantine the last
       // file read (the ingest host quarantines `current`).
       this.#opts.onProgress?.({ phase: 'scan', filesDone: done, filesTotal: total });
-      await this.#markVanished(new Set(files.map((f) => f.path)));
+      await this.#markVanished(new Set(files.map((f) => f.path)), results, errors);
       // At startup only (the first scan of this process); `rebuild` covers explicit requests.
       const archiveRebuilt = this.#archiveChecked ? 0 : await this.#rebuildStaleMissing();
       // A held shorter copy does not speak for the session's liveness (it stays source_missing).
@@ -878,7 +878,11 @@ export class Coordinator {
     return p;
   }
 
-  async #markVanished(present: Set<string>): Promise<void> {
+  async #markVanished(
+    present: Set<string>,
+    results: FileTaskResult[],
+    errors: string[],
+  ): Promise<void> {
     const roots = [...this.#opts.roots.claudeCode, ...this.#opts.roots.codex];
     const files = await this.#opts.repo.listFiles({ status: ['active', 'idle', 'error'] });
     for (const f of files) {
@@ -895,10 +899,24 @@ export class Coordinator {
         try {
           await flushVanished(this.#deps(), f, state, sessionIdForFile(file));
         } catch (e) {
-          this.#opts.onError?.(`${f.path}: ${e instanceof Error ? e.message : String(e)}`);
+          const error = e instanceof Error ? e.message : String(e);
+          const message = `${f.path}: ${error}`;
+          errors.push(message);
+          results.push({
+            outcome: 'error',
+            fileId: f.fileId,
+            sessionId: sessionIdForFile(file),
+            batches: 0,
+            lines: 0,
+            error,
+          });
+          this.#opts.onError?.(message, f.path);
+          this.#failed.add(f.path);
+          continue;
         }
       }
       await this.#opts.repo.markFileMissing(f.fileId);
+      if (this.#failed.delete(f.path)) this.#opts.onErrorCleared?.(f.path);
       this.#forgetStatus(f);
       this.#known.delete(f.path);
       this.#cache.delete(f.path);
