@@ -150,6 +150,8 @@ agent-observer/
 
 两者实现同一个 Adapter 接口：输入一行行的 RawRecord，输出 ObsEvent；`ADAPTER_VERSION` 在解析规则变化时加 1，落后的会话会被自动重建。
 
+Codex 会话仍在写入时，解析器可能暂存最后一步的输出或用量，也可能暂存子线程继承的历史。扫描发现会话已结束后，即使文件没有新增字节，也会把暂存内容写入。旧库通过一次性检查点修复接入同一条收尾路径，不需要提升 `ADAPTER_VERSION` 或手动重建。
+
 - Claude Code：`parser.ts` 按记录类型分发到 `user.ts`（提示词、tool_result、压缩摘要）、`assistant.ts`（按 message.id 合并成 Step）、`system.ts`（attachment、compact_boundary 等）、`session.ts`（元数据、标题）；`content.ts` 转换内容块；`raw-body.ts` 处理原始请求；`state.ts` 是跨行状态。
 - Codex：`parser.ts` 分发 session_meta / turn_context / response_item / event_msg / compacted；`step-boundary.ts` 切分 Step；`compacted.ts` 处理压缩；`items.ts` 转换 Responses API 条目；`header.ts` 处理系统提示词和工具定义。
 - 共同的 `rules.ts`（忽略的记录类型、工具分类等规则表）和 `json.ts`（取值工具）。
@@ -167,7 +169,7 @@ coordinator.ts  → file-task.ts  → (source/reader) → (adapter parser) → a
 | 文件 | 职责 |
 |---|---|
 | `coordinator.ts` | 跑在 worker 里的总控：文件变化 → 读取 → 解析 → 组装 → 写入；扫描、导入、settle |
-| `file-task.ts` | 单个文件：取检查点、判断身份变化、从 `resume_offset` 读到末尾；源文件删除后从存档重建 |
+| `file-task.ts` | 单个文件：取检查点、判断身份变化、从 `resume_offset` 读到末尾；会话结束时写入暂存的输出；源文件删除后从原始存档重建（只有 Claude Code 保留原始记录，Codex 只保留内容 blob） |
 | `assembler.ts` | ObsEvent → 实体，分配 seq，配对 tool_call 和 tool_result |
 | `context-model.ts` | 维护 context_items，压缩时标记移出、epoch 加 1、解析保留的消息 |
 | `batcher.ts` | 按 2000 行 / 8 MiB / 50 ms 切批 |
